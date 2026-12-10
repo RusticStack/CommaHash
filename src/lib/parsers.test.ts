@@ -2,7 +2,13 @@ import { expect, test } from "nsh/test";
 import path from "path";
 import { generateDocxBytes } from "../features/export/docxExporter";
 import { generatePdfBytes } from "../features/export/pdfExporter";
-import { filterAndSortCsvRows, parseCsv, parseNumericCell, serializeCsv } from "./csv";
+import {
+  filterAndSortCsvIndices,
+  filterAndSortCsvRows,
+  parseCsv,
+  parseNumericCell,
+  serializeCsv,
+} from "./csv";
 import { classifyDocument, fileUriToPath, pathToFileUri, relativeMarkdownPath } from "./files";
 import {
   computeDocumentStats,
@@ -10,6 +16,7 @@ import {
   paginateMarkdownForA4,
   parseMarkdownBlocks,
   preprocessObsidianForPreview,
+  splitMarkdownIntoReadingChunks,
   toggleTaskInMarkdown,
 } from "./obsidian";
 
@@ -210,4 +217,55 @@ test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markd
   expect(stats.words).toBe(5);
   expect(stats.lines).toBe(6);
   expect(stats.readingMinutes).toBe(1);
+
+  // Verify C-native BigUint64Array numeric sort with negatives, -0, extremes, decimals, ties, and empty cells
+  const numCsv = parseCsv(
+    "Item,Val\nA,10.5\nB,-25.25\nC,\nD,10.5\nE,0\nF,1000000.123456\nG,1000000.123457\nH,-0\nI,-1e200\nJ,1e200\nK,\n",
+  );
+  const asc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "asc" }, numCsv.columns);
+  expect(Array.from(asc).map((i) => numCsv.rows[i][0])).toEqual([
+    "I",
+    "B",
+    "E",
+    "H",
+    "A",
+    "D",
+    "F",
+    "G",
+    "J",
+    "C",
+    "K",
+  ]);
+  const desc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "desc" }, numCsv.columns);
+  expect(Array.from(desc).map((i) => numCsv.rows[i][0])).toEqual([
+    "J",
+    "G",
+    "F",
+    "A",
+    "D",
+    "E",
+    "H",
+    "B",
+    "I",
+    "C",
+    "K",
+  ]);
+
+  // Verify Reading View section chunking preserves global task offsets and code fences
+  const bigMd = [
+    "---\ntitle: Chunk Test\n---",
+    "# Section 1",
+    "- [ ] Task 0",
+    "```md\n# Fake heading in fence\n- [ ] Not a task\n```",
+    "x".repeat(400),
+    "## Section 2",
+    "- [x] Task 1",
+    "- [ ] Task 2",
+  ].join("\n");
+  const chunks = splitMarkdownIntoReadingChunks(bigMd, 300);
+  expect(chunks.length).toBe(2);
+  expect(chunks[0].hasFrontmatter).toBe(true);
+  expect(chunks[0].taskOffset).toBe(0);
+  expect(chunks[1].hasFrontmatter).toBe(false);
+  expect(chunks[1].taskOffset).toBe(1);
 });

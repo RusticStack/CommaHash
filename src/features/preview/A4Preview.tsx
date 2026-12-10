@@ -41,8 +41,8 @@ interface MdA4PageItem {
 
 interface CsvA4PageItem {
   key: string;
-  headers: string[];
-  rows: string[][];
+  startIdx: number;
+  endIdx: number;
   startRow: number;
   pageIndex: number;
 }
@@ -78,16 +78,18 @@ export function A4Preview(props: { tabId: string }) {
     if (kind() !== "csv") return [];
     const parsed = tabParsedCsv(props.tabId);
     const rowsPerPage = a4MarginPreset() === "narrow" ? 28 : a4MarginPreset() === "wide" ? 18 : 22;
-    const total = Math.max(1, parsed.rows.length);
+    const rowLen = parsed.rows.length;
+    const total = Math.max(1, rowLen);
     const pageCount = Math.ceil(total / rowsPerPage);
+    // Store only lightweight page bounds (zero eager rows.slice() across 2,000+ pages!)
     const chunks = new Array<CsvA4PageItem>(pageCount);
     for (let p = 0; p < pageCount; p++) {
-      const start = p * rowsPerPage;
+      const startIdx = p * rowsPerPage;
       chunks[p] = {
-        key: `csv-page-${start + 1}`,
-        headers: parsed.headers,
-        rows: parsed.rows.slice(start, start + rowsPerPage),
-        startRow: start + 1,
+        key: `csv-page-${startIdx + 1}`,
+        startIdx,
+        endIdx: Math.min(rowLen, startIdx + rowsPerPage),
+        startRow: startIdx + 1,
         pageIndex: p,
       };
     }
@@ -245,7 +247,13 @@ export function A4Preview(props: { tabId: string }) {
           class="flex-1 min-h-0"
           contentClass="items-center gap-7 px-6 py-8 pb-16"
         >
-          {(page) => (
+          {(page) => {
+            const pageHeaders = () => tabParsedCsv(props.tabId).headers;
+            const pageRows = () => {
+              const p = page();
+              return tabParsedCsv(props.tabId).rows.slice(p.startIdx, p.endIdx);
+            };
+            return (
             <View
               style={{
                 width: sheetWidth(),
@@ -262,14 +270,14 @@ export function A4Preview(props: { tabId: string }) {
                       {title()}
                     </Text>
                     <Text class="font-mono text-xs text-paper-muted">
-                      Rows {page().startRow}–{page().startRow + Math.max(0, page().rows.length - 1)}
+                      Rows {page().startRow}–{Math.max(page().startRow, page().endIdx)}
                     </Text>
                   </View>
                 </If>
 
                 <View class="rounded-(--radius) bg-card/45 overflow-hidden">
                   <View class="flex-row bg-card/85 border-b border-border/50">
-                    <Each of={page().headers} key={(_, c) => `h-${c}`}>
+                    <Each of={pageHeaders()} key={(_, c) => `h-${c}`}>
                       {(hdr) => (
                         <View class="flex-1 min-w-0 px-2.5 py-2">
                           <Text class="truncate text-xs font-medium text-muted-foreground">
@@ -280,7 +288,7 @@ export function A4Preview(props: { tabId: string }) {
                     </Each>
                   </View>
 
-                  <Each of={page().rows} key={(_, r) => `r-${r}`}>
+                  <Each of={pageRows()} key={(_, r) => `r-${r}`}>
                     {(row) => (
                       <View class="flex-row border-b border-border/35 last:border-b-0 bg-paper">
                         <Each of={row()} key={(_, c) => `c-${c}`}>
@@ -307,7 +315,8 @@ export function A4Preview(props: { tabId: string }) {
                 </View>
               </If>
             </View>
-          )}
+            );
+          }}
         </List>
       </If>
     </View>

@@ -146,14 +146,28 @@ export function DocumentWorkspace() {
     }
   });
 
-  // Key strictly by tabId + non-source viewMode so typing never remounts editors.
-  const nonSourceSurfaceKey = computed(() => {
+  // Keep the active tab's last non-source surface mounted (hidden via display:"none") while peeking
+  // at Source mode so Ctrl+E round-trips never destroy & re-parse RichEditor or DataTable!
+  const preservedNonSourceKey = signal<string | null>(null);
+  effect(() => {
     const id = activeTabId();
-    if (!id) return null;
+    if (!id) {
+      preservedNonSourceKey.set(null);
+      return;
+    }
     const mode = tabViewMode(id);
-    if (mode === "source") return null;
-    return `${id}\u0000${mode}`;
+    if (mode !== "source") {
+      preservedNonSourceKey.set(`${id}\u0000${mode}`);
+    } else {
+      // If user switched tabs directly while in source mode, clear stale tab's surface
+      const cur = preservedNonSourceKey();
+      if (cur && !cur.startsWith(`${id}\u0000`)) {
+        preservedNonSourceKey.set(null);
+      }
+    }
   });
+
+  const nonSourceSurfaceKey = () => preservedNonSourceKey();
 
   return (
     <View class="flex-1 min-w-0 min-h-0 bg-background">

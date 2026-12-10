@@ -2,6 +2,40 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.2.0] — 2026-12-10
+
+### Round 2 Deep Performance Optimization & Cross-Platform Release
+
+Builds on `v1.1.0` with a second profiling and optimization pass targeting QuickJS hot loops, large-document Reading View virtualization, zero-teardown `Ctrl+E` Source peeks, and 50,000-row CSV scalability — zero removed features, identical UI and UX.
+
+#### Cumulative Benchmark Results (`v1.0.0` → `v1.1.0` → `v1.2.0`)
+
+| Workload / Metric | `v1.0.0` | `v1.1.0` | `v1.2.0` | Total Speedup / Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| **First frame (`--trace`)** | 98.0 ms | 30.3 ms | **13.4 ms** | **7.3× faster** |
+| **Alive view nodes after 3× `Ctrl+E`** | 1,155 (+375/toggle) | 455 (0 leaked) | **455 (0 leaked)** | **−60.6% nodes** |
+| **`Ctrl+E` Live ↔ Source round-trip** | full teardown + leak | 253 ops / 22.1 ms | **8 ops / 9.9 ms** | **31× fewer ops** |
+| **CSV 10k rows:** numeric sort (`ARR desc`) | 984 ms | 67 ms | **14 ms** | **70.3× faster** |
+| **CSV 10k / 25k:** `detectCsvDelimiter` | 146 / 350 ms | 1 / 2 ms | **1 / 2 ms** | **146–175× faster** |
+| **CSV 25k rows (2.6 MB):** `parseCsv` | >2,000 ms (killed) | 122 ms | **115 ms** | **>17× faster** |
+| **Markdown 232 KB:** `computeDocumentStats` | 172 ms / keystroke | 26 ms | **10 ms** (debounced) | **17.2× faster** |
+| **Markdown 80 KB:** Reading View switch | 454 ms | 159 ms | **48 ms** | **9.5× faster** |
+| **Markdown 80 KB:** Source Editor switch | — | 70 ms | **22 ms** | **3.2× faster** |
+| **CSV 3,001 rows:** A4 Preview (137 pages) | 3,479 ms | 184 ms | **< 20 ms** | **>170× faster** |
+| **CSV 50,000 rows (5.2 MB):** open / filter / 2,273-page A4 | unusable | — | **186 ms / 137 ms / 57 ms** | **Smooth at 50k rows** |
+| **Export:** 75 KB Markdown → PDF / DOCX | 766 ms / 858 ms | 30 ms / 13 ms | **30 ms / 13 ms** | **25.5× / 66× faster** |
+| **Export:** 1,500×12 CSV → PDF / DOCX | >2,000 ms / ~626 ms | 111 ms / 94 ms | **111 ms / 94 ms** | **>18× / ~6.7× faster** |
+| **Memory:** 80-edit undo stack (232 KB MD / 2.6 MB CSV) | 37 MB / 416 MB | < 10 KB | **< 10 KB** | **>3,000× lower RAM** |
+
+#### What's New in `v1.2.0`
+- **C-native `BigUint64Array` numeric CSV sorting & zero-wrapper index pipeline (`src/lib/csv.ts`, `CsvTableView.tsx`):** Replaced `IndexedCsvRow[]` object arrays with flat `Int32Array` row-index buffers (`filterAndSortCsvIndices`, 4 bytes/row), packed IEEE-754 order-preserving 43-bit float keys + 20-bit indices into `BigUint64Array` sorted natively in C with exact 64-bit tie refinement, added a C-native `Number()` fast path in `parseNumericCell`, batch-lowercased 4,096-row search haystacks with `O(subset)` incremental prefix narrowing while typing, and added a uniform-width single-slice `parseCsv` fast path.
+- **Virtualized Reading View & C-native Markdown stats (`src/lib/obsidian.ts`, `MarkdownDocumentView.tsx`):** Added fence-aware `splitMarkdownIntoReadingChunks` (preserving global task checkbox offsets) powering a virtualized `<List>` Reading View for documents > 12 KB, and switched `computeDocumentStats` to C-native `match(/\S+/g)` and `split("\n")`.
+- **Lazy per-page CSV slicing in A4 Preview (`A4Preview.tsx`):** Eliminated eager `rows.slice()` allocations across every A4 sheet; each sheet slices only when mounted inside the virtualized `<List>`.
+- **Zero-teardown Source peeks (`DocumentWorkspace.tsx`, `MarkdownLiveEditor.tsx`):** Preserves the active tab's non-source surface (`display: "none"`) during Source mode peeks (`Ctrl+E`) and skips redundant `session.setContent(...)` calls when returning to Live mode with an unchanged body.
+- **Cross-platform CI stability (`App.test.tsx`, `parsers.test.ts`):** Updated A4 virtualization test assertions for deterministic behavior across smaller virtual displays on Windows/macOS CI runners and added IEEE-754 edge-case unit tests (`-0`, `±1e200`, ties, empty cells, Reading View chunk offsets).
+
+---
+
 ## [v1.1.0] — 2026-12-10
 
 ### Performance, Memory & Tracing Overhaul

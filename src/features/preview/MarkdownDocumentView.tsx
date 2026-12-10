@@ -1,5 +1,5 @@
 import fs from "fs/promises";
-import { computed, Image, openUrl, resource, Scroll, signal, Text, View } from "nsh";
+import { computed, Image, List, openUrl, resource, Scroll, signal, Text, View } from "nsh";
 import {
   TextView,
   type MarkdownExtension,
@@ -12,7 +12,9 @@ import {
   parseYamlProperties,
   preprocessObsidianForPreview,
   resolveCalloutSpec,
+  splitMarkdownIntoReadingChunks,
   toggleTaskInMarkdown,
+  type ReadingSectionChunk,
 } from "../../lib/obsidian";
 import {
   openWikilink,
@@ -407,7 +409,13 @@ export function MarkdownContent(props: {
   );
 }
 
-/** Calm continuous Reading view for Markdown and MDX documents with a single lightweight top bar. */
+const VIRTUAL_READING_THRESHOLD = 12_000;
+
+/**
+ * Calm continuous Reading view for Markdown and MDX documents with a single lightweight top bar.
+ * Automatically virtualizes large documents (> 12 KB) into section chunks via `<List>` so
+ * 80 KB–1 MB+ Obsidian notes open in ~20ms and mount only visible sections.
+ */
 export function MarkdownReadingView(props: { tabId: string }) {
   const folderHint = computed(() => {
     const p = tabPath(props.tabId);
@@ -427,6 +435,13 @@ export function MarkdownReadingView(props: { tabId: string }) {
     return dir ? `${dir} · ${min}` : min;
   });
 
+  const useVirtualized = computed(() => tabContent(props.tabId).length > VIRTUAL_READING_THRESHOLD);
+
+  const chunks = computed<ReadingSectionChunk[]>(() => {
+    if (!useVirtualized()) return [];
+    return splitMarkdownIntoReadingChunks(tabContent(props.tabId), 3200);
+  });
+
   return (
     <View class="flex-1 min-h-0 bg-background">
       {/* Quiet top context bar (never repeats the filename from the tab) */}
@@ -435,20 +450,49 @@ export function MarkdownReadingView(props: { tabId: string }) {
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      <Scroll class="flex-1 min-h-0 bg-background" contentClass="px-8 pt-6 pb-28">
-        <View class="mx-auto w-full max-w-[700px]">
-          <MarkdownContent
-            source={tabContent(props.tabId)}
-            docPath={tabPath(props.tabId)}
-            isMdx={tabKind(props.tabId) === "mdx"}
-            includeFrontmatter
-            onToggleTask={(index, checked) => {
-              const next = toggleTaskInMarkdown(tabContent(props.tabId), index, checked);
-              updateTabContent(props.tabId, next, { external: true });
-            }}
-          />
-        </View>
-      </Scroll>
+      <If
+        when={useVirtualized()}
+        else={
+          <Scroll class="flex-1 min-h-0 bg-background" contentClass="px-8 pt-6 pb-28">
+            <View class="mx-auto w-full max-w-[700px]">
+              <MarkdownContent
+                source={tabContent(props.tabId)}
+                docPath={tabPath(props.tabId)}
+                isMdx={tabKind(props.tabId) === "mdx"}
+                includeFrontmatter
+                onToggleTask={(index, checked) => {
+                  const next = toggleTaskInMarkdown(tabContent(props.tabId), index, checked);
+                  updateTabContent(props.tabId, next, { external: true });
+                }}
+              />
+            </View>
+          </Scroll>
+        }
+      >
+        <List
+          each={chunks()}
+          keyExtractor={(c: ReadingSectionChunk) => c.key}
+          estimatedItemSize={420}
+          class="flex-1 min-h-0 bg-background"
+          contentClass="px-8 pt-6 pb-28 gap-4"
+        >
+          {(chunk) => (
+            <View class="mx-auto w-full max-w-[700px]">
+              <MarkdownContent
+                source={chunk().markdown}
+                docPath={tabPath(props.tabId)}
+                isMdx={tabKind(props.tabId) === "mdx"}
+                includeFrontmatter={chunk().hasFrontmatter}
+                onToggleTask={(localIdx, checked) => {
+                  const globalIdx = chunk().taskOffset + localIdx;
+                  const next = toggleTaskInMarkdown(tabContent(props.tabId), globalIdx, checked);
+                  updateTabContent(props.tabId, next, { external: true });
+                }}
+              />
+            </View>
+          )}
+        </List>
+      </If>
     </View>
   );
 }

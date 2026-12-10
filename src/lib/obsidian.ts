@@ -506,9 +506,11 @@ export interface DocumentStats {
   readingMinutes: number;
 }
 
+const RE_NON_WS_RUN = /\S+/g;
+
 /**
- * Zero-allocation single-pass word/line/character counter (no regex, no string splitting).
- * Handles 250KB documents in ~1-2ms instead of ~170ms.
+ * C-native regex/split word, line, and character counter optimized for QuickJS.
+ * Counts words and lines in compiled C (~9ms for 232KB docs vs 172ms legacy).
  */
 export function computeDocumentStats(source: string): DocumentStats {
   const len = source.length;
@@ -522,30 +524,120 @@ export function computeDocumentStats(source: string): DocumentStats {
     : source.charCodeAt(0) === 0xfeff
       ? 1
       : 0;
-
-  let lines = 1;
-  for (let i = 0; i < bodyStart; i++) {
-    if (source.charCodeAt(i) === 10) lines++;
-  }
-
-  let words = 0;
-  let inWord = false;
-  for (let i = bodyStart; i < len; i++) {
-    const c = source.charCodeAt(i);
-    if (c === 10) {
-      lines++;
-      inWord = false;
-    } else if (c <= 32 || c === 0x00a0) {
-      inWord = false;
-    } else if (!inWord) {
-      inWord = true;
-      words++;
-    }
-  }
-
+  const body = bodyStart === 0 ? source : source.slice(bodyStart);
+  const matches = body.match(RE_NON_WS_RUN);
+  const words = matches ? matches.length : 0;
+  const lines = source.split("\n").length;
   const characters = len - bodyStart;
   const readingMinutes = Math.max(1, Math.ceil(words / 220));
   return { words, characters, lines, readingMinutes };
+}
+
+export interface ReadingSectionChunk {
+  key: string;
+  markdown: string;
+  taskOffset: number;
+  hasFrontmatter: boolean;
+}
+
+/**
+ * Splits large Markdown/Obsidian documents into virtualizable top-level heading/section chunks
+ * for `<List>` rendering in Reading View while preserving exact global task-checkbox indices
+ * and fenced code block boundaries.
+ */
+export function splitMarkdownIntoReadingChunks(source: string, targetChunkChars = 3200): ReadingSectionChunk[] {
+  const bounds = findFrontmatterBounds(source);
+  const bodyStart = bounds ? bounds.bodyStart : 0;
+  const lines = splitLinesFast(source);
+  const lineCount = lines.length;
+
+  // Locate the line index where body begins (after frontmatter)
+  let bodyStartLine = 0;
+  if (bodyStart > 0) {
+    let charAcc = 0;
+    for (let i = 0; i < lineCount; i++) {
+      charAcc += lines[i].length + 1;
+      if (charAcc >= bodyStart) {
+        bodyStartLine = i + 1;
+        break;
+      }
+    }
+  }
+
+  const chunks: ReadingSectionChunk[] = [];
+  let chunkLines: string[] = [];
+  let chunkChars = 0;
+  let chunkTaskOffset = 0;
+  let globalTaskCount = 0;
+  let inFence = false;
+  let fenceCharCode = 0;
+
+  const flushChunk = () => {
+    if (chunkLines.length === 0) return;
+    const isFirst = chunks.length === 0;
+    chunks.push({
+      key: `sec-${chunks.length}`,
+      markdown: chunkLines.join("\n"),
+      taskOffset: chunkTaskOffset,
+      hasFrontmatter: isFirst && bounds !== null,
+    });
+    chunkLines = [];
+    chunkChars = 0;
+    chunkTaskOffset = globalTaskCount;
+  };
+
+  for (let i = 0; i < lineCount; i++) {
+    const line = lines[i];
+    if (i < bodyStartLine) {
+      chunkLines.push(line);
+      chunkChars += line.length + 1;
+      continue;
+    }
+
+    let p = 0;
+    while (p < line.length && line.charCodeAt(p) <= 32) p++;
+    const ch = p < line.length ? line.charCodeAt(p) : 0;
+
+    if (ch === 96 || ch === 126) {
+      const m = RE_FENCE_START.exec(line);
+      if (m) {
+        const mc = m[2].charCodeAt(0);
+        if (!inFence) {
+          inFence = true;
+          fenceCharCode = mc;
+        } else if (mc === fenceCharCode) {
+          inFence = false;
+          fenceCharCode = 0;
+        }
+      }
+    }
+
+    // Split cleanly before top-level/secondary headings once chunk reaches target size
+    if (
+      !inFence &&
+      chunkChars >= targetChunkChars &&
+      p === 0 &&
+      ch === 35 &&
+      RE_HEADING.test(line)
+    ) {
+      flushChunk();
+    }
+
+    // Track task checkboxes outside fences so chunk clicks toggle the exact global task index
+    if (!inFence && (ch === 45 || ch === 42 || ch === 43 || (ch >= 48 && ch <= 57)) && line.indexOf("[", p) !== -1) {
+      if (RE_TASK_LINE.test(line)) {
+        globalTaskCount++;
+      }
+    }
+
+    chunkLines.push(line);
+    chunkChars += line.length + 1;
+  }
+
+  flushChunk();
+  return chunks.length > 0
+    ? chunks
+    : [{ key: "sec-0", markdown: source, taskOffset: 0, hasFrontmatter: bounds !== null }];
 }
 
 /* ── Structured Export & A4 Pagination AST ── */

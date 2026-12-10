@@ -62,6 +62,7 @@ import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
 export function MarkdownLiveEditor(props: { tabId: string }) {
   const initial = extractFrontmatter(tabContent(props.tabId));
   let lastRawYaml: string | null = initial.rawYaml;
+  let lastAppliedBody: string = initial.body;
   let lastSyncedRevision = tabExternalRevision(props.tabId);
   let suppressOutgoing = false;
   let pendingSync = false;
@@ -105,6 +106,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     if (!pendingSync) return;
     pendingSync = false;
     const mdBody = session.getMarkdown();
+    lastAppliedBody = mdBody;
     const combined = combineFrontmatter(lastRawYaml, mdBody);
     updateTabContent(props.tabId, combined, { external: false, recordUndo: false });
   };
@@ -124,7 +126,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     syncTimer = setTimeout(flushMarkdownToStore, 140);
   });
 
-  // Sync ONLY when externalRevision actually bumps (never re-parses content on local keystrokes!)
+  // Sync ONLY when externalRevision bumps AND body actually changed (makes Ctrl+E round-trips instant!)
   effect(() => {
     const extRev = tabExternalRevision(props.tabId);
     if (extRev === lastSyncedRevision) return;
@@ -136,6 +138,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     pendingSync = false;
     const parsed = extractFrontmatter(tabContent(props.tabId));
     lastRawYaml = parsed.rawYaml;
+    if (parsed.body === lastAppliedBody) return;
+    lastAppliedBody = parsed.body;
     suppressOutgoing = true;
     try {
       session.setContent(parsed.body, "markdown");

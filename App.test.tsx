@@ -25,11 +25,11 @@ test("launches CommaHash, loads sample vault, and switches Markdown view modes",
   await app.press("id:mode-source");
   await app.waitFor("Wrap");
 
-  // Switch to A4 Pages preview mode and verify multi-page layout
+  // Switch to A4 Pages preview mode and verify multi-page virtualized layout
   await app.press("id:mode-a4");
+  await app.waitFor("3 pages");
   await app.waitFor("Page 1 of 3");
   await app.waitFor("Page 2 of 3");
-  await app.waitFor("Page 3 of 3");
 
   // Toggle back to Live editor and verify keyboard shortcut for Source mode
   await app.press("id:mode-live");

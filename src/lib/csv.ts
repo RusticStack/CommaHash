@@ -28,21 +28,37 @@ const ASCII_COLLATOR =
 /** Lazy lowercased per-row search haystack cache keyed by rows array identity. */
 const rowSearchCache = new WeakMap<string[][], string[]>();
 
+/** Last filter match cache for O(subset) incremental prefix narrowing while typing. */
+let lastFilterCache: { rows: string[][]; query: string; indices: number[] } | null = null;
+
 function getRowSearchHaystack(rows: string[][]): string[] {
   let cached = rowSearchCache.get(rows);
   if (cached && cached.length === rows.length) return cached;
   const n = rows.length;
-  cached = new Array<string>(n);
+  if (n === 0) return [];
+  // Build raw row strings, then lowercase in ONE C-native call instead of N separate JS->C calls!
+  const joinedRows = new Array<string>(n);
   for (let i = 0; i < n; i++) {
     const cells = rows[i];
-    const m = cells.length;
-    if (m === 0) {
-      cached[i] = "";
-    } else if (m === 1) {
-      cached[i] = cells[0].toLowerCase();
-    } else {
-      cached[i] = cells.join("\u0000").toLowerCase();
+    joinedRows[i] = cells.length === 1 ? cells[0] : cells.join("\u0000");
+  }
+  if (n >= 256) {
+    // Batch lowercase in chunks (~8000 rows) to avoid huge single intermediate strings while minimizing C calls
+    cached = new Array<string>(n);
+    const BATCH = 4096;
+    for (let start = 0; start < n; start += BATCH) {
+      const end = Math.min(n, start + BATCH);
+      const blob = joinedRows.slice(start, end).join("\u0001").toLowerCase();
+      const parts = blob.split("\u0001");
+      if (parts.length === end - start) {
+        for (let k = 0; k < parts.length; k++) cached[start + k] = parts[k];
+      } else {
+        for (let k = start; k < end; k++) cached[k] = joinedRows[k].toLowerCase();
+      }
     }
+  } else {
+    cached = new Array<string>(n);
+    for (let i = 0; i < n; i++) cached[i] = joinedRows[i].toLowerCase();
   }
   rowSearchCache.set(rows, cached);
   return cached;
@@ -68,7 +84,6 @@ export function detectCsvDelimiter(text: string, filePath?: string | null): CsvD
     let end = lineEnd;
     if (end > i && text.charCodeAt(end - 1) === 13) end--;
 
-    // Check if line has non-whitespace
     let p = i;
     while (p < end && text.charCodeAt(p) <= 32) p++;
     if (p < end) {
@@ -116,7 +131,7 @@ function parseQuotedCsvRecord(line: string, delimiter: CsvDelimiter): string[] |
       let closed = false;
       while (i < len) {
         const q = line.indexOf('"', i);
-        if (q === -1) return null; // unclosed quote -> multiline record
+        if (q === -1) return null;
         if (q + 1 < len && line.charCodeAt(q + 1) === 34) {
           if (built === null) built = line.slice(segStart, q + 1);
           else built += line.slice(segStart, q + 1);
@@ -169,7 +184,6 @@ export function parseCsv(
   const text = len > 0 && rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
   const delimiter = explicitDelimiter ?? detectCsvDelimiter(text, filePath);
 
-  // Fast blank check without allocating trimmed copy
   let firstNonWs = 0;
   const tLen = text.length;
   while (firstNonWs < tLen && text.charCodeAt(firstNonWs) <= 32) firstNonWs++;
@@ -182,31 +196,32 @@ export function parseCsv(
     };
   }
 
-  // Split lines in compiled C
+  const hasCR = text.indexOf("\r") !== -1;
+  const hasQuotes = text.indexOf('"') !== -1;
   const rawLines = text.split("\n");
   const lineCount = rawLines.length;
   const records: string[][] = [];
   let maxCols = 1;
+  let allSameWidth = true;
+  let firstWidth = -1;
   let idx = 0;
 
   while (idx < lineCount) {
     let line = rawLines[idx];
-    const lLen = line.length;
-    if (lLen > 0 && line.charCodeAt(lLen - 1) === 13) {
-      line = line.slice(0, lLen - 1);
+    if (hasCR && line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
+      line = line.slice(0, -1);
     }
 
     let rec: string[];
-    if (line.indexOf('"') === -1) {
-      // Unquoted line: 100% C-native split!
+    if (!hasQuotes || line.indexOf('"') === -1) {
       rec = line.split(delimiter);
     } else {
       let parsed = parseQuotedCsvRecord(line, delimiter);
       while (parsed === null && idx + 1 < lineCount) {
         idx++;
         let nextLine = rawLines[idx];
-        if (nextLine.length > 0 && nextLine.charCodeAt(nextLine.length - 1) === 13) {
-          nextLine = nextLine.slice(0, nextLine.length - 1);
+        if (hasCR && nextLine.length > 0 && nextLine.charCodeAt(nextLine.length - 1) === 13) {
+          nextLine = nextLine.slice(0, -1);
         }
         line = `${line}\n${nextLine}`;
         parsed = parseQuotedCsvRecord(line, delimiter);
@@ -215,11 +230,13 @@ export function parseCsv(
     }
 
     records.push(rec);
-    if (rec.length > maxCols) maxCols = rec.length;
+    const rLen = rec.length;
+    if (firstWidth === -1) firstWidth = rLen;
+    else if (rLen !== firstWidth) allSameWidth = false;
+    if (rLen > maxCols) maxCols = rLen;
     idx++;
   }
 
-  // Drop trailing blank line record produced by final newline
   while (
     records.length > 1 &&
     records[records.length - 1].length === 1 &&
@@ -236,19 +253,25 @@ export function parseCsv(
     headers[c] = title || `Column ${c + 1}`;
   }
 
-  const rows: string[][] = [];
+  let rows: string[][];
   const recLen = records.length;
-  for (let r = 1; r < recLen; r++) {
-    const rec = records[r];
-    if (rec.length === 1 && maxCols > 1 && rec[0].trim() === "") continue;
-    if (rec.length === maxCols) {
-      rows.push(rec);
-    } else {
-      const normalized = new Array<string>(maxCols);
-      const copyLen = rec.length < maxCols ? rec.length : maxCols;
-      for (let c = 0; c < copyLen; c++) normalized[c] = rec[c];
-      for (let c = copyLen; c < maxCols; c++) normalized[c] = "";
-      rows.push(normalized);
+  if (allSameWidth && firstWidth === maxCols && recLen > 1) {
+    // Fast path: uniform CSV width -> single slice with zero per-row validation/padding!
+    rows = records.slice(1);
+  } else {
+    rows = [];
+    for (let r = 1; r < recLen; r++) {
+      const rec = records[r];
+      if (rec.length === 1 && maxCols > 1 && rec[0].trim() === "") continue;
+      if (rec.length === maxCols) {
+        rows.push(rec);
+      } else {
+        const normalized = new Array<string>(maxCols);
+        const copyLen = rec.length < maxCols ? rec.length : maxCols;
+        for (let c = 0; c < copyLen; c++) normalized[c] = rec[c];
+        for (let c = copyLen; c < maxCols; c++) normalized[c] = "";
+        rows.push(normalized);
+      }
     }
   }
 
@@ -257,12 +280,20 @@ export function parseCsv(
 }
 
 /**
- * Zero-regex fast numeric / currency / percentage parser for smart numeric sorting & right alignment.
- * Accepts optional leading currency ($ € £ ¥ +), thousands commas, spaces, trailing %, and signed decimals.
+ * C-native `Number()` fast-path + zero-regex fallback parser for numeric / currency / percentage cells.
  */
 export function parseNumericCell(value: string): number | null {
   const len = value.length;
   if (len === 0) return null;
+
+  // Ultra-fast C-native Number() path for standard numbers (90%+ of numeric CSV cells!)
+  const cFirst = value.charCodeAt(0);
+  if ((cFirst >= 48 && cFirst <= 57) || cFirst === 45 || cFirst === 43 || cFirst === 46) {
+    const direct = Number(value);
+    if (direct === direct && Number.isFinite(direct)) {
+      return direct;
+    }
+  }
 
   let start = 0;
   let end = len;
@@ -270,7 +301,7 @@ export function parseNumericCell(value: string): number | null {
   while (end > start && value.charCodeAt(end - 1) <= 32) end--;
   if (start >= end) return null;
 
-  // Strip optional leading currency symbol or '+'
+  // Strip optional leading currency symbol ($ € £ ¥ +)
   const c0 = value.charCodeAt(start);
   if (c0 === 36 || c0 === 43 || c0 === 0x20ac || c0 === 0x00a3 || c0 === 0x00a5) {
     start++;
@@ -285,7 +316,6 @@ export function parseNumericCell(value: string): number | null {
     if (start >= end) return null;
   }
 
-  // Fast path: check if plain ASCII number without commas/spaces/percent inside
   let neg = false;
   let p = start;
   const first = value.charCodeAt(p);
@@ -297,7 +327,6 @@ export function parseNumericCell(value: string): number | null {
   }
   if (p >= end) return null;
 
-  // Parse integer + fractional part directly when no scientific notation, else fallback to Number()
   let intPart = 0;
   let fracPart = 0;
   let fracDiv = 1;
@@ -320,7 +349,6 @@ export function parseNumericCell(value: string): number | null {
       if (sawDot) return null;
       sawDot = true;
     } else if (code === 44 || code === 37 || code <= 32) {
-      // Ignore thousands commas, percent, inner spaces (matches legacy replace(/[%,\s]/g, ""))
       continue;
     } else if (code === 101 || code === 69) {
       needsFallback = true;
@@ -429,167 +457,244 @@ export interface IndexedCsvRow {
   cells: string[];
 }
 
+// Reusable 8-byte buffer for IEEE-754 f64 -> order-preserving 43-bit sortable key conversion
+const SORT_F64_BUF = new Float64Array(1);
+const SORT_U32_VIEW = new Uint32Array(SORT_F64_BUF.buffer);
+const IS_LITTLE_ENDIAN = (() => {
+  SORT_F64_BUF[0] = 1.0; // IEEE-754 0x3FF00000_00000000
+  return SORT_U32_VIEW[1] === 0x3ff00000;
+})();
+const F64_HI_IDX = IS_LITTLE_ENDIAN ? 1 : 0;
+const F64_LO_IDX = IS_LITTLE_ENDIAN ? 0 : 1;
+// Bit 63 = 1 for empty cells so every finite float (bit 63 = 0, top 43 bits in bits 62..20) sorts before empty
+const EMPTY_KEY_TOP = 0x80000000000n << 20n;
+const INDEX_MASK = 0xfffffn; // 20-bit index supports up to 1,048,576 rows
+
 /**
- * Filters and sorts CSV rows using cached row haystacks and a Schwartzian key-extraction
- * pass (Float64Array for numeric columns, pre-lowercased keys + cached Collator for text).
+ * Zero-wrapper-object CSV filter & sort returning a compact `Int32Array` of source row indices.
+ * - Batch-lowercased cached search haystacks + O(subset) incremental prefix narrowing while typing
+ * - C-native `BigUint64Array.prototype.sort()` for numeric columns (zero JS comparator callbacks)
+ * - Exact IEEE-754 f64 tie verification + stable original row index tie-breaking
  */
+export function filterAndSortCsvIndices(
+  rows: string[][],
+  query: string,
+  sort: CsvSortSpec | null,
+  columns: CsvColumnMeta[],
+): Int32Array {
+  const q = query.trim().toLowerCase();
+  const rowCount = rows.length;
+  let matchIndices: Int32Array;
+  let m: number;
+
+  if (!q) {
+    matchIndices = new Int32Array(rowCount);
+    for (let i = 0; i < rowCount; i++) matchIndices[i] = i;
+    m = rowCount;
+    lastFilterCache = null;
+  } else {
+    const haystack = getRowSearchHaystack(rows);
+    const matched: number[] = [];
+    if (lastFilterCache && lastFilterCache.rows === rows && q.startsWith(lastFilterCache.query)) {
+      const prev = lastFilterCache.indices;
+      for (let i = 0; i < prev.length; i++) {
+        const idx = prev[i];
+        if (haystack[idx].indexOf(q) !== -1) matched.push(idx);
+      }
+    } else {
+      for (let i = 0; i < rowCount; i++) {
+        if (haystack[i].indexOf(q) !== -1) matched.push(i);
+      }
+    }
+    lastFilterCache = { rows, query: q, indices: matched };
+    m = matched.length;
+    matchIndices = new Int32Array(m);
+    for (let i = 0; i < m; i++) matchIndices[i] = matched[i];
+  }
+
+  if (sort && sort.columnIndex >= 0 && sort.columnIndex < columns.length && m > 1) {
+    const colIdx = sort.columnIndex;
+    const dir = sort.direction === "asc" ? 1 : -1;
+    const numeric = columns[colIdx]?.isNumeric ?? false;
+
+    if (numeric) {
+      const numKeys = new Float64Array(m);
+      const isEmpty = new Uint8Array(m);
+      let anyNonNumeric = false;
+      let rawText: string[] | null = null;
+
+      for (let i = 0; i < m; i++) {
+        const raw = rows[matchIndices[i]][colIdx] ?? "";
+        if (raw.length === 0) {
+          isEmpty[i] = 1;
+          numKeys[i] = Number.NaN;
+        } else {
+          const parsed = parseNumericCell(raw);
+          if (parsed !== null) {
+            numKeys[i] = parsed;
+          } else {
+            const trimmed = raw.trim();
+            if (trimmed.length === 0) {
+              isEmpty[i] = 1;
+              numKeys[i] = Number.NaN;
+            } else {
+              numKeys[i] = Number.NaN;
+              anyNonNumeric = true;
+              if (!rawText) rawText = new Array<string>(m);
+              rawText[i] = trimmed;
+            }
+          }
+        }
+      }
+
+      if (!anyNonNumeric && m <= 1_048_576 && typeof BigUint64Array === "function") {
+        const packed = new BigUint64Array(m);
+        for (let i = 0; i < m; i++) {
+          if (isEmpty[i]) {
+            packed[i] = EMPTY_KEY_TOP | BigInt(i);
+          } else {
+            const v = dir === 1 ? numKeys[i] : -numKeys[i];
+            SORT_F64_BUF[0] = v === 0 ? 0 : v;
+            let hi = SORT_U32_VIEW[F64_HI_IDX];
+            let lo = SORT_U32_VIEW[F64_LO_IDX];
+            if (hi & 0x80000000) {
+              hi = ~hi >>> 0;
+              lo = ~lo >>> 0;
+            } else {
+              hi = (hi ^ 0x80000000) >>> 0;
+            }
+            // Top 43 bits (preserving flipped sign bit at bit 42) sit in bits 62..20; bit 63 stays 0.
+            const top43 = (BigInt(hi) << 11n) | BigInt(lo >>> 21);
+            packed[i] = (top43 << 20n) | BigInt(i);
+          }
+        }
+        packed.sort();
+
+        const order = new Int32Array(m);
+        for (let i = 0; i < m; i++) order[i] = Number(packed[i] & INDEX_MASK);
+
+        for (let i = 1; i < m; i++) {
+          if ((packed[i] >> 20n) === (packed[i - 1] >> 20n) && !isEmpty[order[i]]) {
+            let j = i;
+            while (j > 0 && (packed[j] >> 20n) === (packed[j - 1] >> 20n)) {
+              const ia = order[j - 1];
+              const ib = order[j];
+              const na = numKeys[ia];
+              const nb = numKeys[ib];
+              const swap =
+                na !== nb ? (dir === 1 ? na > nb : na < nb) : matchIndices[ia] > matchIndices[ib];
+              if (!swap) break;
+              order[j - 1] = ib;
+              order[j] = ia;
+              j--;
+            }
+          }
+        }
+
+        const out = new Int32Array(m);
+        for (let i = 0; i < m; i++) out[i] = matchIndices[order[i]];
+        return out;
+      }
+
+      const order = new Array<number>(m);
+      for (let i = 0; i < m; i++) order[i] = i;
+      order.sort((ia, ib) => {
+        const ea = isEmpty[ia];
+        const eb = isEmpty[ib];
+        if (ea !== eb) return ea ? 1 : -1;
+        if (ea) return matchIndices[ia] - matchIndices[ib];
+        const na = numKeys[ia];
+        const nb = numKeys[ib];
+        if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+          if (na !== nb) return (na - nb) * dir;
+          return matchIndices[ia] - matchIndices[ib];
+        }
+        const av = rawText?.[ia] ?? (rows[matchIndices[ia]][colIdx] ?? "").trim();
+        const bv = rawText?.[ib] ?? (rows[matchIndices[ib]][colIdx] ?? "").trim();
+        if (av === bv) return matchIndices[ia] - matchIndices[ib];
+        const cmp = ASCII_COLLATOR ? ASCII_COLLATOR.compare(av, bv) : av < bv ? -1 : 1;
+        return cmp * dir;
+      });
+      const out = new Int32Array(m);
+      for (let i = 0; i < m; i++) out[i] = matchIndices[order[i]];
+      return out;
+    }
+
+    const order = new Array<number>(m);
+    const keys = new Array<string>(m);
+    const isEmpty = new Uint8Array(m);
+    let hasDigitsOrNonAscii = false;
+
+    for (let i = 0; i < m; i++) {
+      order[i] = i;
+      const raw = rows[matchIndices[i]][colIdx] ?? "";
+      const trimmed =
+        raw.length > 0 && (raw.charCodeAt(0) <= 32 || raw.charCodeAt(raw.length - 1) <= 32)
+          ? raw.trim()
+          : raw;
+      if (trimmed.length === 0) {
+        isEmpty[i] = 1;
+        keys[i] = "";
+      } else {
+        const low = trimmed.toLowerCase();
+        keys[i] = low;
+        if (!hasDigitsOrNonAscii) {
+          for (let k = 0; k < low.length; k++) {
+            const cc = low.charCodeAt(k);
+            if (cc > 127 || (cc >= 48 && cc <= 57)) {
+              hasDigitsOrNonAscii = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!hasDigitsOrNonAscii) {
+      order.sort((ia, ib) => {
+        const ea = isEmpty[ia];
+        const eb = isEmpty[ib];
+        if (ea !== eb) return ea ? 1 : -1;
+        if (ea) return matchIndices[ia] - matchIndices[ib];
+        const a = keys[ia];
+        const b = keys[ib];
+        if (a === b) return matchIndices[ia] - matchIndices[ib];
+        return (a < b ? -1 : 1) * dir;
+      });
+    } else {
+      order.sort((ia, ib) => {
+        const ea = isEmpty[ia];
+        const eb = isEmpty[ib];
+        if (ea !== eb) return ea ? 1 : -1;
+        if (ea) return matchIndices[ia] - matchIndices[ib];
+        const a = keys[ia];
+        const b = keys[ib];
+        if (a === b) return matchIndices[ia] - matchIndices[ib];
+        const cmp = ASCII_COLLATOR ? ASCII_COLLATOR.compare(a, b) : a < b ? -1 : 1;
+        return cmp !== 0 ? cmp * dir : matchIndices[ia] - matchIndices[ib];
+      });
+    }
+
+    const out = new Int32Array(m);
+    for (let i = 0; i < m; i++) out[i] = matchIndices[order[i]];
+    return out;
+  }
+
+  return matchIndices;
+}
+
+/** Filters and sorts CSV rows while keeping each row's original source index for editing. */
 export function filterAndSortCsvRows(
   rows: string[][],
   query: string,
   sort: CsvSortSpec | null,
   columns: CsvColumnMeta[],
 ): IndexedCsvRow[] {
-  const q = query.trim().toLowerCase();
-  const rowCount = rows.length;
-  let matchIndices: number[];
-
-  if (!q) {
-    matchIndices = new Array<number>(rowCount);
-    for (let i = 0; i < rowCount; i++) matchIndices[i] = i;
-  } else {
-    const haystack = getRowSearchHaystack(rows);
-    matchIndices = [];
-    for (let i = 0; i < rowCount; i++) {
-      if (haystack[i].indexOf(q) !== -1) {
-        matchIndices.push(i);
-      }
-    }
-  }
-
-  const m = matchIndices.length;
-  if (sort && sort.columnIndex >= 0 && sort.columnIndex < columns.length && m > 1) {
-    const colIdx = sort.columnIndex;
-    const dir = sort.direction === "asc" ? 1 : -1;
-    const numeric = columns[colIdx]?.isNumeric ?? false;
-
-    // Order positions 0..m-1 so sort keys can be indexed directly in O(1)
-    const order = new Array<number>(m);
-    for (let i = 0; i < m; i++) order[i] = i;
-
-    if (numeric) {
-      const numKeys = new Float64Array(m);
-      const isEmpty = new Uint8Array(m);
-      const rawText = new Array<string>(m);
-      let anyNonNumeric = false;
-
-      for (let i = 0; i < m; i++) {
-        const raw = rows[matchIndices[i]][colIdx] ?? "";
-        const trimmed =
-          raw.length > 0 && (raw.charCodeAt(0) <= 32 || raw.charCodeAt(raw.length - 1) <= 32)
-            ? raw.trim()
-            : raw;
-        rawText[i] = trimmed;
-        if (trimmed.length === 0) {
-          isEmpty[i] = 1;
-          numKeys[i] = Number.NaN;
-        } else {
-          const parsed = parseNumericCell(trimmed);
-          if (parsed !== null) {
-            numKeys[i] = parsed;
-          } else {
-            numKeys[i] = Number.NaN;
-            anyNonNumeric = true;
-          }
-        }
-      }
-
-      if (!anyNonNumeric) {
-        // Pure numeric fast path: zero string comparisons inside sort!
-        order.sort((ia, ib) => {
-          const ea = isEmpty[ia];
-          const eb = isEmpty[ib];
-          if (ea !== eb) return ea ? 1 : -1;
-          if (ea) return matchIndices[ia] - matchIndices[ib];
-          const diff = numKeys[ia] - numKeys[ib];
-          if (diff !== 0) return diff * dir;
-          return matchIndices[ia] - matchIndices[ib];
-        });
-      } else {
-        order.sort((ia, ib) => {
-          const ea = isEmpty[ia];
-          const eb = isEmpty[ib];
-          if (ea !== eb) return ea ? 1 : -1;
-          if (ea) return matchIndices[ia] - matchIndices[ib];
-          const na = numKeys[ia];
-          const nb = numKeys[ib];
-          if (!Number.isNaN(na) && !Number.isNaN(nb)) {
-            if (na !== nb) return (na - nb) * dir;
-            return matchIndices[ia] - matchIndices[ib];
-          }
-          const av = rawText[ia];
-          const bv = rawText[ib];
-          if (av === bv) return matchIndices[ia] - matchIndices[ib];
-          const cmp = ASCII_COLLATOR ? ASCII_COLLATOR.compare(av, bv) : av < bv ? -1 : 1;
-          return cmp * dir;
-        });
-      }
-    } else {
-      const keys = new Array<string>(m);
-      const isEmpty = new Uint8Array(m);
-      let hasDigitsOrNonAscii = false;
-
-      for (let i = 0; i < m; i++) {
-        const raw = rows[matchIndices[i]][colIdx] ?? "";
-        const trimmed =
-          raw.length > 0 && (raw.charCodeAt(0) <= 32 || raw.charCodeAt(raw.length - 1) <= 32)
-            ? raw.trim()
-            : raw;
-        if (trimmed.length === 0) {
-          isEmpty[i] = 1;
-          keys[i] = "";
-        } else {
-          const low = trimmed.toLowerCase();
-          keys[i] = low;
-          if (!hasDigitsOrNonAscii) {
-            for (let k = 0; k < low.length; k++) {
-              const cc = low.charCodeAt(k);
-              if (cc > 127 || (cc >= 48 && cc <= 57)) {
-                hasDigitsOrNonAscii = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!hasDigitsOrNonAscii) {
-        // Pure alphabetic ASCII fast path: direct UTF-16 comparison without Collator overhead
-        order.sort((ia, ib) => {
-          const ea = isEmpty[ia];
-          const eb = isEmpty[ib];
-          if (ea !== eb) return ea ? 1 : -1;
-          if (ea) return matchIndices[ia] - matchIndices[ib];
-          const a = keys[ia];
-          const b = keys[ib];
-          if (a === b) return matchIndices[ia] - matchIndices[ib];
-          return (a < b ? -1 : 1) * dir;
-        });
-      } else {
-        order.sort((ia, ib) => {
-          const ea = isEmpty[ia];
-          const eb = isEmpty[ib];
-          if (ea !== eb) return ea ? 1 : -1;
-          if (ea) return matchIndices[ia] - matchIndices[ib];
-          const a = keys[ia];
-          const b = keys[ib];
-          if (a === b) return matchIndices[ia] - matchIndices[ib];
-          const cmp = ASCII_COLLATOR ? ASCII_COLLATOR.compare(a, b) : a < b ? -1 : 1;
-          return cmp !== 0 ? cmp * dir : matchIndices[ia] - matchIndices[ib];
-        });
-      }
-    }
-
-    const result = new Array<IndexedCsvRow>(m);
-    for (let i = 0; i < m; i++) {
-      const srcIdx = matchIndices[order[i]];
-      result[i] = { sourceIndex: srcIdx, cells: rows[srcIdx] };
-    }
-    return result;
-  }
-
+  const indices = filterAndSortCsvIndices(rows, query, sort, columns);
+  const m = indices.length;
   const result = new Array<IndexedCsvRow>(m);
   for (let i = 0; i < m; i++) {
-    const srcIdx = matchIndices[i];
+    const srcIdx = indices[i];
     result[i] = { sourceIndex: srcIdx, cells: rows[srcIdx] };
   }
   return result;
