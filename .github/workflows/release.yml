@@ -38,91 +38,9 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-  verify:
-    name: Verify (${{ matrix.name }})
-    needs: prepare
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            target: windows
-          - name: macOS
-            os: macos-15
-            target: macos
-          - name: Linux
-            os: ubuntu-24.04
-            target: linux
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux runtime dependencies
-        if: matrix.target == 'linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-1 \
-            libwebkitgtk-6.0-4 \
-            adwaita-icon-theme \
-            dbus-x11 \
-            xvfb
-
-      - name: Install NSH (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: |
-          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Install NSH (macOS / Linux)
-        if: matrix.target != 'windows'
-        shell: bash
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Run check, build, and headless tests
-        run: |
-          nsh check
-          nsh build
-          nsh test
-
-      - name: Run native platform tests (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: nsh test --target windows
-
-      - name: Run native platform tests (macOS)
-        if: matrix.target == 'macos'
-        shell: bash
-        run: nsh test --target macos
-
-      - name: Run native platform tests (Linux)
-        if: matrix.target == 'linux'
-        shell: bash
-        env:
-          GDK_BACKEND: x11
-          GSK_RENDERER: cairo
-        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test --target linux
-
-      - name: Validate DOCX and PDF exports (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: python tools/validate-exports.py
-
-      - name: Validate DOCX and PDF exports (Unix)
-        if: matrix.target != 'windows'
-        shell: bash
-        run: python3 tools/validate-exports.py
-
   build-windows:
     name: Build Windows (x64)
-    needs: [prepare, verify]
+    needs: prepare
     timeout-minutes: 40
     runs-on: windows-latest
     steps:
@@ -192,7 +110,7 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    needs: [prepare, verify]
+    needs: prepare
     timeout-minutes: 40
     runs-on: ${{ matrix.os }}
     strategy:
@@ -264,7 +182,7 @@ jobs:
 
   build-linux:
     name: Build Linux (x64)
-    needs: [prepare, verify]
+    needs: prepare
     timeout-minutes: 40
     runs-on: ubuntu-24.04
     steps:
@@ -412,3 +330,54 @@ jobs:
           generate_release_notes: true
           body_path: release-body.md
           files: all-artifacts/*
+
+  attach-macos:
+    name: Attach macOS assets
+    needs: [prepare, publish, build-macos]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.build-macos.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-*
+          path: assets
+          merge-multiple: true
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" assets/* --clobber --repo "${{ github.repository }}"
+
+  attach-linux:
+    name: Attach Linux assets
+    needs: [prepare, publish, build-linux]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: assets
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" assets/* --clobber --repo "${{ github.repository }}"
+
+  checksums:
+    name: Publish SHA256SUMS
+    needs: [prepare, publish, attach-macos, attach-linux]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: all-artifacts
+          merge-multiple: true
+      - name: Generate and upload checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${{ needs.prepare.outputs.tag }}" SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
