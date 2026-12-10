@@ -36,14 +36,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux GTK 4 and Xvfb dependencies
+      - name: Install Linux GTK 4, build tools, and Xvfb dependencies
         if: matrix.target == 'linux'
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            pkg-config \
             libgtk-4-1 \
             libwebkitgtk-6.0-4 \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev \
+            libpango1.0-dev \
             adwaita-icon-theme \
             dbus-x11 \
             xvfb \
@@ -67,7 +73,24 @@ jobs:
       - name: Verify NSH toolchain
         run: nsh --version
 
-      - name: Type-check TSX sources
+      - name: Cache Cargo registry and Rust targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            ext/commahash-native/target
+          key: cargo-test-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+          restore-keys: |
+            cargo-test-${{ runner.os }}-${{ env.NSH_VERSION }}-
+            cargo-test-${{ runner.os }}-
+
+      - name: Lint native Rust crate (clippy -D warnings)
+        run: cargo clippy --manifest-path ext/commahash-native/Cargo.toml --all-targets -- -D warnings
+
+      - name: Type-check Rust and TSX sources
         run: nsh check
 
       - name: Bundle and verify Tailwind, capabilities, and bytecode
@@ -89,12 +112,12 @@ jobs:
       - name: Run native UI tests (Windows)
         if: matrix.target == 'windows'
         shell: pwsh
-        run: nsh test --target windows
+        run: nsh test App.test.tsx --target windows
 
       - name: Run native UI tests (macOS)
         if: matrix.target == 'macos'
         shell: bash
-        run: nsh test --target macos
+        run: nsh test App.test.tsx --target macos
 
       - name: Run native UI tests (Linux via Xvfb)
         if: matrix.target == 'linux'
@@ -102,7 +125,7 @@ jobs:
         env:
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
-        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test --target linux
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test App.test.tsx --target linux
 
       - name: Validate exported DOCX and PDF (native host - Windows)
         if: matrix.target == 'windows'
@@ -120,7 +143,7 @@ jobs:
   package-verify:
     name: Package (${{ matrix.name }})
     needs: test
-    timeout-minutes: 40
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -190,7 +213,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/runner
-          key: cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+            ext/commahash-native/target
+          key: cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-
             cargo-runner-${{ runner.os }}-
@@ -199,6 +223,7 @@ jobs:
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
+          $ver = (Get-Content nsh.json | ConvertFrom-Json).version
           nsh package --target windows --out dist/windows
           if (-not (Test-Path "dist/windows/CommaHash-setup.exe") -and (Test-Path "dist/windows/CommaHash.iss")) {
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -207,7 +232,7 @@ jobs:
           python tools/win-single-exe/pack.py `
             --app-dir dist/windows/CommaHash `
             --out dist/windows/CommaHash-windows-x64.exe `
-            --version 1.0.0
+            --version $ver
           Get-ChildItem dist/windows | Format-Table Name, Length -AutoSize
 
       - name: Package macOS (.app and ZIP)

@@ -14,8 +14,8 @@ import {
   setA4ShowHeader,
   setA4Zoom,
   tabContent,
+  tabCsvSheet,
   tabKind,
-  tabParsedCsv,
   tabPath,
   tabTitle,
   type A4MarginPreset,
@@ -76,12 +76,12 @@ export function A4Preview(props: { tabId: string }) {
 
   const csvPages = computed<CsvA4PageItem[]>(() => {
     if (kind() !== "csv") return [];
-    const parsed = tabParsedCsv(props.tabId);
+    const sheet = tabCsvSheet(props.tabId);
     const rowsPerPage = a4MarginPreset() === "narrow" ? 28 : a4MarginPreset() === "wide" ? 18 : 22;
-    const rowLen = parsed.rows.length;
+    const rowLen = sheet.rowCount;
     const total = Math.max(1, rowLen);
     const pageCount = Math.ceil(total / rowsPerPage);
-    // Store only lightweight page bounds (zero eager rows.slice() across 2,000+ pages!)
+    // Store only lightweight page bounds (zero eager row materialization across 2,000+ pages!)
     const chunks = new Array<CsvA4PageItem>(pageCount);
     for (let p = 0; p < pageCount; p++) {
       const startIdx = p * rowsPerPage;
@@ -248,10 +248,10 @@ export function A4Preview(props: { tabId: string }) {
           contentClass="items-center gap-7 px-6 py-8 pb-16"
         >
           {(page) => {
-            const pageHeaders = () => tabParsedCsv(props.tabId).headers;
+            const pageHeaders = () => tabCsvSheet(props.tabId).headers();
             const pageRows = () => {
               const p = page();
-              return tabParsedCsv(props.tabId).rows.slice(p.startIdx, p.endIdx);
+              return tabCsvSheet(props.tabId).rawRowsRange(p.startIdx, p.endIdx);
             };
             return (
             <View

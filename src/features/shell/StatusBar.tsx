@@ -7,10 +7,10 @@ import {
   saveActiveTab,
   saveStatus,
   setAutosaveEnabled,
+  tabCsvSheet,
   tabDirty,
   tabDocStats,
   tabKind,
-  tabParsedCsv,
 } from "../../store";
 import { Button, StatusDot } from "../../ui";
 
@@ -25,8 +25,8 @@ export function StatusBar() {
     const kind = tabKind(id);
     const label = documentKindLabel(kind);
     if (kind === "csv") {
-      const parsed = tabParsedCsv(id);
-      return `${label} · ${parsed.rows.length.toLocaleString()} rows · ${parsed.headers.length} cols`;
+      const sheet = tabCsvSheet(id);
+      return `${label} · ${sheet.rowCount.toLocaleString()} rows · ${sheet.colCount} cols`;
     }
     const stats = tabDocStats(id);
     return `${label} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;

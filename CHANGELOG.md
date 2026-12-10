@@ -2,6 +2,44 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.3.0] — 2026-12-10
+
+### Native Rust Engine (`ext/commahash-native`)
+
+Moved the CSV/TSV data engine, Markdown/Obsidian processing pipeline, and tabular PDF/DOCX export generators out of QuickJS into a zero-`unsafe` native Rust `nshm` extension crate (`ext/commahash-native`) compiled directly into CommaHash's native binary — zero removed features, identical UI and UX, and a 40 KB smaller JS bundle (`344 KB`).
+
+#### Cumulative Benchmark Results (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0`)
+
+| Workload | `v1.0.0` | `v1.1.0` | `v1.2.0` | **`v1.3.0` (Rust `--release`)** | **Total Gain vs `v1.0.0`** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **CSV 10k / 25k:** `detectDelimiter` | 146 / 350 ms | 1 / 2 ms | 1 / 2 ms | **`0.48 / 0.71 ms`** | **304× – 490×** |
+| **CSV 10k rows:** parse | 505 ms | 42 ms | ~38 ms | **`2.47 ms`** | **204× faster** |
+| **CSV 25k rows (2.6 MB):** parse | >2,000 ms (killed) | 122 ms | 115 ms | **`6.17 ms`** | **>324× faster** |
+| **CSV 50k rows (5.3 MB):** parse | unusable | — | ~186 ms | **`11.20 ms`** | **~17× vs v1.2** |
+| **CSV 100k rows (10.7 MB):** parse | unusable | — | ~380 ms | **`22.92 ms`** | **467 MB/s native** |
+| **CSV 10k rows:** numeric sort (`cold` / `cached`) | 984 ms | 67 ms | 14 ms | **`2.45 / 0.72 ms`** | **402× – 1,367×** |
+| **CSV 10k rows:** text sort (`Customer asc`) | 121 ms | 62 ms | ~60 ms | **`0.50 ms`** | **244× faster** |
+| **CSV 10k / 25k:** serialize | 109 / >250 ms | 78 / 154 ms | 78 / 154 ms | **`2.29 / 4.46 ms`** | **48× – >56×** |
+| **CSV 50k rows:** 6-keystroke filter (`E`→`Europe`) | unusable | — | 137 ms | **`9.64 ms`** | **14.2× vs v1.2** |
+| **CSV 50k rows:** `windowRows(0, 260)` | — | — | — | **`0.44 ms`** | **0 off-screen JS allocs** |
+| **CSV 100k rows:** filter + sort (`ARR desc`) | unusable | — | — | **`18.20 ms`** | **Instant at 100k rows** |
+| **CSV 1,500×12:** PDF page streams / DOCX XML | >2,000 / ~626 ms | 111 / 94 ms | 111 / 94 ms | **`6.53 / 4.61 ms`** | **>306× / ~136×** |
+| **Markdown 232 KB:** `computeDocumentStats` | 172 ms | 26 ms | 10 ms | **`0.18 ms`** | **972× faster** |
+| **Markdown 232 KB:** `preprocessObsidianForPreview` | 128 ms | 12 ms | 12 ms | **`1.02 ms`** | **125× faster** |
+| **Markdown 232 KB:** `parseMarkdownBlocks` | 258 ms | 40 ms | 40 ms | **`5.34 ms`** | **48× faster** |
+| **Markdown 232 KB:** `paginateMarkdownForA4` | 284 ms | 26 ms | 26 ms | **`3.51 ms`** | **81× faster** |
+| **Markdown 232 KB:** `splitMarkdownIntoReadingChunks` | — | — | ~15 ms | **`0.79 ms`** | **~19× vs v1.2** |
+| **Markdown 232 KB:** `extractHeadings` | 128 ms | 5 ms | 5 ms | **`0.99 ms`** | **130× faster** |
+| **Markdown 232 KB:** `toggleTaskInMarkdown` | 65 ms | 4 ms | 4 ms | **`0.28 ms`** | **232× faster** |
+
+#### What's New in `v1.3.0`
+- **Flat-arena native CSV engine (`ext/commahash-native/src/csv.rs`, `CsvSheet`, `CsvNative`):** Stores all cells in a 2-allocation contiguous UTF-8 arena (`arena: String` + compact `CellSpan` table) so off-screen rows in 50k–100k+ row CSVs never allocate QuickJS strings or arrays. Loads disk CSVs straight into Rust via `CsvSheet.fromFile` without allocating multi-MB strings in QuickJS until Source mode or Save. Includes vectorized ASCII search haystacks with incremental prefix narrowing, cached parsed numeric columns, `f64::total_cmp` numeric sorting, case-insensitive natural text sorting, in-place cell/row/column mutations, and single-pass RFC 4180 serialization.
+- **Native Rust Markdown & Obsidian engine (`ext/commahash-native/src/markdown.rs`, `MarkdownNative`):** Single-pass UTF-8 implementations for reading statistics, frontmatter extraction, Obsidian callout/comment/pagebreak preprocessing, task checkbox toggling, heading extraction, Reading View section chunking, block + inline AST parsing, and A4 pagination.
+- **Native Rust CSV PDF & DOCX builders (`ext/commahash-native/src/export.rs`):** Generates complete OOXML `word/document.xml` and PDF 1.4 A4 page streams directly from `CsvSheet`'s UTF-8 arena with zero intermediate JS cell marshaling.
+- **Zero-`unsafe` Rust CI integration:** Added `clippy --all-targets -- -D warnings` gating, Linux GTK 4 dev headers, and Cargo target caching across `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
+---
+
 ## [v1.2.0] — 2026-12-10
 
 ### Round 2 Deep Performance Optimization & Cross-Platform Release

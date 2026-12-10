@@ -1,7 +1,7 @@
 import fs from "fs/promises";
 import { batch, Picker, setColorScheme, signal, Storage, type Signal } from "nsh";
 import path from "path";
-import { analyzeCsvColumns, parseCsv, serializeCsv, type CsvDocument } from "./lib/csv";
+import { CsvSheet } from "./lib/csv";
 import {
   classifyDocument,
   fileUriToPath,
@@ -120,9 +120,12 @@ interface TabRuntime {
   undoChars: number;
   undoDepth: Signal<number>;
   redoDepth: Signal<number>;
-  /** Shared live parsed CSV document (eliminates double parsing & full-file re-parse on cell edits). */
-  parsedCsv: Signal<CsvDocument | null>;
+  /** Native Rust arena-backed CSV sheet (zero JS row arrays for off-screen rows). */
+  csvSheet: CsvSheet | null;
+  csvVersion: Signal<number>;
   csvSerializationPending: boolean;
+  /** False when a CSV tab was opened directly via CsvSheet.fromFile (avoids 5-10MB QuickJS string). */
+  csvContentMaterialized: boolean;
   /** Cached debounced Markdown stats for StatusBar (eliminates per-keystroke full-doc word scan). */
   docStats: Signal<DocumentStats | null>;
   statsTimer: ReturnType<typeof setTimeout> | null;
@@ -191,6 +194,8 @@ function createTabRuntime(init: {
   savedContent: string;
   viewMode: DocumentViewMode;
   lastSavedAt: number | null;
+  csvSheet?: CsvSheet | null;
+  csvContentMaterialized?: boolean;
 }): TabRuntime {
   return {
     id: init.id,
@@ -208,8 +213,10 @@ function createTabRuntime(init: {
     undoChars: 0,
     undoDepth: signal(0),
     redoDepth: signal(0),
-    parsedCsv: signal<CsvDocument | null>(null),
+    csvSheet: init.csvSheet ?? null,
+    csvVersion: signal(0),
     csvSerializationPending: false,
+    csvContentMaterialized: init.csvContentMaterialized ?? true,
     docStats: signal<DocumentStats | null>(null),
     statsTimer: null,
     flushEditor: null,
@@ -287,12 +294,17 @@ export function flushTabContent(tabId: string): string {
   if (rt.flushEditor) {
     rt.flushEditor();
   }
-  if (rt.csvSerializationPending) {
-    const doc = rt.parsedCsv();
-    if (doc) {
-      const serialized = serializeCsv(doc.headers, doc.rows, doc.delimiter);
-      rt.csvSerializationPending = false;
-      rt.content.set(serialized);
+  if (rt.csvSheet && (rt.csvSerializationPending || !rt.csvContentMaterialized)) {
+    const serialized = rt.csvSheet.serialize();
+    const wasMaterialized = rt.csvContentMaterialized;
+    const wasDirty = rt.dirty();
+    rt.csvSerializationPending = false;
+    rt.csvContentMaterialized = true;
+    rt.content.set(serialized);
+    if (!wasMaterialized && !wasDirty) {
+      rt.savedContent.set(serialized);
+      rt.dirty.set(false);
+    } else if (wasMaterialized) {
       rt.dirty.set(serialized !== rt.savedContent());
     }
   }
@@ -354,23 +366,29 @@ export const tabExternalRevision = (id: string): number => getRuntime(id)?.exter
 export const tabUndoDepth = (id: string): number => getRuntime(id)?.undoDepth() ?? 0;
 export const tabRedoDepth = (id: string): number => getRuntime(id)?.redoDepth() ?? 0;
 
-/** Shared cached CsvDocument per tab: parsed once, mutated directly in memory on edits. */
-export const tabParsedCsv = (id: string): CsvDocument => {
-  const rt = getRuntime(id);
-  if (!rt) {
-    return {
-      delimiter: ",",
-      headers: ["Column 1"],
-      rows: [],
-      columns: [{ key: "c0", index: 0, title: "Column 1", isNumeric: false, suggestedWidth: 140 }],
-    };
+const EMPTY_CSV_SHEET = new CsvSheet("", null, null);
+
+function disposeCsvSheet(rt: TabRuntime): void {
+  if (rt.csvSheet) {
+    rt.csvSheet.dispose();
+    rt.csvSheet = null;
   }
-  const existing = rt.parsedCsv();
-  if (existing) return existing;
-  const parsed = parseCsv(rt.content(), undefined, rt.path());
-  rt.parsedCsv.set(parsed);
-  return parsed;
+}
+
+/** Shared native Rust CsvSheet per tab: parsed once into a flat arena, mutated in-place on edits. */
+export const tabCsvSheet = (id: string): CsvSheet => {
+  const rt = getRuntime(id);
+  if (!rt) return EMPTY_CSV_SHEET;
+  // Subscribe callers to CSV version bumps without allocating wrapper objects
+  rt.csvVersion();
+  if (!rt.csvSheet) {
+    rt.csvSheet = new CsvSheet(rt.content(), null, rt.path());
+  }
+  return rt.csvSheet;
 };
+
+/** Reactive CSV revision counter for a tab (triggers downstream computed views). */
+export const tabCsvVersion = (id: string): number => getRuntime(id)?.csvVersion() ?? 0;
 
 /** Cached & debounced Markdown DocumentStats per tab (zero per-keystroke full-doc scan). */
 export const tabDocStats = (id: string): DocumentStats => {
@@ -594,17 +612,35 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
 
   const kind = classifyDocument(normalized) ?? "markdown";
   try {
-    const content = await fs.readFile(normalized, "utf8");
-    const rt = createTabRuntime({
-      id: normalized,
-      path: normalized,
-      title: getFileName(normalized),
-      kind,
-      content,
-      savedContent: content,
-      viewMode: kind === "csv" ? "table" : "live",
-      lastSavedAt: Date.now(),
-    });
+    let rt: TabRuntime;
+    if (kind === "csv") {
+      // Load CSV straight into Rust's flat UTF-8 arena without allocating the multi-MB string in QuickJS
+      const sheet = CsvSheet.fromFile(normalized);
+      rt = createTabRuntime({
+        id: normalized,
+        path: normalized,
+        title: getFileName(normalized),
+        kind,
+        content: "",
+        savedContent: "",
+        viewMode: "table",
+        lastSavedAt: Date.now(),
+        csvSheet: sheet,
+        csvContentMaterialized: false,
+      });
+    } else {
+      const content = await fs.readFile(normalized, "utf8");
+      rt = createTabRuntime({
+        id: normalized,
+        path: normalized,
+        title: getFileName(normalized),
+        kind,
+        content,
+        savedContent: content,
+        viewMode: "live",
+        lastSavedAt: Date.now(),
+      });
+    }
     tabRuntimes.set(rt.id, rt);
     batch(() => {
       _tabIds.update((list) => [...list, rt.id]);
@@ -768,6 +804,7 @@ export async function closeTab(tabId: string, force = false): Promise<void> {
     clearTimeout(rt.statsTimer);
     rt.statsTimer = null;
   }
+  disposeCsvSheet(rt);
 
   tabRuntimes.delete(tabId);
   const next = ids.filter((id) => id !== tabId);
@@ -786,8 +823,11 @@ export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
   if (rt.viewMode() === mode) return;
-  // Flush any debounced editor or lazy CSV text before switching view modes
-  flushTabContent(tabId);
+  // For CSV tabs, table <-> a4 both read straight from Rust CsvSheet without serializing;
+  // only flush/materialize text when entering Source mode or leaving a live Markdown editor.
+  if (rt.kind() !== "csv" || mode === "source") {
+    flushTabContent(tabId);
+  }
   batch(() => {
     rt.viewMode.set(mode);
     rt.externalRevision.update((r) => r + 1);
@@ -814,9 +854,10 @@ export function updateTabContent(
     if (rt.dirty() !== isDirty) rt.dirty.set(isDirty);
     if (options?.external) rt.externalRevision.update((r) => r + 1);
     if (rt.kind() === "csv") {
-      // Source edit invalidated parsed CSV cache
-      rt.parsedCsv.set(null);
+      // Source edit invalidated native CSV sheet
+      disposeCsvSheet(rt);
       rt.csvSerializationPending = false;
+      rt.csvVersion.update((v) => v + 1);
     }
   });
 
@@ -824,34 +865,19 @@ export function updateTabContent(
   scheduleAutosave(tabId);
 }
 
-/* ── Direct In-Memory CSV Mutations (Zero Full-File Serialize/Re-Parse on Cell Edit or Row Add!) ── */
+/* ── Direct In-Memory Native Rust CSV Mutations (Zero Full-File Serialize/Re-Parse!) ── */
 
 export function updateCsvTabCell(tabId: string, sourceRow: number, sourceCol: number, nextVal: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const doc = tabParsedCsv(tabId);
-  if (sourceRow < 0 || sourceRow >= doc.rows.length || sourceCol < 0 || sourceCol >= doc.headers.length) {
-    return;
-  }
-  const prevVal = doc.rows[sourceRow][sourceCol] ?? "";
-  if (prevVal === nextVal) return;
-
-  const nextRows = doc.rows.slice();
-  const nextRow = nextRows[sourceRow].slice();
-  nextRow[sourceCol] = nextVal;
-  nextRows[sourceRow] = nextRow;
-
-  const nextDoc: CsvDocument = {
-    delimiter: doc.delimiter,
-    headers: doc.headers,
-    rows: nextRows,
-    columns: doc.columns,
-  };
+  const sheet = tabCsvSheet(tabId);
+  const prevVal = sheet.updateCell(sourceRow, sourceCol, nextVal);
+  if (prevVal === null) return;
 
   batch(() => {
     pushUndoEntry(rt, { kind: "csv-cell", row: sourceRow, col: sourceCol, prev: prevVal, next: nextVal });
-    rt.parsedCsv.set(nextDoc);
     rt.csvSerializationPending = true;
+    rt.csvVersion.update((v) => v + 1);
     if (!rt.dirty()) rt.dirty.set(true);
   });
   scheduleAutosave(tabId);
@@ -860,23 +886,14 @@ export function updateCsvTabCell(tabId: string, sourceRow: number, sourceCol: nu
 export function appendCsvTabRow(tabId: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const doc = tabParsedCsv(tabId);
-  const emptyRow = new Array<string>(doc.headers.length).fill("");
-  const nextRows = doc.rows.slice();
-  const rowIndex = nextRows.length;
-  nextRows.push(emptyRow);
-
-  const nextDoc: CsvDocument = {
-    delimiter: doc.delimiter,
-    headers: doc.headers,
-    rows: nextRows,
-    columns: doc.columns,
-  };
+  const sheet = tabCsvSheet(tabId);
+  const rowIndex = sheet.appendEmptyRow();
+  const emptyRow = new Array<string>(sheet.colCount).fill("");
 
   batch(() => {
     pushUndoEntry(rt, { kind: "csv-add-row", rowIndex, row: emptyRow });
-    rt.parsedCsv.set(nextDoc);
     rt.csvSerializationPending = true;
+    rt.csvVersion.update((v) => v + 1);
     if (!rt.dirty()) rt.dirty.set(true);
   });
   scheduleAutosave(tabId);
@@ -885,23 +902,14 @@ export function appendCsvTabRow(tabId: string): void {
 export function deleteCsvTabRow(tabId: string, sourceRow: number): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const doc = tabParsedCsv(tabId);
-  if (sourceRow < 0 || sourceRow >= doc.rows.length) return;
-  const removed = doc.rows[sourceRow];
-  const nextRows = doc.rows.slice();
-  nextRows.splice(sourceRow, 1);
-
-  const nextDoc: CsvDocument = {
-    delimiter: doc.delimiter,
-    headers: doc.headers,
-    rows: nextRows,
-    columns: doc.columns,
-  };
+  const sheet = tabCsvSheet(tabId);
+  const removed = sheet.deleteRow(sourceRow);
+  if (!removed) return;
 
   batch(() => {
     pushUndoEntry(rt, { kind: "csv-del-row", rowIndex: sourceRow, row: removed });
-    rt.parsedCsv.set(nextDoc);
     rt.csvSerializationPending = true;
+    rt.csvVersion.update((v) => v + 1);
     if (!rt.dirty()) rt.dirty.set(true);
   });
   scheduleAutosave(tabId);
@@ -910,25 +918,13 @@ export function deleteCsvTabRow(tabId: string, sourceRow: number): void {
 export function appendCsvTabColumn(tabId: string, title: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const doc = tabParsedCsv(tabId);
-  const nextHeaders = [...doc.headers, title];
-  const rowCount = doc.rows.length;
-  const nextRows = new Array<string[]>(rowCount);
-  for (let i = 0; i < rowCount; i++) {
-    nextRows[i] = [...doc.rows[i], ""];
-  }
-  const nextCols = analyzeCsvColumns(nextHeaders, nextRows);
-  const nextDoc: CsvDocument = {
-    delimiter: doc.delimiter,
-    headers: nextHeaders,
-    rows: nextRows,
-    columns: nextCols,
-  };
+  const sheet = tabCsvSheet(tabId);
+  const colIndex = sheet.appendColumn(title);
 
   batch(() => {
-    pushUndoEntry(rt, { kind: "csv-add-col", colIndex: nextHeaders.length - 1, header: title });
-    rt.parsedCsv.set(nextDoc);
+    pushUndoEntry(rt, { kind: "csv-add-col", colIndex, header: title });
     rt.csvSerializationPending = true;
+    rt.csvVersion.update((v) => v + 1);
     if (!rt.dirty()) rt.dirty.set(true);
   });
   scheduleAutosave(tabId);
@@ -947,30 +943,24 @@ export function undoTabEdit(tabId: string): boolean {
       rt.dirty.set(restored !== rt.savedContent());
       rt.externalRevision.update((r) => r + 1);
       if (rt.kind() === "csv") {
-        rt.parsedCsv.set(null);
+        disposeCsvSheet(rt);
         rt.csvSerializationPending = false;
+        rt.csvVersion.update((v) => v + 1);
       }
       scheduleStatsRefresh(rt, true);
     } else {
-      const doc = tabParsedCsv(tabId);
-      let nextHeaders = doc.headers;
-      let nextRows = doc.rows.slice();
-      let nextCols = doc.columns;
+      const sheet = tabCsvSheet(tabId);
       if (entry.kind === "csv-cell") {
-        const row = nextRows[entry.row].slice();
-        row[entry.col] = entry.prev;
-        nextRows[entry.row] = row;
+        sheet.updateCell(entry.row, entry.col, entry.prev);
       } else if (entry.kind === "csv-add-row") {
-        nextRows.splice(entry.rowIndex, 1);
+        sheet.deleteRow(entry.rowIndex);
       } else if (entry.kind === "csv-del-row") {
-        nextRows.splice(entry.rowIndex, 0, entry.row);
+        sheet.insertRow(entry.rowIndex, entry.row);
       } else if (entry.kind === "csv-add-col") {
-        nextHeaders = doc.headers.slice(0, entry.colIndex);
-        nextRows = doc.rows.map((r) => r.slice(0, entry.colIndex));
-        nextCols = doc.columns.slice(0, entry.colIndex);
+        sheet.popColumn();
       }
-      rt.parsedCsv.set({ delimiter: doc.delimiter, headers: nextHeaders, rows: nextRows, columns: nextCols });
       rt.csvSerializationPending = true;
+      rt.csvVersion.update((v) => v + 1);
       rt.dirty.set(true);
     }
     rt.undoDepth.set(rt.undoEntries.length);
@@ -992,30 +982,24 @@ export function redoTabEdit(tabId: string): boolean {
       rt.dirty.set(next !== rt.savedContent());
       rt.externalRevision.update((r) => r + 1);
       if (rt.kind() === "csv") {
-        rt.parsedCsv.set(null);
+        disposeCsvSheet(rt);
         rt.csvSerializationPending = false;
+        rt.csvVersion.update((v) => v + 1);
       }
       scheduleStatsRefresh(rt, true);
     } else {
-      const doc = tabParsedCsv(tabId);
-      let nextHeaders = doc.headers;
-      let nextRows = doc.rows.slice();
-      let nextCols = doc.columns;
+      const sheet = tabCsvSheet(tabId);
       if (entry.kind === "csv-cell") {
-        const row = nextRows[entry.row].slice();
-        row[entry.col] = entry.next;
-        nextRows[entry.row] = row;
+        sheet.updateCell(entry.row, entry.col, entry.next);
       } else if (entry.kind === "csv-add-row") {
-        nextRows.splice(entry.rowIndex, 0, entry.row);
+        sheet.insertRow(entry.rowIndex, entry.row);
       } else if (entry.kind === "csv-del-row") {
-        nextRows.splice(entry.rowIndex, 1);
+        sheet.deleteRow(entry.rowIndex);
       } else if (entry.kind === "csv-add-col") {
-        nextHeaders = [...doc.headers, entry.header];
-        nextRows = doc.rows.map((r) => [...r, ""]);
-        nextCols = analyzeCsvColumns(nextHeaders, nextRows);
+        sheet.appendColumn(entry.header);
       }
-      rt.parsedCsv.set({ delimiter: doc.delimiter, headers: nextHeaders, rows: nextRows, columns: nextCols });
       rt.csvSerializationPending = true;
+      rt.csvVersion.update((v) => v + 1);
       rt.dirty.set(true);
     }
     rt.undoDepth.set(rt.undoEntries.length);
@@ -1048,6 +1032,7 @@ export async function saveTab(tabId: string, options?: { quiet?: boolean }): Pro
       rt.path.set(targetPath!);
       rt.title.set(getFileName(targetPath!));
       rt.savedContent.set(contentToWrite);
+      rt.csvContentMaterialized = true;
       rt.dirty.set(rt.content() !== contentToWrite);
       rt.lastSavedAt.set(savedAt);
 

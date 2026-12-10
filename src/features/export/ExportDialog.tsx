@@ -23,6 +23,7 @@ import {
   setA4MarginPreset,
   setA4ShowFooter,
   setA4ShowHeader,
+  tabCsvSheet,
   tabKind,
   tabPath,
   tabTitle,
@@ -104,11 +105,13 @@ export function ExportDialog() {
     exporting.set(true);
     error.set(null);
     try {
-      const content = flushTabContent(id);
+      const kind = tabKind(id);
+      const content = kind === "csv" ? "" : flushTabContent(id);
       const opts = {
         title: tabTitle(id),
-        kind: tabKind(id),
+        kind,
         content,
+        csvSheet: kind === "csv" ? tabCsvSheet(id) : null,
         docPath: tabPath(id),
         vaultRoot: vaultRoot(),
         vaultAssets: vaultAssetIndex(),

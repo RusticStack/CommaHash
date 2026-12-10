@@ -1,4 +1,4 @@
-import { parseCsv } from "../../lib/csv";
+import { CsvSheet } from "../../lib/csv";
 import type { DocumentKind } from "../../lib/files";
 import { parseMarkdownBlocks, resolveCalloutSpec, type ExportBlock, type InlineRun } from "../../lib/obsidian";
 import { loadRasterImageForExport, type LoadedRasterImage } from "./imageBytes";
@@ -15,6 +15,8 @@ export interface ExportOptions {
   showHeader: boolean;
   showFooter: boolean;
   includeFrontmatter: boolean;
+  /** Optional live native Rust CsvSheet (avoids re-parsing or copying rows for CSV exports). */
+  csvSheet?: CsvSheet | null;
 }
 
 const RE_XML_SPECIAL = /[&<>"']/;
@@ -59,25 +61,29 @@ const TBL_BORDERS_XML =
  * embedded PNG/JPEG images, A4 page layout, running header, and page numbering.
  */
 export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Array> {
-  const blocks: ExportBlock[] =
-    options.kind === "csv"
-      ? (() => {
-          const parsed = parseCsv(options.content, undefined, options.docPath);
-          return [
-            { kind: "heading", level: 1, raw: options.title, runs: [{ text: options.title }] },
-            {
-              kind: "table",
-              headers: parsed.headers,
-              rows: parsed.rows,
-              alignments: parsed.columns.map((c) => (c.isNumeric ? "right" : "left")),
-            },
-          ];
-        })()
-      : parseMarkdownBlocks(options.content, { includeFrontmatter: options.includeFrontmatter });
-
   const mediaFiles: { rId: string; fileName: string; ext: string; mime: string; image: LoadedRasterImage }[] = [];
   const hyperlinks: { rId: string; url: string }[] = [];
   let relCounter = 3; // rId1 = styles, rId2 = header/footer
+
+  let documentXml = "";
+
+  if (options.kind === "csv") {
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    try {
+      const sheet = options.csvSheet ?? ownedSheet!;
+      documentXml = sheet.renderDocxDocumentXml(
+        options.title,
+        options.marginMm,
+        options.showHeader,
+        options.showFooter,
+      );
+    } finally {
+      ownedSheet?.dispose();
+    }
+  } else {
+    const blocks: ExportBlock[] = parseMarkdownBlocks(options.content, {
+      includeFrontmatter: options.includeFrontmatter,
+    });
 
   const allocLinkRel = (url: string): string => {
     const rId = `rId${++relCounter}`;
@@ -298,7 +304,7 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
     ? '<w:footerReference w:type="default" r:id="rId3"/>'
     : "";
 
-  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <w:body>
     ${bodyParts.join("\n    ")}
@@ -310,6 +316,7 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
     </w:sectPr>
   </w:body>
 </w:document>`;
+  }
 
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">

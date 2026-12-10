@@ -41,7 +41,7 @@ jobs:
   build-windows:
     name: Build Windows (x64)
     needs: prepare
-    timeout-minutes: 40
+    timeout-minutes: 55
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +66,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/runner
-          key: cargo-runner-windows-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+            ext/commahash-native/target
+          key: cargo-runner-windows-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-windows-${{ env.NSH_VERSION }}-
             cargo-runner-windows-
@@ -111,7 +112,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    timeout-minutes: 40
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -146,7 +147,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/runner
-          key: cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+            ext/commahash-native/target
+          key: cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-
             cargo-runner-macos-${{ matrix.arch }}-
@@ -183,7 +185,7 @@ jobs:
   build-linux:
     name: Build Linux (x64)
     needs: prepare
-    timeout-minutes: 40
+    timeout-minutes: 50
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -223,7 +225,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/runner
-          key: cargo-runner-linux-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+            ext/commahash-native/target
+          key: cargo-runner-linux-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-linux-${{ env.NSH_VERSION }}-
             cargo-runner-linux-

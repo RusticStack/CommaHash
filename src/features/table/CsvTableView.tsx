@@ -7,13 +7,12 @@ import type {
   DataTableSort,
 } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
-import { filterAndSortCsvIndices, type CsvSortSpec } from "../../lib/csv";
 import {
   appendCsvTabColumn,
   appendCsvTabRow,
   deleteCsvTabRow,
   redoTabEdit,
-  tabParsedCsv,
+  tabCsvSheet,
   tabRedoDepth,
   tabTitle,
   tabUndoDepth,
@@ -59,24 +58,27 @@ export function CsvTableView(props: { tabId: string }) {
   const density = signal<TableDensity>("comfortable");
   const visibleWindow = signal<{ start: number; end: number }>({ start: 0, end: 260 });
 
-  const parsed = () => tabParsedCsv(props.tabId);
+  const sheet = () => tabCsvSheet(props.tabId);
+  const columnsMeta = computed(() => sheet().columns());
 
-  const sortSpec = computed<CsvSortSpec | null>(() => {
+  const sortColIndex = computed<number>(() => {
     const s = sortState();
-    if (!s) return null;
-    const idx = parsed().columns.findIndex((c) => c.key === s.key);
-    if (idx < 0) return null;
-    return { columnIndex: idx, direction: s.direction === "ascending" ? "asc" : "desc" };
+    if (!s) return -1;
+    return columnsMeta().findIndex((c) => c.key === s.key);
   });
 
-  // Zero-wrapper-object Int32Array of matched & sorted source row indices (4 bytes/row!)
-  const viewIndices = computed(() =>
-    filterAndSortCsvIndices(parsed().rows, filterQuery(), sortSpec(), parsed().columns),
-  );
+  // Native Rust filter & sort inside CsvSheet's contiguous UTF-8 arena (zero JS row arrays!)
+  const matchedRowCount = computed<number>(() => {
+    const sh = sheet();
+    const s = sortState();
+    const colIdx = sortColIndex();
+    const asc = s ? s.direction === "ascending" : true;
+    return sh.queryView(filterQuery(), colIdx, asc);
+  });
 
   // Ordered column indices mapping display col -> source col index
   const orderedColIndices = computed<number[]>(() => {
-    const baseCols = parsed().columns;
+    const baseCols = columnsMeta();
     const order = columnOrder();
     if (!order || order.length !== baseCols.length) {
       return baseCols.map((_, idx) => idx);
@@ -100,7 +102,7 @@ export function CsvTableView(props: { tabId: string }) {
   });
 
   const tableColumns = computed<DataTableColumn[]>(() => {
-    const baseCols = parsed().columns;
+    const baseCols = columnsMeta();
     const widths = columnWidths();
     const indices = orderedColIndices();
     const out = new Array<DataTableColumn>(indices.length);
@@ -124,14 +126,11 @@ export function CsvTableView(props: { tabId: string }) {
   });
 
   /**
-   * Sliding-window raw array payload for DataTable:
-   * - Zero Record<string, string> dictionary allocations (DataTable reads string[] directly by column index!).
-   * - Transfers at most ~260 rows across the JS->Rust bridge even for 50,000-row CSVs!
+   * Sliding-window raw array payload pulled directly from Rust's CsvSheet arena:
+   * - Off-screen rows NEVER cross the Rust -> QuickJS boundary even on 100,000-row CSVs!
    */
   const windowedData = computed<{ dataStart: number; rowCount: number; rows: string[][] }>(() => {
-    const indices = viewIndices();
-    const srcRows = parsed().rows;
-    const total = indices.length;
+    const total = matchedRowCount();
     if (total === 0) {
       return { dataStart: 0, rowCount: 0, rows: [] };
     }
@@ -144,28 +143,13 @@ export function CsvTableView(props: { tabId: string }) {
       end = Math.min(total, Math.max(win.end, start + 120));
     }
 
-    const sliceLen = end - start;
-    const rows = new Array<string[]>(sliceLen);
-    if (isDefaultColumnOrder()) {
-      for (let i = 0; i < sliceLen; i++) {
-        rows[i] = srcRows[indices[start + i]];
-      }
-    } else {
-      const colOrder = orderedColIndices();
-      const colCount = colOrder.length;
-      for (let i = 0; i < sliceLen; i++) {
-        const src = srcRows[indices[start + i]];
-        const reordered = new Array<string>(colCount);
-        for (let c = 0; c < colCount; c++) reordered[c] = src[colOrder[c]] ?? "";
-        rows[i] = reordered;
-      }
-    }
-
+    const colOrderArg = isDefaultColumnOrder() ? null : orderedColIndices();
+    const rows = sheet().windowRows(start, end - start, colOrderArg);
     return { dataStart: start, rowCount: total, rows };
   });
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
-    const total = viewIndices().length;
+    const total = matchedRowCount();
     if (total <= WINDOW_THRESHOLD) return;
     const cur = visibleWindow();
     // Only shift the sliding window when the viewport nears the overscan edges (prevents scroll churn)
@@ -192,21 +176,22 @@ export function CsvTableView(props: { tabId: string }) {
     if (!sel) return null;
     const displayRow = sel.row ?? sel.range?.active?.row ?? sel.range?.start.row ?? -1;
     const displayCol = sel.column ?? sel.range?.active?.column ?? sel.range?.start.column ?? 0;
-    const indices = viewIndices();
-    if (displayRow < 0 || displayRow >= indices.length) return null;
+    const total = matchedRowCount();
+    if (displayRow < 0 || displayRow >= total) return null;
     const colIndices = orderedColIndices();
     const sourceCol = colIndices[displayCol];
     if (sourceCol === undefined) return null;
-    const doc = parsed();
-    const colDef = doc.columns[sourceCol];
+    const colDef = columnsMeta()[sourceCol];
     if (!colDef) return null;
-    const sourceRow = indices[displayRow];
+    const sh = sheet();
+    const sourceRow = sh.sourceRowIndex(displayRow);
+    if (sourceRow < 0) return null;
     return {
       displayRow,
       sourceRow,
       sourceCol,
       columnTitle: colDef.title ?? colDef.key,
-      value: doc.rows[sourceRow]?.[sourceCol] ?? "",
+      value: sh.cellValue(sourceRow, sourceCol),
     };
   });
 
@@ -284,8 +269,8 @@ export function CsvTableView(props: { tabId: string }) {
           <Badge
             label={
               filterQuery().trim()
-                ? `${viewIndices().length.toLocaleString()} / ${parsed().rows.length.toLocaleString()} rows`
-                : `${parsed().rows.length.toLocaleString()} rows · ${parsed().headers.length} cols`
+                ? `${matchedRowCount().toLocaleString()} / ${sheet().rowCount.toLocaleString()} rows`
+                : `${sheet().rowCount.toLocaleString()} rows · ${sheet().colCount} cols`
             }
             tone="neutral"
             mono
@@ -459,7 +444,8 @@ export function CsvTableView(props: { tabId: string }) {
               const rowIdx = ev.row;
               const colIdx = ev.column;
               const colDef = colIdx != null ? tableColumns()[colIdx] : undefined;
-              const sourceRow = rowIdx != null && rowIdx < viewIndices().length ? viewIndices()[rowIdx] : undefined;
+              const rawSrc = rowIdx != null && rowIdx < matchedRowCount() ? sheet().sourceRowIndex(rowIdx) : -1;
+              const sourceRow = rawSrc >= 0 ? rawSrc : undefined;
               void DesktopMenu.popup(
                 [
                   { label: "Copy Selection", onSelect: () => tableRef?.copy() },

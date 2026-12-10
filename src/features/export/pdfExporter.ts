@@ -1,5 +1,5 @@
 import { deflateSync } from "zlib";
-import { parseCsv } from "../../lib/csv";
+import { CsvSheet } from "../../lib/csv";
 import { parseMarkdownBlocks, resolveCalloutSpec, type ExportBlock } from "../../lib/obsidian";
 import type { ExportOptions } from "./docxExporter";
 import { loadRasterImageForExport, preparePngForPdfAsync, type LoadedRasterImage } from "./imageBytes";
@@ -177,26 +177,30 @@ export async function generatePdfBytes(options: ExportOptions): Promise<Uint8Arr
   const topY = A4_HEIGHT - marginPt - headerBand;
   const bottomY = marginPt + footerBand;
 
-  const blocks: ExportBlock[] =
-    options.kind === "csv"
-      ? (() => {
-          const parsed = parseCsv(options.content, undefined, options.docPath);
-          return [
-            { kind: "heading", level: 1, raw: options.title, runs: [{ text: options.title }] },
-            {
-              kind: "table",
-              headers: parsed.headers,
-              rows: parsed.rows,
-              alignments: parsed.columns.map((c) => (c.isNumeric ? "right" : "left")),
-            },
-          ];
-        })()
-      : parseMarkdownBlocks(options.content, { includeFrontmatter: options.includeFrontmatter });
-
-  const pages: string[][] = [[]];
   const images: PdfImageResource[] = [];
-  let cursorY = topY;
-  let activePage = pages[0];
+  let pageStreams: string[];
+
+  if (options.kind === "csv") {
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    try {
+      const sheet = options.csvSheet ?? ownedSheet!;
+      pageStreams = sheet.renderPdfPageStreams(
+        options.title,
+        options.marginMm,
+        options.showHeader,
+        options.showFooter,
+      );
+    } finally {
+      ownedSheet?.dispose();
+    }
+  } else {
+    const blocks: ExportBlock[] = parseMarkdownBlocks(options.content, {
+      includeFrontmatter: options.includeFrontmatter,
+    });
+
+    const pages: string[][] = [[]];
+    let cursorY = topY;
+    let activePage = pages[0];
 
   const startNewPage = () => {
     activePage = [];
@@ -577,6 +581,10 @@ export async function generatePdfBytes(options: ExportOptions): Promise<Uint8Arr
       stream.push(`${footerPrefix}1 0 0 1 ${fmt(A4_WIDTH - marginPt - pageLabelW)} ${footerYStr} Tm\n(${pageLabel}) Tj\nET`);
     }
   }
+  pageStreams = pages.map((s) => s.join("\n"));
+  }
+
+  const totalPages = pageStreams.length;
 
   // Assemble PDF objects
   const objects: Uint8Array[] = [];
@@ -651,7 +659,7 @@ export async function generatePdfBytes(options: ExportOptions): Promise<Uint8Arr
 
   const pageObjIds = new Array<number>(totalPages);
   for (let p = 0; p < totalPages; p++) {
-    const rawContent = SHARED_ENCODER.encode(pages[p].join("\n"));
+    const rawContent = SHARED_ENCODER.encode(pageStreams[p]);
     const compressed = deflateSync(rawContent);
     const streamBytes = new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength);
     const contentId = makeStreamObj("/Filter /FlateDecode", streamBytes);
