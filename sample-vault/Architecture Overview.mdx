@@ -1,0 +1,33 @@
+---
+title: Architecture Overview
+date: 2026-12-10
+tags:
+  - architecture
+  - mdx
+  - nsh
+status: reviewed
+---
+
+# CommaHash Architecture Overview
+
+CommaHash is structured as three strict downward layers following the **NSH Coding & Design Guides**.
+
+<ReleaseCallout version="1.0.0">
+Unified native rendering across Markdown, MDX, Obsidian extensions, and virtualized CSV tables on Windows Win32 + Direct2D.
+</ReleaseCallout>
+
+## Layer Boundaries
+
+1. **Design System (`src/ui/`)** — Semantic token bindings, Lucide SVG `Icon` library, motion tokens, and styled wrappers around every `nsh/base` primitive.
+2. **Domain Libraries (`src/lib/`)** — Pure TypeScript parsers and helpers for Obsidian Markdown, RFC 4180 CSV/TSV, and filesystem vault scanning.
+3. **Feature Modules (`src/features/`)** — Vault Explorer, Rich Live Editor, Source Editor, Unified Reading & A4 Page Preview, Virtualized CSV Table, and native OOXML DOCX / PDF 1.4 exporters.
+
+> [!info] Zero Raw Color Literals
+> All UI surfaces read semantic tokens (`background`, `sidebar`, `card`, `popover`, `primary`, `border`, `paper`, `paper-desk`) from `theme.json`, switching automatically between Light and Dark appearances.
+
+```tsx
+// Signals update only the exact native binding that reads them
+const active = computed(() => openTabs().find((t) => t.id === activeTabId()));
+```
+
+Return to [[Welcome]] or inspect [[Quarterly Metrics.csv]].

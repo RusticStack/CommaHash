@@ -1,0 +1,79 @@
+{
+  "name": "CommaHash",
+  "id": "dev.commahash.desktop",
+  "version": "1.0.0",
+  "build": 1,
+  "theme": "theme.json",
+  "singleInstance": true,
+  "icon": {
+    "windows": "assets/icon.png",
+    "linux": "assets/icon.png",
+    "macos": "assets/icon-macos.png"
+  },
+  "window": {
+    "title": "CommaHash",
+    "defaultSize": { "width": 1320, "height": 840 },
+    "minSize": { "width": 820, "height": 540 },
+    "titleBar": { "style": "hidden", "height": 42 },
+    "backdrop": "window"
+  },
+  "fileTypes": [
+    {
+      "name": "Markdown Document",
+      "extensions": ["md", "markdown", "mdx", "mdown", "mkd", "txt"],
+      "mimeTypes": ["text/markdown", "text/plain"]
+    },
+    {
+      "name": "CSV / TSV Table",
+      "extensions": ["csv", "tsv"],
+      "mimeTypes": ["text/csv", "text/tab-separated-values"]
+    }
+  ],
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.productivity"
+    }
+  },
+  "store": {
+    "locales": {
+      "en-US": {
+        "name": "CommaHash",
+        "subtitle": "Markdown, Obsidian & CSV studio",
+        "shortDescription": "Calm native desktop workspace for Markdown, MDX, Obsidian notes, and CSV tables with A4 preview and PDF/DOCX export."
+      }
+    },
+    "linux": {
+      "license": "MIT",
+      "developer": "RusticStack",
+      "categories": ["Office", "TextEditor"]
+    }
+  },
+  "capabilities": {
+    "fs": {
+      "read": ["/"],
+      "write": ["/"]
+    },
+    "process": {
+      "execute": [
+        "powershell.exe",
+        "explorer.exe",
+        "osascript",
+        "open",
+        "zenity",
+        "kdialog",
+        "xdg-open"
+      ]
+    },
+    "homeDir": true,
+    "clipboard": true,
+    "picker": true,
+    "application": true,
+    "windows": true,
+    "openUrl": {
+      "schemes": ["https", "http", "mailto"]
+    },
+    "network": {
+      "hosts": ["*"]
+    }
+  }
+}

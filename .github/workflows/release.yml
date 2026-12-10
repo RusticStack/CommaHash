@@ -1,0 +1,387 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  NSH_VERSION: v0.9.0
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Determine tag and semver
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify (${{ matrix.name }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: windows
+          - name: macOS
+            os: macos-15
+            target: macos
+          - name: Linux
+            os: ubuntu-24.04
+            target: linux
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux runtime dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-1 \
+            libwebkitgtk-6.0-4 \
+            adwaita-icon-theme \
+            dbus-x11 \
+            xvfb
+
+      - name: Install NSH (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install NSH (macOS / Linux)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run check, build, and headless tests
+        run: |
+          nsh check
+          nsh build
+          nsh test
+
+      - name: Run native platform tests (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: nsh test --target windows
+
+      - name: Run native platform tests (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        run: nsh test --target macos
+
+      - name: Run native platform tests (Linux)
+        if: matrix.target == 'linux'
+        shell: bash
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test --target linux
+
+      - name: Validate DOCX and PDF exports (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: python tools/validate-exports.py
+
+      - name: Validate DOCX and PDF exports (Unix)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: python3 tools/validate-exports.py
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: [prepare, verify]
+    timeout-minutes: 40
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Install NSH and Windows linker
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:LOCALAPPDATA\nsh\bin\nsh.exe" component add windows-linker
+
+      - name: Cache Cargo registry and runner target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/runner
+          key: cargo-runner-windows-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+          restore-keys: |
+            cargo-runner-windows-${{ env.NSH_VERSION }}-
+            cargo-runner-windows-
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $build = "${{ github.run_number }}"
+
+          nsh package --target windows --app-version $ver --build $build --out dist/windows
+
+          if (-not (Test-Path "dist/windows/CommaHash-setup.exe") -and (Test-Path "dist/windows/CommaHash.iss")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $iscc) { & $iscc "dist/windows/CommaHash.iss" }
+          }
+
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          # 1. Single-file standalone portable executable
+          python tools/win-single-exe/pack.py `
+            --app-dir dist/windows/CommaHash `
+            --out "release-assets/CommaHash-$tag-windows-x64.exe" `
+            --version $ver
+
+          # 2. Portable ZIP archive
+          Copy-Item "dist/windows/CommaHash.zip" "release-assets/CommaHash-$tag-windows-x64.zip"
+
+          # 3. Per-user Inno Setup installer
+          if (Test-Path "dist/windows/CommaHash-setup.exe") {
+            Copy-Item "dist/windows/CommaHash-setup.exe" "release-assets/CommaHash-$tag-windows-x64-setup.exe"
+          }
+
+          Get-ChildItem release-assets | Format-Table Name, Length -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/*
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: [prepare, verify]
+    timeout-minutes: 40
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            has_linker: true
+          - os: macos-15-intel
+            arch: x64
+            has_linker: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NSH
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install prebuilt macOS linker component (Apple Silicon)
+        if: matrix.has_linker
+        shell: bash
+        run: nsh component add macos-linker
+
+      - name: Cache Cargo registry and runner target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/runner
+          key: cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+          restore-keys: |
+            cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-
+            cargo-runner-macos-${{ matrix.arch }}-
+
+      - name: Package macOS .app, .zip, and .dmg
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          BUILD="${{ github.run_number }}"
+
+          nsh package --target macos --app-version "$VER" --build "$BUILD" --out dist/macos
+          codesign --verify --deep --strict dist/macos/CommaHash.app
+
+          mkdir -p release-assets dist/dmg-stage
+          ditto -c -k --keepParent dist/macos/CommaHash.app "release-assets/CommaHash-${TAG}-macos-${ARCH}.zip"
+
+          cp -R dist/macos/CommaHash.app dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create \
+            -volname "CommaHash" \
+            -srcfolder dist/dmg-stage \
+            -ov -format UDZO \
+            "release-assets/CommaHash-${TAG}-macos-${ARCH}.dmg"
+
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: release-assets/*
+
+  build-linux:
+    name: Build Linux (x64)
+    needs: [prepare, verify]
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux packaging tools (GTK 4, WebKitGTK, appimagetool)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            pkg-config \
+            libgtk-4-1 \
+            libwebkitgtk-6.0-4 \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev \
+            libpango1.0-dev \
+            desktop-file-utils \
+            file
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Install NSH and Linux linker
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" component add linux-linker
+
+      - name: Cache Cargo registry and runner target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/runner
+          key: cargo-runner-linux-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+          restore-keys: |
+            cargo-runner-linux-${{ env.NSH_VERSION }}-
+            cargo-runner-linux-
+
+      - name: Package Linux tar.gz, deb, rpm, and AppImage
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          BUILD="${{ github.run_number }}"
+
+          nsh package --target linux --format deb --app-version "$VER" --build "$BUILD" --out dist/linux
+          nsh package --target linux --format rpm --app-version "$VER" --build "$BUILD" --out dist/linux
+          nsh package --target linux --format appimage --app-version "$VER" --build "$BUILD" --out dist/linux
+
+          desktop-file-validate dist/linux/CommaHash/dev.commahash.desktop.desktop
+
+          mkdir -p release-assets
+          cp dist/linux/CommaHash.tar.gz "release-assets/CommaHash-${TAG}-linux-x64.tar.gz"
+          cp dist/linux/*.deb release-assets/
+          cp dist/linux/*.rpm release-assets/
+          if ls dist/linux/*.AppImage >/dev/null 2>&1; then
+            cp dist/linux/*.AppImage "release-assets/CommaHash-${TAG}-linux-x64.AppImage"
+          fi
+
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "CommaHash ${{ needs.prepare.outputs.tag }}"
+          draft: false
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          generate_release_notes: true
+          body: |
+            ## CommaHash ${{ needs.prepare.outputs.tag }}
+
+            A calm, native desktop studio for reading, authoring, and exporting **Markdown**, **MDX**, **Obsidian notes**, and **CSV / TSV tables** in one unified visual language.
+
+            ### Downloads
+
+            | Platform | Artifacts |
+            | --- | --- |
+            | **Windows (x64)** | `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64.exe` (single-file portable executable), `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64-setup.exe` (installer), `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64.zip` |
+            | **macOS (Apple Silicon)** | `CommaHash-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg`, `CommaHash-${{ needs.prepare.outputs.tag }}-macos-arm64.zip` |
+            | **macOS (Intel)** | `CommaHash-${{ needs.prepare.outputs.tag }}-macos-x64.dmg`, `CommaHash-${{ needs.prepare.outputs.tag }}-macos-x64.zip` |
+            | **Linux (x64)** | `CommaHash-${{ needs.prepare.outputs.tag }}-linux-x64.AppImage`, `commahash_${{ needs.prepare.outputs.version }}_amd64.deb`, `commahash-${{ needs.prepare.outputs.version }}-1.x86_64.rpm`, `CommaHash-${{ needs.prepare.outputs.tag }}-linux-x64.tar.gz` |
+
+            ### Notes
+            - **Linux:** Requires GTK 4 (`libgtk-4-1` / `gtk4`) and WebKitGTK 6.0 (`libwebkitgtk-6.0-4` / `webkitgtk6.0`).
+            - **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`.
+            - Verify downloads against `SHA256SUMS.txt`.
+          files: all-artifacts/*

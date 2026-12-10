@@ -1,0 +1,23 @@
+Quarter,Region,Segment,Active Users,ARR (USD),QoQ Growth,Retention %,NPS
+2025-Q3,North America,Enterprise,14200,1120000,+6.2%,96.1%,62
+2025-Q3,Europe,Enterprise,9840,785000,+5.4%,95.5%,59
+2025-Q3,Asia-Pacific,Growth,7120,540000,+8.1%,94.4%,58
+2025-Q4,North America,Enterprise,16310,1285000,+14.7%,96.3%,63
+2025-Q4,Europe,Enterprise,10950,864000,+10.1%,95.6%,60
+2025-Q4,Asia-Pacific,Growth,8290,618000,+14.4%,94.7%,59
+2026-Q1,North America,Enterprise,18420,1420000,+10.5%,96.4%,64
+2026-Q1,Europe,Enterprise,12180,945000,+9.4%,95.8%,61
+2026-Q1,Asia-Pacific,Growth,9340,688000,+11.3%,94.9%,60
+2026-Q1,Latin America,Mid-Market,4210,312000,+12.8%,93.8%,57
+2026-Q2,North America,Enterprise,21650,1695000,+19.4%,97.1%,67
+2026-Q2,Europe,Enterprise,14890,1152000,+21.9%,96.3%,63
+2026-Q2,Asia-Pacific,Growth,11420,842000,+22.4%,95.6%,62
+2026-Q2,Latin America,Mid-Market,5180,384000,+23.1%,94.2%,60
+2026-Q3,North America,Enterprise,25110,1980000,+16.8%,97.4%,70
+2026-Q3,Europe,Enterprise,17440,1368000,+18.8%,96.9%,66
+2026-Q3,Asia-Pacific,Growth,13980,1045000,+24.1%,96.2%,65
+2026-Q3,Latin America,Mid-Market,6290,468000,+21.9%,94.8%,63
+2026-Q4,North America,Enterprise,29400,2340000,+18.2%,97.8%,72
+2026-Q4,Europe,Enterprise,20310,1610000,+17.7%,97.2%,69
+2026-Q4,Asia-Pacific,Growth,16750,1265000,+21.1%,96.8%,68
+2026-Q4,Latin America,Mid-Market,7640,572000,+22.2%,95.4%,65

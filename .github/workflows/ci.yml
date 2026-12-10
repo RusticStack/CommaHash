@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NSH_VERSION: v0.9.0
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: windows
+          - name: macOS
+            os: macos-15
+            target: macos
+          - name: Linux
+            os: ubuntu-24.04
+            target: linux
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK 4 and Xvfb dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-1 \
+            libwebkitgtk-6.0-4 \
+            adwaita-icon-theme \
+            dbus-x11 \
+            xvfb \
+            desktop-file-utils
+
+      - name: Install NSH (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install NSH (macOS / Linux)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify NSH toolchain
+        run: nsh --version
+
+      - name: Type-check TSX sources
+        run: nsh check
+
+      - name: Bundle and verify Tailwind, capabilities, and bytecode
+        run: nsh build
+
+      - name: Run headless hardened tests
+        run: nsh test
+
+      - name: Validate exported DOCX and PDF (headless - Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: python tools/validate-exports.py
+
+      - name: Validate exported DOCX and PDF (headless - Unix)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: python3 tools/validate-exports.py
+
+      - name: Run native UI tests (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: nsh test --target windows
+
+      - name: Run native UI tests (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        run: nsh test --target macos
+
+      - name: Run native UI tests (Linux via Xvfb)
+        if: matrix.target == 'linux'
+        shell: bash
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test --target linux
+
+      - name: Validate exported DOCX and PDF (native host - Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: python tools/validate-exports.py
+
+      - name: Validate exported DOCX and PDF (native host - Unix)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: python3 tools/validate-exports.py
+
+      - name: Ensure sample-vault was not mutated by tests
+        run: git diff --exit-code sample-vault/
+
+  package-verify:
+    name: Package (${{ matrix.name }})
+    needs: test
+    timeout-minutes: 40
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: windows
+            linker: windows-linker
+          - name: macOS
+            os: macos-15
+            target: macos
+            linker: macos-linker
+          - name: Linux
+            os: ubuntu-24.04
+            target: linux
+            linker: linux-linker
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux packaging dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            pkg-config \
+            libgtk-4-1 \
+            libwebkitgtk-6.0-4 \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev \
+            libpango1.0-dev \
+            desktop-file-utils
+
+      - name: Install Inno Setup 6 (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Install NSH (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install NSH (macOS / Linux)
+        if: matrix.target != 'windows'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install prebuilt NSH linker component
+        run: nsh component add ${{ matrix.linker }}
+
+      - name: Cache Cargo registry and runner target for fast builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/runner
+          key: cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json') }}
+          restore-keys: |
+            cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-
+            cargo-runner-${{ runner.os }}-
+
+      - name: Package Windows (directory, ZIP, Inno Setup, and single-file EXE)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          nsh package --target windows --out dist/windows
+          if (-not (Test-Path "dist/windows/CommaHash-setup.exe") -and (Test-Path "dist/windows/CommaHash.iss")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $iscc) { & $iscc "dist/windows/CommaHash.iss" }
+          }
+          python tools/win-single-exe/pack.py `
+            --app-dir dist/windows/CommaHash `
+            --out dist/windows/CommaHash-windows-x64.exe `
+            --version 1.0.0
+          Get-ChildItem dist/windows | Format-Table Name, Length -AutoSize
+
+      - name: Package macOS (.app and ZIP)
+        if: matrix.target == 'macos'
+        shell: bash
+        run: |
+          nsh package --target macos --out dist/macos
+          codesign --verify --deep --strict dist/macos/CommaHash.app
+          ditto -c -k --keepParent dist/macos/CommaHash.app dist/macos/CommaHash-macos-arm64.zip
+          ls -lh dist/macos
+
+      - name: Package Linux (tar.gz, deb, rpm)
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          nsh package --target linux --format deb --out dist/linux
+          nsh package --target linux --format rpm --out dist/linux
+          desktop-file-validate dist/linux/CommaHash/dev.commahash.desktop.desktop
+          ls -lh dist/linux
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: commahash-ci-${{ matrix.target }}
+          retention-days: 7
+          path: |
+            dist/windows/*.exe
+            dist/windows/*.zip
+            dist/macos/*.zip
+            dist/linux/*.tar.gz
+            dist/linux/*.deb
+            dist/linux/*.rpm
