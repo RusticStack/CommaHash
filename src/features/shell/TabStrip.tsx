@@ -5,11 +5,12 @@ import {
   activeTabId,
   closeTab,
   createNewDocument,
-  isTabDirty,
-  openTabs,
   saveTab,
   selectTab,
-  type DocumentTab,
+  tabDirty,
+  tabIds,
+  tabKind,
+  tabTitle,
 } from "../../store";
 import {
   ContextMenu,
@@ -30,19 +31,19 @@ function tabIcon(kind: DocumentKind): IconName {
 
 /**
  * Integrated title-bar tabs (modern VS Code / Arc style).
- * Lives directly inside `<TitleBar>` — there is no secondary tab bar below the chrome.
+ * Subscribes only to tab IDs and per-tab title/kind/dirty signals — zero work on keystrokes.
  */
 export function TitleBarTabs() {
   const closeOthers = async (keepId: string) => {
-    const others = openTabs().filter((t) => t.id !== keepId);
-    for (const t of others) {
-      await closeTab(t.id);
+    const others = tabIds().filter((id) => id !== keepId);
+    for (const id of others) {
+      await closeTab(id);
     }
   };
 
   return (
     <View class="flex-row flex-1 min-w-0 items-center gap-1" testID="titlebar-tabs">
-      <If when={openTabs().length > 0}>
+      <If when={tabIds().length > 0}>
         <Scroll
           horizontal
           scrollbar={false}
@@ -55,22 +56,24 @@ export function TitleBarTabs() {
             indicatorClass="inset-y-0 rounded-(--radius) bg-background shadow-xs"
             class="flex-row items-center gap-1"
           >
-            <Each of={openTabs()} key={(t: DocumentTab) => t.id}>
-              {(tab) => {
-                const isSelected = () => activeTabId() === tab().id;
-                const dirty = () => isTabDirty(tab());
+            <Each of={tabIds()} key={(id: string) => id}>
+              {(id) => {
+                const isSelected = () => activeTabId() === id();
+                const dirty = () => tabDirty(id());
+                const title = () => tabTitle(id());
+                const kind = () => tabKind(id());
                 return (
                   <ContextMenu
                     trigger={
                       <Tab
                         selected={isSelected()}
-                        onPress={() => selectTab(tab().id)}
+                        onPress={() => selectTab(id())}
                         desktop={{ windowDrag: false }}
-                        testID={`tab-${tab().id}`}
+                        testID={`tab-${id()}`}
                         class={`group h-7 max-w-52 flex-row items-center gap-1.5 rounded-(--radius) pl-2.5 pr-1.5 hover:bg-muted/60 selected:bg-transparent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
                       >
                         <Icon
-                          name={tabIcon(tab().kind)}
+                          name={tabIcon(kind())}
                           size="xs"
                           tone={isSelected() ? "foreground" : "muted-foreground"}
                         />
@@ -81,7 +84,7 @@ export function TitleBarTabs() {
                               : "text-muted-foreground group-hover:text-foreground"
                           }`}
                         >
-                          {tab().title}
+                          {title()}
                         </Text>
                         <If when={dirty()}>
                           <StatusDot tone="dirty" />
@@ -89,8 +92,8 @@ export function TitleBarTabs() {
                         <IconButton
                           icon="x"
                           size="xs"
-                          accessibilityLabel={`Close ${tab().title}`}
-                          onPress={() => void closeTab(tab().id)}
+                          accessibilityLabel={`Close ${title()}`}
+                          onPress={() => void closeTab(id())}
                           class={`size-5 ${isSelected() ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:opacity-100"}`}
                         />
                       </Tab>
@@ -100,18 +103,18 @@ export function TitleBarTabs() {
                       label="Save"
                       icon="save"
                       disabled={!dirty()}
-                      onSelect={() => void saveTab(tab().id)}
+                      onSelect={() => void saveTab(id())}
                     />
                     <MenuSeparator />
                     <MenuItem
                       label="Close"
                       icon="x"
-                      onSelect={() => void closeTab(tab().id)}
+                      onSelect={() => void closeTab(id())}
                     />
                     <MenuItem
                       label="Close other tabs"
-                      disabled={openTabs().length <= 1}
-                      onSelect={() => void closeOthers(tab().id)}
+                      disabled={tabIds().length <= 1}
+                      onSelect={() => void closeOthers(id())}
                     />
                   </ContextMenu>
                 );
@@ -131,7 +134,7 @@ export function TitleBarTabs() {
         </Scroll>
       </If>
 
-      <If when={openTabs().length === 0}>
+      <If when={tabIds().length === 0}>
         <View class="flex-row items-center gap-2 pl-1">
           <Text class="text-xs font-medium text-muted-foreground">CommaHash</Text>
           <IconButton

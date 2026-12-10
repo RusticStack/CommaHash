@@ -1,5 +1,5 @@
 import fs from "fs/promises";
-import { Image, openUrl, resource, Scroll, signal, Text, View } from "nsh";
+import { computed, Image, openUrl, resource, Scroll, signal, Text, View } from "nsh";
 import {
   TextView,
   type MarkdownExtension,
@@ -9,7 +9,6 @@ import {
 import path from "path";
 import { isImageFile, resolveImageSource } from "../../lib/files";
 import {
-  computeDocumentStats,
   parseYamlProperties,
   preprocessObsidianForPreview,
   resolveCalloutSpec,
@@ -17,11 +16,14 @@ import {
 } from "../../lib/obsidian";
 import {
   openWikilink,
+  tabContent,
+  tabDocStats,
+  tabKind,
+  tabPath,
   updateTabContent,
   vaultAssetIndex,
   vaultNoteIndex,
   vaultRoot,
-  type DocumentTab,
 } from "../../store";
 import { Badge, Button, Icon, Surface, type ColorToken } from "../../ui";
 import { motionClass } from "../../ui/motion";
@@ -239,7 +241,7 @@ export function MarkdownContent(props: {
   includeFrontmatter?: boolean;
   onToggleTask?: (index: number, checked: boolean) => void;
 }) {
-  const prepared = () => preprocessObsidianForPreview(props.source);
+  const prepared = computed(() => preprocessObsidianForPreview(props.source));
 
   const renderCustom = (node: TextViewCustomNode) => {
     switch (node.name) {
@@ -406,9 +408,9 @@ export function MarkdownContent(props: {
 }
 
 /** Calm continuous Reading view for Markdown and MDX documents with a single lightweight top bar. */
-export function MarkdownReadingView(props: { tab: DocumentTab }) {
-  const folderHint = () => {
-    const p = props.tab.path;
+export function MarkdownReadingView(props: { tabId: string }) {
+  const folderHint = computed(() => {
+    const p = tabPath(props.tabId);
     const root = vaultRoot();
     if (!p || !root) return null;
     if (p.toLowerCase().startsWith(root.toLowerCase())) {
@@ -416,33 +418,33 @@ export function MarkdownReadingView(props: { tab: DocumentTab }) {
       return rel && rel !== "." ? rel : null;
     }
     return null;
-  };
+  });
 
-  const readMeta = () => {
-    const stats = computeDocumentStats(props.tab.content);
+  const readMeta = computed(() => {
+    const stats = tabDocStats(props.tabId);
     const dir = folderHint();
     const min = `${stats.readingMinutes} min read`;
     return dir ? `${dir} · ${min}` : min;
-  };
+  });
 
   return (
     <View class="flex-1 min-h-0 bg-background">
       {/* Quiet top context bar (never repeats the filename from the tab) */}
       <View class="h-10 flex-row items-center justify-between gap-2 px-4">
         <Text class="truncate text-xs text-muted-foreground/80">{readMeta()}</Text>
-        <DocumentModeControls tab={props.tab} />
+        <DocumentModeControls tabId={props.tabId} />
       </View>
 
       <Scroll class="flex-1 min-h-0 bg-background" contentClass="px-8 pt-6 pb-28">
         <View class="mx-auto w-full max-w-[700px]">
           <MarkdownContent
-            source={props.tab.content}
-            docPath={props.tab.path}
-            isMdx={props.tab.kind === "mdx"}
+            source={tabContent(props.tabId)}
+            docPath={tabPath(props.tabId)}
+            isMdx={tabKind(props.tabId) === "mdx"}
             includeFrontmatter
             onToggleTask={(index, checked) => {
-              const next = toggleTaskInMarkdown(props.tab.content, index, checked);
-              updateTabContent(props.tab.id, next, { external: true });
+              const next = toggleTaskInMarkdown(tabContent(props.tabId), index, checked);
+              updateTabContent(props.tabId, next, { external: true });
             }}
           />
         </View>

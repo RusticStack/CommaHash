@@ -1,28 +1,42 @@
-import { deflateRawSync } from "zlib";
+import { gzipSync } from "zlib";
 
 export interface ZipEntryInput {
   name: string;
   data: Uint8Array | string;
 }
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
+const SHARED_ENCODER = new TextEncoder();
 
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) {
-    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+/** Locates the raw DEFLATE payload start offset inside an RFC 1952 gzip stream. */
+function gzipDeflateOffset(gz: Uint8Array): number {
+  if (gz.length < 18 || gz[0] !== 0x1f || gz[1] !== 0x8b || gz[2] !== 8) return -1;
+  const flg = gz[3];
+  let off = 10;
+  if (flg & 0x04) {
+    // FEXTRA
+    if (off + 2 > gz.length - 8) return -1;
+    const xlen = gz[off] | (gz[off + 1] << 8);
+    off += 2 + xlen;
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  if (flg & 0x08) {
+    // FNAME (zero-terminated)
+    while (off < gz.length - 8 && gz[off] !== 0) off++;
+    off++;
+  }
+  if (flg & 0x10) {
+    // FCOMMENT (zero-terminated)
+    while (off < gz.length - 8 && gz[off] !== 0) off++;
+    off++;
+  }
+  if (flg & 0x02) {
+    // FHCRC
+    off += 2;
+  }
+  return off <= gz.length - 8 ? off : -1;
+}
+
+function readU32LE(buf: Uint8Array, off: number): number {
+  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
 }
 
 function writeU16(view: DataView, offset: number, val: number): void {
@@ -33,96 +47,96 @@ function writeU32(view: DataView, offset: number, val: number): void {
   view.setUint32(offset, val >>> 0, true);
 }
 
-/** Builds a valid ZIP archive (DEFLATE compressed) used for OOXML `.docx` files. */
+/**
+ * Builds a valid ZIP archive (DEFLATE compressed) used for OOXML `.docx` files.
+ * Uses native Rust `zlib.gzipSync` to compute both raw DEFLATE and IEEE CRC-32 in a single native pass.
+ */
 export function buildZipArchive(entries: ZipEntryInput[]): Uint8Array {
-  const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
+  let centralSize = 0;
 
-  for (const entry of entries) {
-    const nameBytes = encoder.encode(entry.name.replace(/\\/g, "/"));
-    const rawBytes = typeof entry.data === "string" ? encoder.encode(entry.data) : entry.data;
-    const crc = crc32(rawBytes);
+  for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+    const entry = entries[eIdx];
+    const cleanName = entry.name.indexOf("\\") === -1 ? entry.name : entry.name.replace(/\\/g, "/");
+    const nameBytes = SHARED_ENCODER.encode(cleanName);
+    const rawBytes = typeof entry.data === "string" ? SHARED_ENCODER.encode(entry.data) : entry.data;
 
+    let crc = 0;
     let compressed: Uint8Array = rawBytes;
     let method = 0;
+
     if (rawBytes.length > 0) {
-      try {
-        const deflated = deflateRawSync(rawBytes);
-        if (deflated.length < rawBytes.length) {
-          compressed = new Uint8Array(deflated.buffer, deflated.byteOffset, deflated.byteLength);
+      const gzBuf = gzipSync(rawBytes);
+      const gz = new Uint8Array(gzBuf.buffer, gzBuf.byteOffset, gzBuf.byteLength);
+      const deflateStart = gzipDeflateOffset(gz);
+      if (deflateStart >= 10) {
+        crc = readU32LE(gz, gz.length - 8);
+        const deflatedLen = gz.length - 8 - deflateStart;
+        if (deflatedLen < rawBytes.length) {
+          compressed = gz.subarray(deflateStart, gz.length - 8);
           method = 8;
         }
-      } catch {
-        // Fall back to STORED
       }
     }
 
+    const nameLen = nameBytes.length;
+    const compLen = compressed.length;
+    const rawLen = rawBytes.length;
+
     // Local file header (30 bytes + filename)
-    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const localHeader = new Uint8Array(30 + nameLen);
     const lv = new DataView(localHeader.buffer);
     writeU32(lv, 0, 0x04034b50);
-    writeU16(lv, 4, 20); // version needed
-    writeU16(lv, 6, 0x0800); // UTF-8 flag
+    writeU16(lv, 4, 20);
+    writeU16(lv, 6, 0x0800);
     writeU16(lv, 8, method);
-    writeU16(lv, 10, 0);
-    writeU16(lv, 12, 0);
     writeU32(lv, 14, crc);
-    writeU32(lv, 18, compressed.length);
-    writeU32(lv, 22, rawBytes.length);
-    writeU16(lv, 26, nameBytes.length);
-    writeU16(lv, 28, 0);
+    writeU32(lv, 18, compLen);
+    writeU32(lv, 22, rawLen);
+    writeU16(lv, 26, nameLen);
     localHeader.set(nameBytes, 30);
 
     localParts.push(localHeader, compressed);
 
     // Central directory header (46 bytes + filename)
-    const central = new Uint8Array(46 + nameBytes.length);
+    const central = new Uint8Array(46 + nameLen);
     const cv = new DataView(central.buffer);
     writeU32(cv, 0, 0x02014b50);
     writeU16(cv, 4, 20);
     writeU16(cv, 6, 20);
     writeU16(cv, 8, 0x0800);
     writeU16(cv, 10, method);
-    writeU16(cv, 12, 0);
-    writeU16(cv, 14, 0);
     writeU32(cv, 16, crc);
-    writeU32(cv, 20, compressed.length);
-    writeU32(cv, 24, rawBytes.length);
-    writeU16(cv, 28, nameBytes.length);
-    writeU16(cv, 30, 0);
-    writeU16(cv, 32, 0);
-    writeU16(cv, 34, 0);
-    writeU16(cv, 36, 0);
-    writeU32(cv, 38, 0);
+    writeU32(cv, 20, compLen);
+    writeU32(cv, 24, rawLen);
+    writeU16(cv, 28, nameLen);
     writeU32(cv, 42, offset);
     central.set(nameBytes, 46);
     centralParts.push(central);
 
-    offset += localHeader.length + compressed.length;
+    offset += localHeader.length + compLen;
+    centralSize += central.length;
   }
 
-  const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
   writeU32(ev, 0, 0x06054b50);
-  writeU16(ev, 4, 0);
-  writeU16(ev, 6, 0);
   writeU16(ev, 8, entries.length);
   writeU16(ev, 10, entries.length);
   writeU32(ev, 12, centralSize);
   writeU32(ev, 16, offset);
-  writeU16(ev, 20, 0);
 
-  const totalSize = offset + centralSize + eocd.length;
-  const result = new Uint8Array(totalSize);
+  const result = new Uint8Array(offset + centralSize + 22);
   let pos = 0;
-  for (const part of localParts) {
+  for (let i = 0; i < localParts.length; i++) {
+    const part = localParts[i];
     result.set(part, pos);
     pos += part.length;
   }
-  for (const part of centralParts) {
+  for (let i = 0; i < centralParts.length; i++) {
+    const part = centralParts[i];
     result.set(part, pos);
     pos += part.length;
   }

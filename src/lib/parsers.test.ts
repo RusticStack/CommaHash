@@ -2,9 +2,10 @@ import { expect, test } from "nsh/test";
 import path from "path";
 import { generateDocxBytes } from "../features/export/docxExporter";
 import { generatePdfBytes } from "../features/export/pdfExporter";
-import { filterAndSortCsvRows, parseCsv, serializeCsv } from "./csv";
+import { filterAndSortCsvRows, parseCsv, parseNumericCell, serializeCsv } from "./csv";
 import { classifyDocument, fileUriToPath, pathToFileUri, relativeMarkdownPath } from "./files";
 import {
+  computeDocumentStats,
   extractFrontmatter,
   paginateMarkdownForA4,
   parseMarkdownBlocks,
@@ -186,4 +187,27 @@ test("cross-platform path, URI, and file classification helpers work on Windows,
     "/Users/demo/My Notes/Welcome.md",
   );
   expect(relativeMarkdownPath("/vault/Notes", "/vault/assets/arch.png")).toBe("../assets/arch.png");
+});
+
+test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markdown stats match exact semantics", () => {
+  const multilineCsv =
+    '\uFEFFName,Amount,Note\r\n"Acme, Inc.","$1,250.50","Line 1\r\nLine ""2"" here"\r\nBeta,-42.5%,Plain\r\n';
+  const parsed = parseCsv(multilineCsv);
+  expect(parsed.headers).toEqual(["Name", "Amount", "Note"]);
+  expect(parsed.rows.length).toBe(2);
+  expect(parsed.rows[0][0]).toBe("Acme, Inc.");
+  expect(parsed.rows[0][2]).toBe('Line 1\nLine "2" here');
+  expect(parsed.columns[1].isNumeric).toBe(true);
+
+  expect(parseNumericCell("$1,250.50")).toBe(1250.5);
+  expect(parseNumericCell("-42.5%")).toBe(-42.5);
+  expect(parseNumericCell("€3,400")).toBe(3400);
+  expect(parseNumericCell("1.5e3")).toBe(1500);
+  expect(parseNumericCell("not-a-num")).toBeNull();
+
+  const md = "---\ntitle: Stats\n---\nHello   world\nSecond line here\n";
+  const stats = computeDocumentStats(md);
+  expect(stats.words).toBe(5);
+  expect(stats.lines).toBe(6);
+  expect(stats.readingMinutes).toBe(1);
 });

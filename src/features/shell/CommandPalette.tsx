@@ -1,7 +1,7 @@
 import { computed, effect, keymap, signal, Text, View } from "nsh";
 import type { CommandItem } from "nsh/base";
 import {
-  activeTab,
+  activeTabId,
   closeCommandPalette,
   closeTab,
   commandPaletteMode,
@@ -19,6 +19,9 @@ import {
   setTabViewMode,
   setThemePreference,
   sidebarOpen,
+  tabKind,
+  tabTitle,
+  tabViewMode,
   toggleSidebar,
   vaultAllFiles,
 } from "../../store";
@@ -30,6 +33,11 @@ interface PaletteEntryMeta {
   action: () => void;
 }
 
+const EMPTY_PALETTE: { items: CommandItem[]; meta: Map<string, PaletteEntryMeta> } = {
+  items: [],
+  meta: new Map(),
+};
+
 /** Global Command Palette (Ctrl+P for files, Ctrl+Shift+P / Ctrl+K for commands & files). */
 export function CommandPalette() {
   const query = signal("");
@@ -40,9 +48,14 @@ export function CommandPalette() {
     }
   });
 
+  // Zero work while closed: only builds items & maps while the modal is open.
   const paletteData = computed(() => {
+    if (!commandPaletteOpen()) return EMPTY_PALETTE;
     const mode = commandPaletteMode();
-    const tab = activeTab();
+    const id = activeTabId();
+    const title = id ? tabTitle(id) : "";
+    const kind = id ? tabKind(id) : null;
+    const viewMode = id ? tabViewMode(id) : null;
     const items: CommandItem[] = [];
     const meta = new Map<string, PaletteEntryMeta>();
 
@@ -101,35 +114,35 @@ export function CommandPalette() {
       addCmd("cmd:open-file", "Open file from disk…", "Workspace", "fileText", () => void pickAndOpenFiles(), keymap.label("mod+o"), ["import", "picker"]);
       addCmd("cmd:refresh", "Refresh vault files", "Workspace", "refresh", () => void refreshVault(), undefined, ["rescan"]);
 
-      if (tab) {
-        addCmd("cmd:save", `Save “${tab.title}”`, "Document", "save", () => void saveActiveTab(), keymap.label("mod+s"), ["write"]);
-        if (tab.kind !== "csv") {
-          addCmd("cmd:mode-live", "Switch to Live Editor", "View Mode", "edit", () => setTabViewMode(tab.id, "live"), undefined, ["rich", "wysiwyg"]);
-          addCmd("cmd:mode-reading", "Switch to Reading View", "View Mode", "eye", () => setTabViewMode(tab.id, "reading"), undefined, ["preview", "markdown"]);
+      if (id && kind) {
+        addCmd("cmd:save", `Save “${title}”`, "Document", "save", () => void saveActiveTab(), keymap.label("mod+s"), ["write"]);
+        if (kind !== "csv") {
+          addCmd("cmd:mode-live", "Switch to Live Editor", "View Mode", "edit", () => setTabViewMode(id, "live"), undefined, ["rich", "wysiwyg"]);
+          addCmd("cmd:mode-reading", "Switch to Reading View", "View Mode", "eye", () => setTabViewMode(id, "reading"), undefined, ["preview", "markdown"]);
         } else {
-          addCmd("cmd:mode-table", "Switch to Data Table", "View Mode", "table", () => setTabViewMode(tab.id, "table"), undefined, ["grid", "csv"]);
+          addCmd("cmd:mode-table", "Switch to Data Table", "View Mode", "table", () => setTabViewMode(id, "table"), undefined, ["grid", "csv"]);
         }
         addCmd(
           "cmd:mode-source",
-          tab.viewMode === "source" ? "Exit Source Mode" : "Switch to Source Mode",
+          viewMode === "source" ? "Exit Source Mode" : "Switch to Source Mode",
           "View Mode",
           "code",
-          () => setTabViewMode(tab.id, tab.viewMode === "source" ? (tab.kind === "csv" ? "table" : "live") : "source"),
+          () => setTabViewMode(id, viewMode === "source" ? (kind === "csv" ? "table" : "live") : "source"),
           keymap.label("mod+e"),
           ["raw", "markdown"],
         );
         addCmd(
           "cmd:mode-a4",
-          tab.viewMode === "a4" ? "Exit A4 Page Preview" : "Open A4 Page Preview",
+          viewMode === "a4" ? "Exit A4 Page Preview" : "Open A4 Page Preview",
           "View Mode",
           "printer",
-          () => setTabViewMode(tab.id, tab.viewMode === "a4" ? (tab.kind === "csv" ? "table" : "live") : "a4"),
+          () => setTabViewMode(id, viewMode === "a4" ? (kind === "csv" ? "table" : "live") : "a4"),
           keymap.label("mod+shift+a"),
           ["print", "pages", "pdf"],
         );
         addCmd("cmd:export-pdf", "Export current document to PDF…", "Export", "printer", () => openExportDialog("pdf"), keymap.label("mod+shift+e"), ["print", "a4"]);
         addCmd("cmd:export-docx", "Export current document to DOCX…", "Export", "fileOutput", () => openExportDialog("docx"), undefined, ["word", "office"]);
-        addCmd("cmd:close-tab", `Close “${tab.title}”`, "Document", "x", () => void closeTab(tab.id), keymap.label("mod+w"));
+        addCmd("cmd:close-tab", `Close “${title}”`, "Document", "x", () => void closeTab(id), keymap.label("mod+w"));
       }
 
       addCmd(

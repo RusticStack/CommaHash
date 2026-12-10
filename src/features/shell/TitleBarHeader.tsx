@@ -6,7 +6,7 @@ import {
   type MenuItem as DesktopMenuItem,
 } from "nsh/desktop";
 import {
-  activeTab,
+  activeTabId,
   autosaveEnabled,
   closeTab,
   createNewDocument,
@@ -22,6 +22,8 @@ import {
   setTabViewMode,
   setThemePreference,
   sidebarOpen,
+  tabKind,
+  tabViewMode,
   themePreference,
   toggleSidebar,
 } from "../../store";
@@ -32,9 +34,11 @@ import { TitleBarTabs } from "./TabStrip";
 export function useApplicationMenu(): void {
   effect(() => {
     if (!desktopAvailable) return;
-    const tab = activeTab();
-    const hasTab = Boolean(tab);
-    const isMd = tab ? tab.kind !== "csv" : false;
+    const id = activeTabId();
+    const hasTab = Boolean(id);
+    const kind = id ? tabKind(id) : null;
+    const viewMode = id ? tabViewMode(id) : null;
+    const isMd = kind !== null && kind !== "csv";
     const theme = themePreference();
     const auto = autosaveEnabled();
     const sbOpen = sidebarOpen();
@@ -91,7 +95,7 @@ export function useApplicationMenu(): void {
             shortcut: "mod+w",
             disabled: !hasTab,
             onSelect: () => {
-              if (tab) void closeTab(tab.id);
+              if (id) void closeTab(id);
             },
           },
           ...(platform.os !== "macos"
@@ -133,39 +137,39 @@ export function useApplicationMenu(): void {
           {
             label: "Live Editor",
             disabled: !isMd,
-            checked: tab?.viewMode === "live",
+            checked: viewMode === "live",
             onSelect: () => {
-              if (tab && isMd) setTabViewMode(tab.id, "live");
+              if (id && isMd) setTabViewMode(id, "live");
             },
           },
           {
             label: "Reading View",
             disabled: !isMd,
-            checked: tab?.viewMode === "reading",
+            checked: viewMode === "reading",
             onSelect: () => {
-              if (tab && isMd) setTabViewMode(tab.id, "reading");
+              if (id && isMd) setTabViewMode(id, "reading");
             },
           },
           {
             label: "Source Mode",
             shortcut: "mod+e",
             disabled: !hasTab,
-            checked: tab?.viewMode === "source",
+            checked: viewMode === "source",
             onSelect: () => {
-              if (!tab) return;
-              const next = tab.viewMode === "source" ? (tab.kind === "csv" ? "table" : "live") : "source";
-              setTabViewMode(tab.id, next);
+              if (!id || !kind) return;
+              const next = viewMode === "source" ? (kind === "csv" ? "table" : "live") : "source";
+              setTabViewMode(id, next);
             },
           },
           {
             label: "A4 Page Preview",
             shortcut: "mod+shift+a",
             disabled: !hasTab,
-            checked: tab?.viewMode === "a4",
+            checked: viewMode === "a4",
             onSelect: () => {
-              if (!tab) return;
-              const next = tab.viewMode === "a4" ? (tab.kind === "csv" ? "table" : "live") : "a4";
-              setTabViewMode(tab.id, next);
+              if (!id || !kind) return;
+              const next = viewMode === "a4" ? (kind === "csv" ? "table" : "live") : "a4";
+              setTabViewMode(id, next);
             },
           },
           { type: "separator" },
@@ -263,20 +267,20 @@ export function TitleBarHeader() {
               label="Save"
               icon="save"
               shortcut={keymap.label("mod+s")}
-              disabled={!activeTab()}
+              disabled={!activeTabId()}
               onSelect={() => void saveActiveTab()}
             />
             <MenuItem
               label="Export PDF…"
               icon="printer"
               shortcut={keymap.label("mod+shift+e")}
-              disabled={!activeTab()}
+              disabled={!activeTabId()}
               onSelect={() => openExportDialog("pdf")}
             />
             <MenuItem
               label="Export DOCX…"
               icon="fileOutput"
-              disabled={!activeTab()}
+              disabled={!activeTabId()}
               onSelect={() => openExportDialog("docx")}
             />
             <MenuSeparator />

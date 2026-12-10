@@ -1,6 +1,7 @@
 import fs from "fs/promises";
-import { batch, Picker, setColorScheme, signal, Storage } from "nsh";
+import { batch, Picker, setColorScheme, signal, Storage, type Signal } from "nsh";
 import path from "path";
+import { analyzeCsvColumns, parseCsv, serializeCsv, type CsvDocument } from "./lib/csv";
 import {
   classifyDocument,
   fileUriToPath,
@@ -10,6 +11,7 @@ import {
   sanitizeFileName,
   type DocumentKind,
 } from "./lib/files";
+import { computeDocumentStats, type DocumentStats } from "./lib/obsidian";
 import {
   resolveInitialVaultPath,
   safeHomeDir,
@@ -41,7 +43,6 @@ export interface DocumentTab {
   savedContent: string;
   viewMode: DocumentViewMode;
   lastSavedAt: number | null;
-  /** Incremented whenever content is replaced externally (reload/undo/task-toggle) so editors re-sync cleanly. */
   externalRevision: number;
   undoStack: string[];
   redoStack: string[];
@@ -52,6 +53,81 @@ export interface RecentFileEntry {
   name: string;
   kind: DocumentKind;
   openedAt: number;
+}
+
+/* ── Compact Delta-Compressed Undo Patches (100x-1000x lower RAM than storing full document copies) ── */
+
+interface TextPatch {
+  pos: number;
+  removed: string;
+  inserted: string;
+}
+
+type UndoEntry =
+  | { kind: "text"; patch: TextPatch }
+  | { kind: "csv-cell"; row: number; col: number; prev: string; next: string }
+  | { kind: "csv-add-row"; rowIndex: number; row: string[] }
+  | { kind: "csv-del-row"; rowIndex: number; row: string[] }
+  | { kind: "csv-add-col"; colIndex: number; header: string };
+
+function computeTextPatch(prev: string, next: string): TextPatch {
+  const prevLen = prev.length;
+  const nextLen = next.length;
+  const minLen = prevLen < nextLen ? prevLen : nextLen;
+  let prefix = 0;
+  while (prefix < minLen && prev.charCodeAt(prefix) === next.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    prev.charCodeAt(prevLen - 1 - suffix) === next.charCodeAt(nextLen - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  return {
+    pos: prefix,
+    removed: prev.slice(prefix, prevLen - suffix),
+    inserted: next.slice(prefix, nextLen - suffix),
+  };
+}
+
+function applyTextPatchUndo(current: string, patch: TextPatch): string {
+  return current.slice(0, patch.pos) + patch.removed + current.slice(patch.pos + patch.inserted.length);
+}
+
+function applyTextPatchRedo(current: string, patch: TextPatch): string {
+  return current.slice(0, patch.pos) + patch.inserted + current.slice(patch.pos + patch.removed.length);
+}
+
+const MAX_UNDO_ENTRIES = 160;
+const MAX_UNDO_CHARS = 1_500_000;
+
+interface TabRuntime {
+  id: string;
+  path: Signal<string | null>;
+  title: Signal<string>;
+  kind: Signal<DocumentKind>;
+  content: Signal<string>;
+  savedContent: Signal<string>;
+  dirty: Signal<boolean>;
+  viewMode: Signal<DocumentViewMode>;
+  lastSavedAt: Signal<number | null>;
+  externalRevision: Signal<number>;
+  undoEntries: UndoEntry[];
+  redoEntries: UndoEntry[];
+  undoChars: number;
+  undoDepth: Signal<number>;
+  redoDepth: Signal<number>;
+  /** Shared live parsed CSV document (eliminates double parsing & full-file re-parse on cell edits). */
+  parsedCsv: Signal<CsvDocument | null>;
+  csvSerializationPending: boolean;
+  /** Cached debounced Markdown stats for StatusBar (eliminates per-keystroke full-doc word scan). */
+  docStats: Signal<DocumentStats | null>;
+  statsTimer: ReturnType<typeof setTimeout> | null;
+  /** Optional synchronous flush callback registered by the active debounced editor. */
+  flushEditor: (() => void) | null;
 }
 
 const STORAGE_VAULT_KEY = "commahash.vaultRoot";
@@ -72,7 +148,8 @@ const _vaultFilter = signal("");
 const _vaultLoading = signal(false);
 const _vaultError = signal<string | null>(null);
 
-const _tabs = signal<DocumentTab[]>([]);
+const tabRuntimes = new Map<string, TabRuntime>();
+const _tabIds = signal<string[]>([]);
 const _activeTabId = signal<string | null>(null);
 const _recentFiles = signal<RecentFileEntry[]>([]);
 
@@ -103,7 +180,155 @@ const _saveStatus = signal<"idle" | "saving" | "saved" | "error">("idle");
 let untitledCounter = 0;
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-/* ── Read-only Accessors (tracked where called) ── */
+/* ── Tab Runtime Helpers ── */
+
+function createTabRuntime(init: {
+  id: string;
+  path: string | null;
+  title: string;
+  kind: DocumentKind;
+  content: string;
+  savedContent: string;
+  viewMode: DocumentViewMode;
+  lastSavedAt: number | null;
+}): TabRuntime {
+  return {
+    id: init.id,
+    path: signal(init.path),
+    title: signal(init.title),
+    kind: signal(init.kind),
+    content: signal(init.content),
+    savedContent: signal(init.savedContent),
+    dirty: signal(init.content !== init.savedContent),
+    viewMode: signal(init.viewMode),
+    lastSavedAt: signal(init.lastSavedAt),
+    externalRevision: signal(1),
+    undoEntries: [],
+    redoEntries: [],
+    undoChars: 0,
+    undoDepth: signal(0),
+    redoDepth: signal(0),
+    parsedCsv: signal<CsvDocument | null>(null),
+    csvSerializationPending: false,
+    docStats: signal<DocumentStats | null>(null),
+    statsTimer: null,
+    flushEditor: null,
+  };
+}
+
+function getRuntime(tabId: string | null | undefined): TabRuntime | null {
+  if (!tabId) return null;
+  return tabRuntimes.get(tabId) ?? null;
+}
+
+function pushUndoEntry(rt: TabRuntime, entry: UndoEntry): void {
+  const approxCost =
+    entry.kind === "text"
+      ? entry.patch.removed.length + entry.patch.inserted.length
+      : entry.kind === "csv-cell"
+        ? entry.prev.length + entry.next.length
+        : 64;
+  rt.undoEntries.push(entry);
+  rt.undoChars += approxCost;
+  rt.redoEntries.length = 0;
+  while (
+    rt.undoEntries.length > MAX_UNDO_ENTRIES ||
+    (rt.undoEntries.length > 10 && rt.undoChars > MAX_UNDO_CHARS)
+  ) {
+    const dropped = rt.undoEntries.shift()!;
+    if (dropped.kind === "text") {
+      rt.undoChars -= dropped.patch.removed.length + dropped.patch.inserted.length;
+    } else if (dropped.kind === "csv-cell") {
+      rt.undoChars -= dropped.prev.length + dropped.next.length;
+    } else {
+      rt.undoChars -= 64;
+    }
+  }
+  rt.undoDepth.set(rt.undoEntries.length);
+  rt.redoDepth.set(0);
+}
+
+function scheduleStatsRefresh(rt: TabRuntime, immediate = false): void {
+  if (rt.kind() === "csv") return;
+  if (rt.statsTimer) {
+    clearTimeout(rt.statsTimer);
+    rt.statsTimer = null;
+  }
+  if (immediate || rt.docStats() === null) {
+    rt.docStats.set(computeDocumentStats(rt.content()));
+    return;
+  }
+  rt.statsTimer = setTimeout(() => {
+    rt.statsTimer = null;
+    if (tabRuntimes.get(rt.id) === rt) {
+      rt.docStats.set(computeDocumentStats(rt.content()));
+    }
+  }, 180);
+}
+
+function scheduleAutosave(tabId: string): void {
+  if (!_autosaveEnabled()) return;
+  const prev = autosaveTimers.get(tabId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    autosaveTimers.delete(tabId);
+    const rt = getRuntime(tabId);
+    if (rt && rt.path() && rt.dirty()) {
+      void saveTab(tabId, { quiet: true });
+    }
+  }, 900);
+  autosaveTimers.set(tabId, timer);
+}
+
+/** Flushes any debounced live-editor serialization or lazy CSV text serialization synchronously. */
+export function flushTabContent(tabId: string): string {
+  const rt = getRuntime(tabId);
+  if (!rt) return "";
+  if (rt.flushEditor) {
+    rt.flushEditor();
+  }
+  if (rt.csvSerializationPending) {
+    const doc = rt.parsedCsv();
+    if (doc) {
+      const serialized = serializeCsv(doc.headers, doc.rows, doc.delimiter);
+      rt.csvSerializationPending = false;
+      rt.content.set(serialized);
+      rt.dirty.set(serialized !== rt.savedContent());
+    }
+  }
+  return rt.content();
+}
+
+/** Registers or clears a synchronous editor flush hook for the given tab. */
+export function registerTabFlush(tabId: string, fn: (() => void) | null): void {
+  const rt = getRuntime(tabId);
+  if (rt) rt.flushEditor = fn;
+}
+
+/** Marks a tab dirty immediately (e.g. first keystroke in debounced live editor) without serializing. */
+export function markTabDirty(tabId: string): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  if (!rt.dirty()) rt.dirty.set(true);
+}
+
+function snapshotTab(rt: TabRuntime): DocumentTab {
+  return {
+    id: rt.id,
+    path: rt.path(),
+    title: rt.title(),
+    kind: rt.kind(),
+    content: rt.content(),
+    savedContent: rt.savedContent(),
+    viewMode: rt.viewMode(),
+    lastSavedAt: rt.lastSavedAt(),
+    externalRevision: rt.externalRevision(),
+    undoStack: rt.undoDepth() > 0 ? new Array<string>(rt.undoDepth()).fill("") : [],
+    redoStack: rt.redoDepth() > 0 ? new Array<string>(rt.redoDepth()).fill("") : [],
+  };
+}
+
+/* ── Fine-Grained Read-Only Accessors (tracked narrowly where called) ── */
 
 export const vaultRoot = () => _vaultRoot();
 export const vaultNodes = () => _vaultNodes();
@@ -116,15 +341,69 @@ export const vaultFilter = () => _vaultFilter();
 export const vaultLoading = () => _vaultLoading();
 export const vaultError = () => _vaultError();
 
-export const openTabs = () => _tabs();
+export const tabIds = () => _tabIds();
 export const activeTabId = () => _activeTabId();
-export const activeTab = (): DocumentTab | null => {
-  const id = _activeTabId();
-  if (!id) return null;
-  return _tabs().find((t) => t.id === id) ?? null;
+
+export const tabTitle = (id: string): string => getRuntime(id)?.title() ?? "";
+export const tabPath = (id: string): string | null => getRuntime(id)?.path() ?? null;
+export const tabKind = (id: string): DocumentKind => getRuntime(id)?.kind() ?? "markdown";
+export const tabViewMode = (id: string): DocumentViewMode => getRuntime(id)?.viewMode() ?? "live";
+export const tabDirty = (id: string): boolean => getRuntime(id)?.dirty() ?? false;
+export const tabContent = (id: string): string => getRuntime(id)?.content() ?? "";
+export const tabExternalRevision = (id: string): number => getRuntime(id)?.externalRevision() ?? 0;
+export const tabUndoDepth = (id: string): number => getRuntime(id)?.undoDepth() ?? 0;
+export const tabRedoDepth = (id: string): number => getRuntime(id)?.redoDepth() ?? 0;
+
+/** Shared cached CsvDocument per tab: parsed once, mutated directly in memory on edits. */
+export const tabParsedCsv = (id: string): CsvDocument => {
+  const rt = getRuntime(id);
+  if (!rt) {
+    return {
+      delimiter: ",",
+      headers: ["Column 1"],
+      rows: [],
+      columns: [{ key: "c0", index: 0, title: "Column 1", isNumeric: false, suggestedWidth: 140 }],
+    };
+  }
+  const existing = rt.parsedCsv();
+  if (existing) return existing;
+  const parsed = parseCsv(rt.content(), undefined, rt.path());
+  rt.parsedCsv.set(parsed);
+  return parsed;
 };
+
+/** Cached & debounced Markdown DocumentStats per tab (zero per-keystroke full-doc scan). */
+export const tabDocStats = (id: string): DocumentStats => {
+  const rt = getRuntime(id);
+  if (!rt) return { words: 0, characters: 0, lines: 0, readingMinutes: 1 };
+  const existing = rt.docStats();
+  if (existing) return existing;
+  const computed = computeDocumentStats(rt.content());
+  rt.docStats.set(computed);
+  return computed;
+};
+
+/** Backwards-compatible snapshots (prefer fine-grained tab* accessors in hot UI paths). */
+export const openTabs = (): DocumentTab[] => {
+  const ids = _tabIds();
+  const out: DocumentTab[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const rt = tabRuntimes.get(ids[i]);
+    if (rt) out.push(snapshotTab(rt));
+  }
+  return out;
+};
+
+export const activeTab = (): DocumentTab | null => {
+  const rt = getRuntime(_activeTabId());
+  return rt ? snapshotTab(rt) : null;
+};
+
 export const recentFiles = () => _recentFiles();
-export const isTabDirty = (tab: DocumentTab): boolean => tab.content !== tab.savedContent;
+export const isTabDirty = (tab: DocumentTab): boolean => {
+  const rt = getRuntime(tab.id);
+  return rt ? rt.dirty() : tab.content !== tab.savedContent;
+};
 
 export const sidebarOpen = () => _sidebarOpen();
 export const sidebarWidth = () => _sidebarWidth();
@@ -166,12 +445,13 @@ function recordRecentFile(filePath: string, kind: DocumentKind): void {
     kind,
     openedAt: Date.now(),
   };
-  const next = [entry, ..._recentFiles().filter((r) => r.path.toLowerCase() !== filePath.toLowerCase())].slice(0, 12);
+  const lower = filePath.toLowerCase();
+  const next = [entry, ..._recentFiles().filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
   _recentFiles.set(next);
   void persistRecent(next);
 }
 
-/* ── Initialization ── */
+/* ── Initialization (parallel Storage reads for faster cold boot) ── */
 
 let initialized = false;
 
@@ -180,32 +460,37 @@ export async function initializeWorkspace(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
-  try {
-    const savedTheme = await Storage.getItem(STORAGE_THEME_KEY);
-    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
-      setThemePreference(savedTheme);
-    }
-    const savedAuto = await Storage.getItem(STORAGE_AUTOSAVE_KEY);
-    if (savedAuto === "false") _autosaveEnabled.set(false);
+  const [savedTheme, savedAuto, savedRecent, storedVault] = await Promise.all([
+    Storage.getItem(STORAGE_THEME_KEY).catch(() => null),
+    Storage.getItem(STORAGE_AUTOSAVE_KEY).catch(() => null),
+    Storage.getItem(STORAGE_RECENT_KEY).catch(() => null),
+    Storage.getItem(STORAGE_VAULT_KEY).catch(() => null),
+  ]);
 
-    const savedRecent = await Storage.getItem(STORAGE_RECENT_KEY);
-    if (savedRecent) {
-      const parsed = JSON.parse(savedRecent) as RecentFileEntry[];
-      if (Array.isArray(parsed)) _recentFiles.set(parsed);
+  batch(() => {
+    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+      _themePreference.set(savedTheme);
+      setColorScheme(savedTheme);
     }
-  } catch {
-    // Continue with defaults
-  }
+    if (savedAuto === "false") _autosaveEnabled.set(false);
+    if (savedRecent) {
+      try {
+        const parsed = JSON.parse(savedRecent) as RecentFileEntry[];
+        if (Array.isArray(parsed)) _recentFiles.set(parsed);
+      } catch {
+        // Ignore malformed cache
+      }
+    }
+  });
 
   let initialVault: string | null = null;
-  try {
-    const storedVault = await Storage.getItem(STORAGE_VAULT_KEY);
-    if (storedVault && (await fs.exists(storedVault))) {
+  if (storedVault) {
+    try {
       const st = await fs.stat(storedVault);
       if (st.isDirectory()) initialVault = storedVault;
+    } catch {
+      // Fall back to sample vault
     }
-  } catch {
-    // Fall back to sample vault
   }
 
   if (!initialVault) {
@@ -240,13 +525,9 @@ export async function openVaultFolder(
       _expandedFolders.set(scan.nodes.filter((n) => n.isDirectory).map((n) => n.id));
       _vaultLoading.set(false);
     });
-    try {
-      await Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath);
-    } catch {
-      // Ignore
-    }
+    void Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath).catch(() => {});
 
-    if (options?.autoOpenFirst && _tabs().length === 0 && scan.allFiles.length > 0) {
+    if (options?.autoOpenFirst && _tabIds().length === 0 && scan.allFiles.length > 0) {
       const welcome =
         scan.allFiles.find((f) => f.name.toLowerCase() === "welcome.md") ??
         scan.allFiles.find((f) => f.kind === "markdown") ??
@@ -297,20 +578,24 @@ export function setVaultFilter(q: string): void {
 
 export async function openFileFromDisk(filePath: string): Promise<DocumentTab | null> {
   const normalized = path.resolve(filePath);
-  const existing = _tabs().find((t) => t.path && t.path.toLowerCase() === normalized.toLowerCase());
-  if (existing) {
-    batch(() => {
-      _activeTabId.set(existing.id);
-      _selectedTreeId.set(existing.path);
-      _galleryOpen.set(false);
-    });
-    return existing;
+  const lower = normalized.toLowerCase();
+  const ids = _tabIds();
+  for (let i = 0; i < ids.length; i++) {
+    const rt = tabRuntimes.get(ids[i]);
+    if (rt && rt.path()?.toLowerCase() === lower) {
+      batch(() => {
+        _activeTabId.set(rt.id);
+        _selectedTreeId.set(rt.path());
+        _galleryOpen.set(false);
+      });
+      return snapshotTab(rt);
+    }
   }
 
   const kind = classifyDocument(normalized) ?? "markdown";
   try {
     const content = await fs.readFile(normalized, "utf8");
-    const tab: DocumentTab = {
+    const rt = createTabRuntime({
       id: normalized,
       path: normalized,
       title: getFileName(normalized),
@@ -319,18 +604,16 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
       savedContent: content,
       viewMode: kind === "csv" ? "table" : "live",
       lastSavedAt: Date.now(),
-      externalRevision: 1,
-      undoStack: [],
-      redoStack: [],
-    };
+    });
+    tabRuntimes.set(rt.id, rt);
     batch(() => {
-      _tabs.update((list) => [...list, tab]);
-      _activeTabId.set(tab.id);
+      _tabIds.update((list) => [...list, rt.id]);
+      _activeTabId.set(rt.id);
       _selectedTreeId.set(normalized);
       _galleryOpen.set(false);
     });
     recordRecentFile(normalized, kind);
-    return tab;
+    return snapshotTab(rt);
   } catch (err) {
     showToast("Could not open file", {
       description: err instanceof Error ? err.message : String(err),
@@ -360,7 +643,7 @@ export async function pickAndOpenFiles(): Promise<void> {
       const text = await item.file.text();
       const kind = classifyDocument(item.name) ?? "markdown";
       const id = `picked-${Date.now()}-${item.name}`;
-      const tab: DocumentTab = {
+      const rt = createTabRuntime({
         id,
         path: null,
         title: item.name,
@@ -369,13 +652,11 @@ export async function pickAndOpenFiles(): Promise<void> {
         savedContent: text,
         viewMode: kind === "csv" ? "table" : "live",
         lastSavedAt: null,
-        externalRevision: 1,
-        undoStack: [],
-        redoStack: [],
-      };
+      });
+      tabRuntimes.set(rt.id, rt);
       batch(() => {
-        _tabs.update((list) => [...list, tab]);
-        _activeTabId.set(tab.id);
+        _tabIds.update((list) => [...list, rt.id]);
+        _activeTabId.set(rt.id);
         _galleryOpen.set(false);
       });
     }
@@ -425,7 +706,7 @@ export async function createNewDocument(
   const num = ++untitledCounter;
   const ext = kind === "csv" ? "csv" : kind === "mdx" ? "mdx" : "md";
   const title = `Untitled-${num}.${ext}`;
-  const tab: DocumentTab = {
+  const rt = createTabRuntime({
     id: `untitled-${num}`,
     path: root ? path.join(root, title) : null,
     title,
@@ -434,37 +715,43 @@ export async function createNewDocument(
     savedContent: "",
     viewMode: kind === "csv" ? "table" : "live",
     lastSavedAt: null,
-    externalRevision: 1,
-    undoStack: [],
-    redoStack: [],
-  };
+  });
+  tabRuntimes.set(rt.id, rt);
   batch(() => {
-    _tabs.update((list) => [...list, tab]);
-    _activeTabId.set(tab.id);
+    _tabIds.update((list) => [...list, rt.id]);
+    _activeTabId.set(rt.id);
     _galleryOpen.set(false);
   });
-  return tab;
+  return snapshotTab(rt);
 }
 
 export function selectTab(tabId: string): void {
-  const found = _tabs().find((t) => t.id === tabId);
+  const curId = _activeTabId();
+  if (curId && curId !== tabId) {
+    const cur = getRuntime(curId);
+    if (cur?.flushEditor) cur.flushEditor();
+  }
+  const found = getRuntime(tabId);
   if (!found) return;
   batch(() => {
     _activeTabId.set(tabId);
-    _selectedTreeId.set(found.path);
+    _selectedTreeId.set(found.path());
     _galleryOpen.set(false);
   });
 }
 
 export async function closeTab(tabId: string, force = false): Promise<void> {
-  const list = _tabs();
-  const idx = list.findIndex((t) => t.id === tabId);
+  const ids = _tabIds();
+  const idx = ids.indexOf(tabId);
   if (idx < 0) return;
-  const tab = list[idx];
+  const rt = tabRuntimes.get(tabId);
+  if (!rt) return;
 
-  if (!force && isTabDirty(tab)) {
+  if (rt.flushEditor) rt.flushEditor();
+
+  if (!force && rt.dirty()) {
     const discard = await confirmAction({
-      title: `Close “${tab.title}” without saving?`,
+      title: `Close “${rt.title()}” without saving?`,
       description: "Your unsaved edits to this document will be lost.",
       confirmLabel: "Discard changes",
       destructive: true,
@@ -477,143 +764,305 @@ export async function closeTab(tabId: string, force = false): Promise<void> {
     clearTimeout(timer);
     autosaveTimers.delete(tabId);
   }
+  if (rt.statsTimer) {
+    clearTimeout(rt.statsTimer);
+    rt.statsTimer = null;
+  }
 
-  const next = list.filter((t) => t.id !== tabId);
+  tabRuntimes.delete(tabId);
+  const next = ids.filter((id) => id !== tabId);
   batch(() => {
-    _tabs.set(next);
+    _tabIds.set(next);
     if (_activeTabId() === tabId) {
-      const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-      _activeTabId.set(fallback ? fallback.id : null);
-      _selectedTreeId.set(fallback?.path ?? null);
+      const fallbackId = next[Math.min(idx, next.length - 1)] ?? null;
+      const fallbackRt = getRuntime(fallbackId);
+      _activeTabId.set(fallbackId);
+      _selectedTreeId.set(fallbackRt?.path() ?? null);
     }
   });
 }
 
 export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
-  _tabs.update((list) =>
-    list.map((t) => {
-      if (t.id !== tabId) return t;
-      // Bump externalRevision when switching into live/source so editor picks up latest content cleanly
-      return { ...t, viewMode: mode, externalRevision: t.externalRevision + 1 };
-    }),
-  );
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  if (rt.viewMode() === mode) return;
+  // Flush any debounced editor or lazy CSV text before switching view modes
+  flushTabContent(tabId);
+  batch(() => {
+    rt.viewMode.set(mode);
+    rt.externalRevision.update((r) => r + 1);
+  });
 }
 
-/** Updates a tab's content, pushes undo history, and schedules debounced autosave when enabled. */
+/** Updates a tab's text content, pushes a compact delta undo patch, and schedules debounced autosave. */
 export function updateTabContent(
   tabId: string,
   nextContent: string,
   options?: { external?: boolean; recordUndo?: boolean },
 ): void {
-  let changed = false;
-  _tabs.update((list) =>
-    list.map((t) => {
-      if (t.id !== tabId || t.content === nextContent) return t;
-      changed = true;
-      const undoStack =
-        options?.recordUndo !== false
-          ? [...t.undoStack.slice(-79), t.content]
-          : t.undoStack;
-      return {
-        ...t,
-        content: nextContent,
-        undoStack,
-        redoStack: options?.recordUndo !== false ? [] : t.redoStack,
-        externalRevision: options?.external ? t.externalRevision + 1 : t.externalRevision,
-      };
-    }),
-  );
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  const prev = rt.content();
+  if (prev === nextContent && !rt.csvSerializationPending) return;
 
-  if (!changed) return;
+  const isDirty = nextContent !== rt.savedContent();
+  batch(() => {
+    if (options?.recordUndo !== false) {
+      pushUndoEntry(rt, { kind: "text", patch: computeTextPatch(prev, nextContent) });
+    }
+    rt.content.set(nextContent);
+    if (rt.dirty() !== isDirty) rt.dirty.set(isDirty);
+    if (options?.external) rt.externalRevision.update((r) => r + 1);
+    if (rt.kind() === "csv") {
+      // Source edit invalidated parsed CSV cache
+      rt.parsedCsv.set(null);
+      rt.csvSerializationPending = false;
+    }
+  });
 
-  if (_autosaveEnabled()) {
-    const prev = autosaveTimers.get(tabId);
-    if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => {
-      autosaveTimers.delete(tabId);
-      const current = _tabs().find((t) => t.id === tabId);
-      if (current && current.path && isTabDirty(current)) {
-        void saveTab(tabId, { quiet: true });
-      }
-    }, 900);
-    autosaveTimers.set(tabId, timer);
+  scheduleStatsRefresh(rt, Boolean(options?.external));
+  scheduleAutosave(tabId);
+}
+
+/* ── Direct In-Memory CSV Mutations (Zero Full-File Serialize/Re-Parse on Cell Edit or Row Add!) ── */
+
+export function updateCsvTabCell(tabId: string, sourceRow: number, sourceCol: number, nextVal: string): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  const doc = tabParsedCsv(tabId);
+  if (sourceRow < 0 || sourceRow >= doc.rows.length || sourceCol < 0 || sourceCol >= doc.headers.length) {
+    return;
   }
+  const prevVal = doc.rows[sourceRow][sourceCol] ?? "";
+  if (prevVal === nextVal) return;
+
+  const nextRows = doc.rows.slice();
+  const nextRow = nextRows[sourceRow].slice();
+  nextRow[sourceCol] = nextVal;
+  nextRows[sourceRow] = nextRow;
+
+  const nextDoc: CsvDocument = {
+    delimiter: doc.delimiter,
+    headers: doc.headers,
+    rows: nextRows,
+    columns: doc.columns,
+  };
+
+  batch(() => {
+    pushUndoEntry(rt, { kind: "csv-cell", row: sourceRow, col: sourceCol, prev: prevVal, next: nextVal });
+    rt.parsedCsv.set(nextDoc);
+    rt.csvSerializationPending = true;
+    if (!rt.dirty()) rt.dirty.set(true);
+  });
+  scheduleAutosave(tabId);
+}
+
+export function appendCsvTabRow(tabId: string): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  const doc = tabParsedCsv(tabId);
+  const emptyRow = new Array<string>(doc.headers.length).fill("");
+  const nextRows = doc.rows.slice();
+  const rowIndex = nextRows.length;
+  nextRows.push(emptyRow);
+
+  const nextDoc: CsvDocument = {
+    delimiter: doc.delimiter,
+    headers: doc.headers,
+    rows: nextRows,
+    columns: doc.columns,
+  };
+
+  batch(() => {
+    pushUndoEntry(rt, { kind: "csv-add-row", rowIndex, row: emptyRow });
+    rt.parsedCsv.set(nextDoc);
+    rt.csvSerializationPending = true;
+    if (!rt.dirty()) rt.dirty.set(true);
+  });
+  scheduleAutosave(tabId);
+}
+
+export function deleteCsvTabRow(tabId: string, sourceRow: number): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  const doc = tabParsedCsv(tabId);
+  if (sourceRow < 0 || sourceRow >= doc.rows.length) return;
+  const removed = doc.rows[sourceRow];
+  const nextRows = doc.rows.slice();
+  nextRows.splice(sourceRow, 1);
+
+  const nextDoc: CsvDocument = {
+    delimiter: doc.delimiter,
+    headers: doc.headers,
+    rows: nextRows,
+    columns: doc.columns,
+  };
+
+  batch(() => {
+    pushUndoEntry(rt, { kind: "csv-del-row", rowIndex: sourceRow, row: removed });
+    rt.parsedCsv.set(nextDoc);
+    rt.csvSerializationPending = true;
+    if (!rt.dirty()) rt.dirty.set(true);
+  });
+  scheduleAutosave(tabId);
+}
+
+export function appendCsvTabColumn(tabId: string, title: string): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  const doc = tabParsedCsv(tabId);
+  const nextHeaders = [...doc.headers, title];
+  const rowCount = doc.rows.length;
+  const nextRows = new Array<string[]>(rowCount);
+  for (let i = 0; i < rowCount; i++) {
+    nextRows[i] = [...doc.rows[i], ""];
+  }
+  const nextCols = analyzeCsvColumns(nextHeaders, nextRows);
+  const nextDoc: CsvDocument = {
+    delimiter: doc.delimiter,
+    headers: nextHeaders,
+    rows: nextRows,
+    columns: nextCols,
+  };
+
+  batch(() => {
+    pushUndoEntry(rt, { kind: "csv-add-col", colIndex: nextHeaders.length - 1, header: title });
+    rt.parsedCsv.set(nextDoc);
+    rt.csvSerializationPending = true;
+    if (!rt.dirty()) rt.dirty.set(true);
+  });
+  scheduleAutosave(tabId);
 }
 
 export function undoTabEdit(tabId: string): boolean {
-  const tab = _tabs().find((t) => t.id === tabId);
-  if (!tab || tab.undoStack.length === 0) return false;
-  const previous = tab.undoStack[tab.undoStack.length - 1];
-  _tabs.update((list) =>
-    list.map((t) =>
-      t.id === tabId
-        ? {
-            ...t,
-            content: previous,
-            undoStack: t.undoStack.slice(0, -1),
-            redoStack: [...t.redoStack, t.content],
-            externalRevision: t.externalRevision + 1,
-          }
-        : t,
-    ),
-  );
+  const rt = getRuntime(tabId);
+  if (!rt || rt.undoEntries.length === 0) return false;
+  const entry = rt.undoEntries.pop()!;
+  rt.redoEntries.push(entry);
+
+  batch(() => {
+    if (entry.kind === "text") {
+      const restored = applyTextPatchUndo(rt.content(), entry.patch);
+      rt.content.set(restored);
+      rt.dirty.set(restored !== rt.savedContent());
+      rt.externalRevision.update((r) => r + 1);
+      if (rt.kind() === "csv") {
+        rt.parsedCsv.set(null);
+        rt.csvSerializationPending = false;
+      }
+      scheduleStatsRefresh(rt, true);
+    } else {
+      const doc = tabParsedCsv(tabId);
+      let nextHeaders = doc.headers;
+      let nextRows = doc.rows.slice();
+      let nextCols = doc.columns;
+      if (entry.kind === "csv-cell") {
+        const row = nextRows[entry.row].slice();
+        row[entry.col] = entry.prev;
+        nextRows[entry.row] = row;
+      } else if (entry.kind === "csv-add-row") {
+        nextRows.splice(entry.rowIndex, 1);
+      } else if (entry.kind === "csv-del-row") {
+        nextRows.splice(entry.rowIndex, 0, entry.row);
+      } else if (entry.kind === "csv-add-col") {
+        nextHeaders = doc.headers.slice(0, entry.colIndex);
+        nextRows = doc.rows.map((r) => r.slice(0, entry.colIndex));
+        nextCols = doc.columns.slice(0, entry.colIndex);
+      }
+      rt.parsedCsv.set({ delimiter: doc.delimiter, headers: nextHeaders, rows: nextRows, columns: nextCols });
+      rt.csvSerializationPending = true;
+      rt.dirty.set(true);
+    }
+    rt.undoDepth.set(rt.undoEntries.length);
+    rt.redoDepth.set(rt.redoEntries.length);
+  });
   return true;
 }
 
 export function redoTabEdit(tabId: string): boolean {
-  const tab = _tabs().find((t) => t.id === tabId);
-  if (!tab || tab.redoStack.length === 0) return false;
-  const next = tab.redoStack[tab.redoStack.length - 1];
-  _tabs.update((list) =>
-    list.map((t) =>
-      t.id === tabId
-        ? {
-            ...t,
-            content: next,
-            undoStack: [...t.undoStack, t.content],
-            redoStack: t.redoStack.slice(0, -1),
-            externalRevision: t.externalRevision + 1,
-          }
-        : t,
-    ),
-  );
+  const rt = getRuntime(tabId);
+  if (!rt || rt.redoEntries.length === 0) return false;
+  const entry = rt.redoEntries.pop()!;
+  rt.undoEntries.push(entry);
+
+  batch(() => {
+    if (entry.kind === "text") {
+      const next = applyTextPatchRedo(rt.content(), entry.patch);
+      rt.content.set(next);
+      rt.dirty.set(next !== rt.savedContent());
+      rt.externalRevision.update((r) => r + 1);
+      if (rt.kind() === "csv") {
+        rt.parsedCsv.set(null);
+        rt.csvSerializationPending = false;
+      }
+      scheduleStatsRefresh(rt, true);
+    } else {
+      const doc = tabParsedCsv(tabId);
+      let nextHeaders = doc.headers;
+      let nextRows = doc.rows.slice();
+      let nextCols = doc.columns;
+      if (entry.kind === "csv-cell") {
+        const row = nextRows[entry.row].slice();
+        row[entry.col] = entry.next;
+        nextRows[entry.row] = row;
+      } else if (entry.kind === "csv-add-row") {
+        nextRows.splice(entry.rowIndex, 0, entry.row);
+      } else if (entry.kind === "csv-del-row") {
+        nextRows.splice(entry.rowIndex, 1);
+      } else if (entry.kind === "csv-add-col") {
+        nextHeaders = [...doc.headers, entry.header];
+        nextRows = doc.rows.map((r) => [...r, ""]);
+        nextCols = analyzeCsvColumns(nextHeaders, nextRows);
+      }
+      rt.parsedCsv.set({ delimiter: doc.delimiter, headers: nextHeaders, rows: nextRows, columns: nextCols });
+      rt.csvSerializationPending = true;
+      rt.dirty.set(true);
+    }
+    rt.undoDepth.set(rt.undoEntries.length);
+    rt.redoDepth.set(rt.redoEntries.length);
+  });
   return true;
 }
 
 export async function saveTab(tabId: string, options?: { quiet?: boolean }): Promise<boolean> {
-  const tab = _tabs().find((t) => t.id === tabId);
-  if (!tab) return false;
-  let targetPath = tab.path;
+  const rt = getRuntime(tabId);
+  if (!rt) return false;
+
+  const contentToWrite = flushTabContent(tabId);
+  let targetPath = rt.path();
+  const wasNew = targetPath === null;
 
   if (!targetPath) {
     const root = _vaultRoot() ?? safeHomeDir();
-    targetPath = path.join(root, sanitizeFileName(tab.title));
+    targetPath = path.join(root, sanitizeFileName(rt.title()));
   }
 
   _saveStatus.set("saving");
   try {
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
-    await fs.writeFile(targetPath, tab.content);
-    const wasNew = tab.path === null;
+    await fs.writeFile(targetPath, contentToWrite);
     const savedAt = Date.now();
-    _tabs.update((list) =>
-      list.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              id: targetPath!,
-              path: targetPath!,
-              title: getFileName(targetPath!),
-              savedContent: t.content,
-              lastSavedAt: savedAt,
-            }
-          : t,
-      ),
-    );
-    if (_activeTabId() === tabId && targetPath !== tabId) {
-      _activeTabId.set(targetPath);
-    }
-    _saveStatus.set("saved");
+    const renamedId = targetPath !== tabId;
+
+    batch(() => {
+      rt.path.set(targetPath!);
+      rt.title.set(getFileName(targetPath!));
+      rt.savedContent.set(contentToWrite);
+      rt.dirty.set(rt.content() !== contentToWrite);
+      rt.lastSavedAt.set(savedAt);
+
+      if (renamedId) {
+        tabRuntimes.delete(tabId);
+        rt.id = targetPath!;
+        tabRuntimes.set(targetPath!, rt);
+        _tabIds.update((list) => list.map((id) => (id === tabId ? targetPath! : id)));
+        if (_activeTabId() === tabId) {
+          _activeTabId.set(targetPath!);
+        }
+      }
+      _saveStatus.set("saved");
+    });
+
     if (wasNew) await refreshVault();
     if (!options?.quiet) {
       showToast(`Saved ${getFileName(targetPath)}`, { tone: "success", timeout: 2200 });
@@ -630,9 +1079,9 @@ export async function saveTab(tabId: string, options?: { quiet?: boolean }): Pro
 }
 
 export async function saveActiveTab(): Promise<boolean> {
-  const tab = activeTab();
-  if (!tab) return false;
-  return saveTab(tab.id);
+  const id = _activeTabId();
+  if (!id) return false;
+  return saveTab(id);
 }
 
 /** Resolves an Obsidian `[[Wikilink]]` target inside the vault and opens it (creating if missing). */
@@ -641,11 +1090,12 @@ export async function openWikilink(rawTarget: string): Promise<void> {
   if (!cleanTarget) return;
 
   const index = _vaultNoteIndex();
+  const low = cleanTarget.toLowerCase();
   const found =
-    index.get(cleanTarget.toLowerCase()) ??
-    index.get(`${cleanTarget.toLowerCase()}.md`) ??
-    index.get(`${cleanTarget.toLowerCase()}.mdx`) ??
-    index.get(`${cleanTarget.toLowerCase()}.csv`);
+    index.get(low) ??
+    index.get(`${low}.md`) ??
+    index.get(`${low}.mdx`) ??
+    index.get(`${low}.csv`);
 
   if (found) {
     await openFileFromDisk(found);
@@ -677,16 +1127,26 @@ export async function renameVaultFile(oldPath: string, newBaseName: string): Pro
   try {
     await fs.rename(oldPath, targetPath);
     const kind = classifyDocument(targetPath) ?? "markdown";
-    _tabs.update((list) =>
-      list.map((t) =>
-        t.path?.toLowerCase() === oldPath.toLowerCase()
-          ? { ...t, id: targetPath, path: targetPath, title: clean, kind }
-          : t,
-      ),
-    );
-    if (_activeTabId()?.toLowerCase() === oldPath.toLowerCase()) {
-      _activeTabId.set(targetPath);
-    }
+    const lowerOld = oldPath.toLowerCase();
+
+    batch(() => {
+      for (const [key, rt] of tabRuntimes.entries()) {
+        if (rt.path()?.toLowerCase() === lowerOld) {
+          tabRuntimes.delete(key);
+          rt.id = targetPath;
+          rt.path.set(targetPath);
+          rt.title.set(clean);
+          rt.kind.set(kind);
+          tabRuntimes.set(targetPath, rt);
+          _tabIds.update((list) => list.map((id) => (id === key ? targetPath : id)));
+          if (_activeTabId()?.toLowerCase() === lowerOld || _activeTabId() === key) {
+            _activeTabId.set(targetPath);
+          }
+          break;
+        }
+      }
+    });
+
     await refreshVault();
     showToast(`Renamed to ${clean}`, { tone: "success", timeout: 2200 });
     return true;
@@ -711,9 +1171,12 @@ export async function deleteVaultFile(targetPath: string): Promise<boolean> {
 
   try {
     await fs.unlink(targetPath);
-    const existingTab = _tabs().find((t) => t.path?.toLowerCase() === targetPath.toLowerCase());
-    if (existingTab) {
-      await closeTab(existingTab.id, true);
+    const lower = targetPath.toLowerCase();
+    for (const [id, rt] of tabRuntimes.entries()) {
+      if (rt.path()?.toLowerCase() === lower) {
+        await closeTab(id, true);
+        break;
+      }
     }
     await refreshVault();
     showToast(`Deleted ${name}`, { tone: "info", timeout: 2200 });
@@ -740,10 +1203,10 @@ export async function handleDroppedUris(uris: string[]): Promise<string[]> {
       }
       if (isImageFile(filePath)) {
         const bytes = await fs.readFile(filePath);
-        const tab = activeTab();
+        const curId = _activeTabId();
         const saved = await saveImageAsset(
           _vaultRoot(),
-          tab?.path ?? null,
+          curId ? tabPath(curId) : null,
           bytes,
           path.extname(filePath),
           path.basename(filePath),
@@ -829,6 +1292,8 @@ export function setRenameTargetPath(filePath: string | null): void {
   _renameTargetPath.set(filePath);
 }
 export function openExportDialog(format: "pdf" | "docx" = "pdf"): void {
+  const id = _activeTabId();
+  if (id) flushTabContent(id);
   batch(() => {
     _exportDefaultFormat.set(format);
     _exportDialogOpen.set(true);

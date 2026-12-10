@@ -345,6 +345,9 @@ jobs:
     needs: [prepare, build-windows, build-macos, build-linux]
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -358,6 +361,47 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Build release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          python3 - "$TAG" "$VER" <<'PY'
+          import os, re, sys
+          tag, ver = sys.argv[1], sys.argv[2]
+          section = ""
+          if os.path.isfile("CHANGELOG.md"):
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+              if m:
+                  section = m.group(1).strip()
+
+          parts = [
+              f"## CommaHash {tag}",
+              "",
+              "A calm, native desktop studio for reading, authoring, and exporting **Markdown**, **MDX**, **Obsidian notes**, and **CSV / TSV tables** in one unified visual language.",
+          ]
+          if section:
+              parts.extend(["", section])
+          parts.extend([
+              "",
+              "### Downloads",
+              "",
+              "| Platform | Artifacts |",
+              "| --- | --- |",
+              f"| **Windows (x64)** | `CommaHash-{tag}-windows-x64.exe` (single-file portable executable), `CommaHash-{tag}-windows-x64-setup.exe` (installer), `CommaHash-{tag}-windows-x64.zip` |",
+              f"| **macOS (Apple Silicon)** | `CommaHash-{tag}-macos-arm64.dmg`, `CommaHash-{tag}-macos-arm64.zip` |",
+              f"| **macOS (Intel)** | `CommaHash-{tag}-macos-x64.dmg`, `CommaHash-{tag}-macos-x64.zip` |",
+              f"| **Linux (x64)** | `CommaHash-{tag}-linux-x64.AppImage`, `commahash_{ver}_amd64.deb`, `commahash-{ver}-1.x86_64.rpm`, `CommaHash-{tag}-linux-x64.tar.gz` |",
+              "",
+              "### Notes",
+              "- **Linux:** Requires GTK 4 (`libgtk-4-1` / `gtk4`) and WebKitGTK 6.0 (`libwebkitgtk-6.0-4` / `webkitgtk6.0`).",
+              "- **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`.",
+              "- Verify downloads against `SHA256SUMS.txt`.",
+          ])
+          open("release-body.md", "w", encoding="utf-8").write("\n".join(parts) + "\n")
+          PY
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -366,22 +410,5 @@ jobs:
           draft: false
           prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
           generate_release_notes: true
-          body: |
-            ## CommaHash ${{ needs.prepare.outputs.tag }}
-
-            A calm, native desktop studio for reading, authoring, and exporting **Markdown**, **MDX**, **Obsidian notes**, and **CSV / TSV tables** in one unified visual language.
-
-            ### Downloads
-
-            | Platform | Artifacts |
-            | --- | --- |
-            | **Windows (x64)** | `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64.exe` (single-file portable executable), `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64-setup.exe` (installer), `CommaHash-${{ needs.prepare.outputs.tag }}-windows-x64.zip` |
-            | **macOS (Apple Silicon)** | `CommaHash-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg`, `CommaHash-${{ needs.prepare.outputs.tag }}-macos-arm64.zip` |
-            | **macOS (Intel)** | `CommaHash-${{ needs.prepare.outputs.tag }}-macos-x64.dmg`, `CommaHash-${{ needs.prepare.outputs.tag }}-macos-x64.zip` |
-            | **Linux (x64)** | `CommaHash-${{ needs.prepare.outputs.tag }}-linux-x64.AppImage`, `commahash_${{ needs.prepare.outputs.version }}_amd64.deb`, `commahash-${{ needs.prepare.outputs.version }}-1.x86_64.rpm`, `CommaHash-${{ needs.prepare.outputs.tag }}-linux-x64.tar.gz` |
-
-            ### Notes
-            - **Linux:** Requires GTK 4 (`libgtk-4-1` / `gtk4`) and WebKitGTK 6.0 (`libwebkitgtk-6.0-4` / `webkitgtk6.0`).
-            - **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`.
-            - Verify downloads against `SHA256SUMS.txt`.
+          body_path: release-body.md
           files: all-artifacts/*

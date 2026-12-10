@@ -44,7 +44,16 @@ const IGNORED_DIRS = new Set([
   "build",
 ]);
 
-/** Scans a vault folder recursively for supported Markdown/MDX/CSV documents and image assets. */
+const NAME_COLLATOR =
+  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator(undefined, { sensitivity: "base" })
+    : null;
+
+function compareNames(a: string, b: string): number {
+  return NAME_COLLATOR ? NAME_COLLATOR.compare(a, b) : a.toLowerCase().localeCompare(b.toLowerCase());
+}
+
+/** Scans a vault folder recursively in parallel for supported Markdown/MDX/CSV documents and image assets. */
 export async function scanVaultDirectory(rootPath: string): Promise<VaultScanResult> {
   const noteIndex = new Map<string, string>();
   const assetIndex = new Map<string, string>();
@@ -59,27 +68,31 @@ export async function scanVaultDirectory(rootPath: string): Promise<VaultScanRes
       return [];
     }
 
-    const dirs: VaultNode[] = [];
+    const subDirTasks: Promise<VaultNode | null>[] = [];
     const files: VaultNode[] = [];
 
-    for (const entry of entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
       const name = entry.name;
-      if (name.startsWith(".") && name !== ".md") continue;
+      if (name.charCodeAt(0) === 46 && name !== ".md") continue;
       const fullPath = path.join(dirPath, name);
       const relPath = relPrefix ? `${relPrefix}/${name}` : name;
 
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(name)) continue;
-        const children = await walk(fullPath, relPath, depth + 1);
-        if (children.length > 0) {
-          dirs.push({
-            id: fullPath,
-            name,
-            path: fullPath,
-            isDirectory: true,
-            children,
-          });
-        }
+        subDirTasks.push(
+          walk(fullPath, relPath, depth + 1).then((children) =>
+            children.length > 0
+              ? {
+                  id: fullPath,
+                  name,
+                  path: fullPath,
+                  isDirectory: true,
+                  children,
+                }
+              : null,
+          ),
+        );
       } else if (isImageFile(fullPath)) {
         assetIndex.set(name.toLowerCase(), fullPath);
         assetIndex.set(relPath.toLowerCase(), fullPath);
@@ -102,9 +115,16 @@ export async function scanVaultDirectory(rootPath: string): Promise<VaultScanRes
       }
     }
 
-    dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
-    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
-    return [...dirs, ...files];
+    const resolvedDirs = subDirTasks.length > 0 ? await Promise.all(subDirTasks) : [];
+    const dirs: VaultNode[] = [];
+    for (let i = 0; i < resolvedDirs.length; i++) {
+      const d = resolvedDirs[i];
+      if (d) dirs.push(d);
+    }
+
+    dirs.sort((a, b) => compareNames(a.name, b.name));
+    files.sort((a, b) => compareNames(a.name, b.name));
+    return dirs.length === 0 ? files : files.length === 0 ? dirs : [...dirs, ...files];
   }
 
   const nodes = await walk(rootPath, "", 0);
@@ -116,9 +136,9 @@ export async function listSubdirectories(dirPath: string): Promise<{ name: strin
   try {
     const entries = await fs.readdir(dirPath, { withFileTypes: true });
     return entries
-      .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !IGNORED_DIRS.has(e.name))
+      .filter((e) => e.isDirectory() && e.name.charCodeAt(0) !== 46 && !IGNORED_DIRS.has(e.name))
       .map((e) => ({ name: e.name, path: path.join(dirPath, e.name) }))
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+      .sort((a, b) => compareNames(a.name, b.name));
   } catch {
     return [];
   }

@@ -11,6 +11,7 @@ import {
   type DataTableColumn,
   type DataTableContextMenu,
   type DataTablePress,
+  type DataTableRange,
   type DataTableRef,
   type DataTableSelection,
   type DataTableSort,
@@ -146,10 +147,12 @@ export function Command(props: {
 export type TableDensity = "compact" | "comfortable";
 
 /** Styled virtualized DataTable wrapping `nsh/base`'s DataTable with modern soft Linear/Arc styling. */
-export function DataTable<T = Record<string, string | number | boolean>>(props: {
+export function DataTable<T = Record<string, string | number | boolean> | string[]>(props: {
   ref?: DataTableRef | ((ref: DataTableRef) => void);
   columns: DataTableColumn[];
   data: T[];
+  rowCount?: number | null;
+  dataStart?: number;
   sort?: DataTableSort | null;
   selection?: DataTableSelection | null;
   rowHeader?: boolean;
@@ -163,6 +166,7 @@ export function DataTable<T = Record<string, string | number | boolean>>(props: 
   onRowPress?: (event: DataTablePress) => void;
   onColumnResize?: (event: { key: string; width: number }) => void;
   onColumnMove?: (order: string[]) => void;
+  onVisibleRowsChange?: (range: DataTableRange) => void;
   onContextMenu?: (event: DataTableContextMenu) => void;
   class?: string;
 }) {
@@ -174,6 +178,8 @@ export function DataTable<T = Record<string, string | number | boolean>>(props: 
       ref={props.ref}
       columns={props.columns}
       data={props.data}
+      rowCount={props.rowCount}
+      dataStart={props.dataStart}
       sort={props.sort}
       selection={props.selection}
       rowHeight={rowHeight()}
@@ -220,6 +226,7 @@ export function DataTable<T = Record<string, string | number | boolean>>(props: 
       onRowPress={props.onRowPress}
       onColumnResize={props.onColumnResize}
       onColumnMove={({ order }) => props.onColumnMove?.(order)}
+      onVisibleRowsChange={props.onVisibleRowsChange ? ({ range }) => props.onVisibleRowsChange?.(range) : undefined}
       onContextMenu={props.onContextMenu}
       class={`flex-1 min-h-0 ${props.class ?? ""}`}
     />

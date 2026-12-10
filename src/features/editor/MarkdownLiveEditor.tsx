@@ -25,11 +25,16 @@ import { fileUriToPath, isImageFile, resolveImageSource } from "../../lib/files"
 import { combineFrontmatter, extractFrontmatter } from "../../lib/obsidian";
 import { saveImageAsset } from "../../lib/vaultFs";
 import {
+  markTabDirty,
   refreshVault,
+  registerTabFlush,
+  tabContent,
+  tabExternalRevision,
+  tabPath,
+  tabTitle,
   updateTabContent,
   vaultAssetIndex,
   vaultRoot,
-  type DocumentTab,
 } from "../../store";
 import {
   animateLayoutChange,
@@ -54,11 +59,13 @@ import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
  * Keeps chrome minimal: formatting bar is collapsed by default behind a single "Format" toggle,
  * while text selection reveals the contextual floating bubble menu automatically.
  */
-export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
-  const initial = extractFrontmatter(props.tab.content);
+export function MarkdownLiveEditor(props: { tabId: string }) {
+  const initial = extractFrontmatter(tabContent(props.tabId));
   let lastRawYaml: string | null = initial.rawYaml;
-  let lastSyncedRevision = props.tab.externalRevision;
+  let lastSyncedRevision = tabExternalRevision(props.tabId);
   let suppressOutgoing = false;
+  let pendingSync = false;
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
   let editorRef: RichEditorRef | undefined;
 
   const session = createRichEditor({
@@ -90,36 +97,57 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
   const linkDialogOpen = signal(false);
   const dropActive = signal(false);
 
+  const flushMarkdownToStore = () => {
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+    if (!pendingSync) return;
+    pendingSync = false;
+    const mdBody = session.getMarkdown();
+    const combined = combineFrontmatter(lastRawYaml, mdBody);
+    updateTabContent(props.tabId, combined, { external: false, recordUndo: false });
+  };
+
+  registerTabFlush(props.tabId, flushMarkdownToStore);
+
   const stopRev = session.on("revision", ({ revision }) => {
     rev.set(revision);
   });
 
+  // Debounce full-document Markdown serialization during rapid typing (flushed synchronously on save/mode-switch/close)
   const stopUpdate = session.on("update", () => {
     if (suppressOutgoing) return;
-    const mdBody = session.getMarkdown();
-    const combined = combineFrontmatter(lastRawYaml, mdBody);
-    updateTabContent(props.tab.id, combined, { external: false, recordUndo: false });
+    pendingSync = true;
+    markTabDirty(props.tabId);
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(flushMarkdownToStore, 140);
   });
 
-  // Sync external updates (e.g. frontmatter edit, switching from Source mode, or reload)
+  // Sync ONLY when externalRevision actually bumps (never re-parses content on local keystrokes!)
   effect(() => {
-    const extRev = props.tab.externalRevision;
-    const fullContent = props.tab.content;
-    const parsed = extractFrontmatter(fullContent);
-    lastRawYaml = parsed.rawYaml;
-    if (extRev !== lastSyncedRevision) {
-      lastSyncedRevision = extRev;
-      suppressOutgoing = true;
-      try {
-        session.setContent(parsed.body, "markdown");
-      } finally {
-        suppressOutgoing = false;
-      }
-      rev.set(session.revision);
+    const extRev = tabExternalRevision(props.tabId);
+    if (extRev === lastSyncedRevision) return;
+    lastSyncedRevision = extRev;
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
     }
+    pendingSync = false;
+    const parsed = extractFrontmatter(tabContent(props.tabId));
+    lastRawYaml = parsed.rawYaml;
+    suppressOutgoing = true;
+    try {
+      session.setContent(parsed.body, "markdown");
+    } finally {
+      suppressOutgoing = false;
+    }
+    rev.set(session.revision);
   });
 
   cleanup(() => {
+    flushMarkdownToStore();
+    registerTabFlush(props.tabId, null);
     stopRev();
     stopUpdate();
     session.dispose();
@@ -155,7 +183,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
   };
 
   const insertImageAtCaret = (src: string, alt: string, width?: number) => {
-    const resolved = resolveImageSource(src, props.tab.path, vaultRoot(), vaultAssetIndex());
+    const resolved = resolveImageSource(src, tabPath(props.tabId), vaultRoot(), vaultAssetIndex());
     const attrs: Record<string, unknown> = { src: resolved || src, alt };
     if (width) attrs.width = width;
     session.run(command("setImage", attrs));
@@ -166,7 +194,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
     for (const file of paste.files) {
       if (!file.mime.startsWith("image/")) continue;
       try {
-        const saved = await saveImageAsset(vaultRoot(), props.tab.path, file.data, file.mime, file.name);
+        const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), file.data, file.mime, file.name);
         await refreshVault();
         insertImageAtCaret(saved.markdownSrc, file.name.replace(/\.[^.]+$/, "") || "Pasted image");
         showToast("Pasted image saved to assets", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
@@ -191,7 +219,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
         const bytes = await fs.readFile(localPath);
         const name = localPath.split(/[\\/]/).pop() ?? "image.png";
         const ext = name.includes(".") ? `.${name.split(".").pop()}` : ".png";
-        const saved = await saveImageAsset(vaultRoot(), props.tab.path, bytes, ext, name);
+        const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), bytes, ext, name);
         await refreshVault();
         insertImageAtCaret(saved.markdownSrc, name.replace(/\.[^.]+$/, ""));
         showToast("Inserted dropped image", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
@@ -210,7 +238,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
       }
       const resp = await fetch(clip.url);
       const bytes = new Uint8Array(await resp.arrayBuffer());
-      const saved = await saveImageAsset(vaultRoot(), props.tab.path, bytes, "image/png", "pasted");
+      const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), bytes, "image/png", "pasted");
       await refreshVault();
       insertImageAtCaret(saved.markdownSrc, "Pasted image");
       showToast("Pasted image into document", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
@@ -347,7 +375,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
           </If>
         </View>
 
-        <DocumentModeControls tab={props.tab} />
+        <DocumentModeControls tabId={props.tabId} />
       </View>
 
       {/* Collapsible Contextual Formatting Drawer (hidden by default to maximize calm writing space) */}
@@ -481,8 +509,11 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
         }}
       >
         <FrontmatterBar
-          source={props.tab.content}
-          onUpdateSource={(next) => updateTabContent(props.tab.id, next, { external: true })}
+          tabId={props.tabId}
+          onUpdateSource={(next) => {
+            flushMarkdownToStore();
+            updateTabContent(props.tabId, next, { external: true });
+          }}
         />
 
         <RichEditor
@@ -491,7 +522,7 @@ export function MarkdownLiveEditor(props: { tab: DocumentTab }) {
           autoCorrect
           autoCapitalize="sentences"
           placeholder="Start writing, or type # for headings, - for lists, ``` for code…"
-          accessibilityLabel={`Rich editor for ${props.tab.title}`}
+          accessibilityLabel={`Rich editor for ${tabTitle(props.tabId)}`}
           scrollMargin={{ top: 28, bottom: 32 }}
           onPasteFiles={({ paste }) => void handlePasteFiles(paste)}
           onFileDragEnter={() => dropActive.set(true)}

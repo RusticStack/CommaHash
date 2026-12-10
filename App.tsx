@@ -10,13 +10,12 @@ import { NewFileDialog, OpenFolderDialog, RenameFileDialog } from "./src/feature
 import { VaultSidebar } from "./src/features/vault/VaultSidebar";
 import { isSupportedDocument } from "./src/lib/files";
 import {
-  activeTab,
+  activeTabId,
   closeTab,
   fileDragOver,
   galleryOpen,
   handleDroppedUris,
   initializeWorkspace,
-  isTabDirty,
   openCommandPalette,
   openExportDialog,
   openFileFromDisk,
@@ -30,6 +29,10 @@ import {
   setTabViewMode,
   sidebarOpen,
   sidebarWidth,
+  tabDirty,
+  tabKind,
+  tabTitle,
+  tabViewMode,
   toggleSidebar,
 } from "./src/store";
 import {
@@ -56,23 +59,27 @@ function CommaHashShell() {
   keymap.bind("mod+o", () => void pickAndOpenFiles());
   keymap.bind("mod+shift+o", () => setOpenFolderDialogOpen(true));
   keymap.bind("mod+w", () => {
-    const tab = activeTab();
-    if (tab) void closeTab(tab.id);
+    const id = activeTabId();
+    if (id) void closeTab(id);
   });
   keymap.bind("mod+e", () => {
-    const tab = activeTab();
-    if (!tab) return;
-    const next = tab.viewMode === "source" ? (tab.kind === "csv" ? "table" : "live") : "source";
-    setTabViewMode(tab.id, next);
+    const id = activeTabId();
+    if (!id) return;
+    const mode = tabViewMode(id);
+    const kind = tabKind(id);
+    const next = mode === "source" ? (kind === "csv" ? "table" : "live") : "source";
+    setTabViewMode(id, next);
   });
   keymap.bind("mod+shift+a", () => {
-    const tab = activeTab();
-    if (!tab) return;
-    const next = tab.viewMode === "a4" ? (tab.kind === "csv" ? "table" : "live") : "a4";
-    setTabViewMode(tab.id, next);
+    const id = activeTabId();
+    if (!id) return;
+    const mode = tabViewMode(id);
+    const kind = tabKind(id);
+    const next = mode === "a4" ? (kind === "csv" ? "table" : "live") : "a4";
+    setTabViewMode(id, next);
   });
   keymap.bind("mod+shift+e", () => {
-    if (activeTab()) openExportDialog("pdf");
+    if (activeTabId()) openExportDialog("pdf");
   });
 
   if (desktopAvailable) {
@@ -162,10 +169,10 @@ function Root() {
   let mainWindowRef: WindowRef | undefined;
 
   const windowTitle = () => {
-    const tab = activeTab();
-    if (!tab) return "CommaHash";
-    const dirtyPrefix = isTabDirty(tab) ? "• " : "";
-    return `${dirtyPrefix}${tab.title} — CommaHash`;
+    const id = activeTabId();
+    if (!id) return "CommaHash";
+    const dirtyPrefix = tabDirty(id) ? "• " : "";
+    return `${dirtyPrefix}${tabTitle(id)} — CommaHash`;
   };
 
   if (desktopAvailable) {

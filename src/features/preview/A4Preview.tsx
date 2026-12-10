@@ -1,5 +1,4 @@
-import { computed, Scroll, Text, View } from "nsh";
-import { parseCsv } from "../../lib/csv";
+import { computed, List, Text, View } from "nsh";
 import { paginateMarkdownForA4 } from "../../lib/obsidian";
 import {
   A4_MARGIN_MM,
@@ -14,8 +13,12 @@ import {
   setA4ShowFooter,
   setA4ShowHeader,
   setA4Zoom,
+  tabContent,
+  tabKind,
+  tabParsedCsv,
+  tabPath,
+  tabTitle,
   type A4MarginPreset,
-  type DocumentTab,
 } from "../../store";
 import {
   Badge,
@@ -30,41 +33,69 @@ import { MarkdownContent } from "./MarkdownDocumentView";
 const A4_BASE_WIDTH_PT = 595;
 const A4_BASE_HEIGHT_PT = 842;
 
+interface MdA4PageItem {
+  key: string;
+  pageMd: string;
+  pageIndex: number;
+}
+
+interface CsvA4PageItem {
+  key: string;
+  headers: string[];
+  rows: string[][];
+  startRow: number;
+  pageIndex: number;
+}
+
 /**
- * Calm A4 Page Preview mode (210 × 297 mm) for both Markdown/MDX and CSV documents.
- * Uses ONE unified top bar over a soft neutral studio desk backdrop.
+ * Virtualized A4 Page Preview mode (210 × 297 mm) for both Markdown/MDX and CSV documents.
+ * Uses `<List>` virtualization so multi-hundred-page documents and large CSVs mount only visible sheets.
  */
-export function A4Preview(props: { tab: DocumentTab }) {
+export function A4Preview(props: { tabId: string }) {
+  const kind = () => tabKind(props.tabId);
+  const title = () => tabTitle(props.tabId);
+  const docPath = () => tabPath(props.tabId);
+
   const marginMm = () => A4_MARGIN_MM[a4MarginPreset()];
   const marginPt = () => Math.round((marginMm() / 25.4) * 72 * a4Zoom());
   const sheetWidth = () => Math.round(A4_BASE_WIDTH_PT * a4Zoom());
   const sheetMinHeight = () => Math.round(A4_BASE_HEIGHT_PT * a4Zoom());
 
-  const mdPages = computed(() => {
-    if (props.tab.kind === "csv") return [];
-    return paginateMarkdownForA4(props.tab.content, {
+  const mdPages = computed<MdA4PageItem[]>(() => {
+    if (kind() === "csv") return [];
+    const pages = paginateMarkdownForA4(tabContent(props.tabId), {
       marginMm: marginMm(),
       includeFrontmatter: a4IncludeFrontmatter(),
     });
+    return pages.map((pageMd, pageIndex) => ({
+      key: `md-page-${pageIndex}`,
+      pageMd,
+      pageIndex,
+    }));
   });
 
-  const csvPages = computed(() => {
-    if (props.tab.kind !== "csv") return [];
-    const parsed = parseCsv(props.tab.content, undefined, props.tab.path);
+  const csvPages = computed<CsvA4PageItem[]>(() => {
+    if (kind() !== "csv") return [];
+    const parsed = tabParsedCsv(props.tabId);
     const rowsPerPage = a4MarginPreset() === "narrow" ? 28 : a4MarginPreset() === "wide" ? 18 : 22;
-    const chunks: { headers: string[]; rows: string[][]; startRow: number }[] = [];
-    for (let i = 0; i < Math.max(1, parsed.rows.length); i += rowsPerPage) {
-      chunks.push({
+    const total = Math.max(1, parsed.rows.length);
+    const pageCount = Math.ceil(total / rowsPerPage);
+    const chunks = new Array<CsvA4PageItem>(pageCount);
+    for (let p = 0; p < pageCount; p++) {
+      const start = p * rowsPerPage;
+      chunks[p] = {
+        key: `csv-page-${start + 1}`,
         headers: parsed.headers,
-        rows: parsed.rows.slice(i, i + rowsPerPage),
-        startRow: i + 1,
-      });
+        rows: parsed.rows.slice(start, start + rowsPerPage),
+        startRow: start + 1,
+        pageIndex: p,
+      };
     }
     return chunks;
   });
 
   const totalPages = () =>
-    props.tab.kind === "csv" ? Math.max(1, csvPages().length) : Math.max(1, mdPages().length);
+    kind() === "csv" ? Math.max(1, csvPages().length) : Math.max(1, mdPages().length);
 
   return (
     <View class="flex-1 min-h-0 bg-paper-desk">
@@ -102,7 +133,7 @@ export function A4Preview(props: { tab: DocumentTab }) {
             size="xs"
             accessibilityLabel="Show page numbers"
           />
-          <If when={props.tab.kind !== "csv"}>
+          <If when={kind() !== "csv"}>
             <Toggle
               pressed={a4IncludeFrontmatter()}
               onChange={setA4IncludeFrontmatter}
@@ -153,122 +184,132 @@ export function A4Preview(props: { tab: DocumentTab }) {
             testID="a4-export-pdf-btn"
             onPress={() => openExportDialog("pdf")}
           />
-          <DocumentModeControls tab={props.tab} hideExport />
+          <DocumentModeControls tabId={props.tabId} hideExport />
         </View>
       </View>
 
-      {/* Paginated A4 Sheets Scroll Area */}
-      <Scroll class="flex-1 min-h-0" contentClass="items-center gap-7 px-6 py-8 pb-16">
-        <If when={props.tab.kind !== "csv"}>
-          <Each of={mdPages()} key={(_, idx) => `md-page-${idx}`}>
-            {(pageMd, idx) => (
-              <View
-                style={{
-                  width: sheetWidth(),
-                  minHeight: sheetMinHeight(),
-                  paddingHorizontal: marginPt(),
-                  paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
-                }}
-                class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
-              >
-                <View class="gap-3">
-                  <If when={a4ShowHeader()}>
-                    <View class="flex-row items-center justify-between border-b border-border/45 pb-2 mb-1">
-                      <Text class="truncate text-xs text-paper-muted">{props.tab.title}</Text>
-                      <Text class="font-mono text-xs text-paper-muted">A4 · {marginMm()} mm</Text>
-                    </View>
-                  </If>
+      {/* Virtualized Paginated A4 Sheets — mounts ONLY the visible sheets */}
+      <If when={kind() !== "csv"}>
+        <List
+          each={mdPages()}
+          keyExtractor={(p: MdA4PageItem) => p.key}
+          estimatedItemSize={A4_BASE_HEIGHT_PT + 32}
+          class="flex-1 min-h-0"
+          contentClass="items-center gap-7 px-6 py-8 pb-16"
+        >
+          {(item) => (
+            <View
+              style={{
+                width: sheetWidth(),
+                minHeight: sheetMinHeight(),
+                paddingHorizontal: marginPt(),
+                paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
+              }}
+              class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
+            >
+              <View class="gap-3">
+                <If when={a4ShowHeader()}>
+                  <View class="flex-row items-center justify-between border-b border-border/45 pb-2 mb-1">
+                    <Text class="truncate text-xs text-paper-muted">{title()}</Text>
+                    <Text class="font-mono text-xs text-paper-muted">A4 · {marginMm()} mm</Text>
+                  </View>
+                </If>
 
-                  <MarkdownContent
-                    source={pageMd()}
-                    docPath={props.tab.path}
-                    isMdx={props.tab.kind === "mdx"}
-                    compact
-                    includeFrontmatter={idx() === 0 && a4IncludeFrontmatter()}
-                  />
+                <MarkdownContent
+                  source={item().pageMd}
+                  docPath={docPath()}
+                  isMdx={kind() === "mdx"}
+                  compact
+                  includeFrontmatter={item().pageIndex === 0 && a4IncludeFrontmatter()}
+                />
+              </View>
+
+              <If when={a4ShowFooter()}>
+                <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
+                  <Text class="text-xs text-paper-muted">CommaHash</Text>
+                  <Text class="font-mono text-xs tabular-nums text-paper-muted">
+                    Page {item().pageIndex + 1} of {totalPages()}
+                  </Text>
                 </View>
+              </If>
+            </View>
+          )}
+        </List>
+      </If>
 
-                <If when={a4ShowFooter()}>
-                  <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
-                    <Text class="text-xs text-paper-muted">CommaHash</Text>
-                    <Text class="font-mono text-xs tabular-nums text-paper-muted">
-                      Page {idx() + 1} of {totalPages()}
+      <If when={kind() === "csv"}>
+        <List
+          each={csvPages()}
+          keyExtractor={(p: CsvA4PageItem) => p.key}
+          estimatedItemSize={A4_BASE_HEIGHT_PT + 32}
+          class="flex-1 min-h-0"
+          contentClass="items-center gap-7 px-6 py-8 pb-16"
+        >
+          {(page) => (
+            <View
+              style={{
+                width: sheetWidth(),
+                minHeight: sheetMinHeight(),
+                paddingHorizontal: Math.max(20, Math.round(marginPt() * 0.75)),
+                paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
+              }}
+              class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
+            >
+              <View class="gap-3">
+                <If when={a4ShowHeader()}>
+                  <View class="flex-row items-center justify-between border-b border-border/45 pb-2">
+                    <Text class="truncate text-xs font-medium text-paper-foreground">
+                      {title()}
+                    </Text>
+                    <Text class="font-mono text-xs text-paper-muted">
+                      Rows {page().startRow}–{page().startRow + Math.max(0, page().rows.length - 1)}
                     </Text>
                   </View>
                 </If>
-              </View>
-            )}
-          </Each>
-        </If>
 
-        <If when={props.tab.kind === "csv"}>
-          <Each of={csvPages()} key={(p) => `csv-page-${p.startRow}`}>
-            {(page, idx) => (
-              <View
-                style={{
-                  width: sheetWidth(),
-                  minHeight: sheetMinHeight(),
-                  paddingHorizontal: Math.max(20, Math.round(marginPt() * 0.75)),
-                  paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
-                }}
-                class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
-              >
-                <View class="gap-3">
-                  <If when={a4ShowHeader()}>
-                    <View class="flex-row items-center justify-between border-b border-border/45 pb-2">
-                      <Text class="truncate text-xs font-medium text-paper-foreground">
-                        {props.tab.title}
-                      </Text>
-                      <Text class="font-mono text-xs text-paper-muted">
-                        Rows {page().startRow}–{page().startRow + Math.max(0, page().rows.length - 1)}
-                      </Text>
-                    </View>
-                  </If>
-
-                  <View class="rounded-(--radius) bg-card/45 overflow-hidden">
-                    <View class="flex-row bg-card/85 border-b border-border/50">
-                      <Each of={page().headers} key={(_, c) => `h-${c}`}>
-                        {(hdr) => (
-                          <View class="flex-1 min-w-0 px-2.5 py-2">
-                            <Text class="truncate text-xs font-medium text-muted-foreground">
-                              {hdr()}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-
-                    <Each of={page().rows} key={(_, r) => `r-${page().startRow + r}`}>
-                      {(row) => (
-                        <View class="flex-row border-b border-border/35 last:border-b-0 bg-paper">
-                          <Each of={row()} key={(_, c) => `c-${c}`}>
-                            {(cell) => (
-                              <View class="flex-1 min-w-0 px-2.5 py-2">
-                                <Text class="truncate text-xs tabular-nums text-paper-foreground">
-                                  {cell()}
-                                </Text>
-                              </View>
-                            )}
-                          </Each>
+                <View class="rounded-(--radius) bg-card/45 overflow-hidden">
+                  <View class="flex-row bg-card/85 border-b border-border/50">
+                    <Each of={page().headers} key={(_, c) => `h-${c}`}>
+                      {(hdr) => (
+                        <View class="flex-1 min-w-0 px-2.5 py-2">
+                          <Text class="truncate text-xs font-medium text-muted-foreground">
+                            {hdr()}
+                          </Text>
                         </View>
                       )}
                     </Each>
                   </View>
-                </View>
 
-                <If when={a4ShowFooter()}>
-                  <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
-                    <Text class="text-xs text-paper-muted">CommaHash · Tabular Sheet</Text>
-                    <Text class="font-mono text-xs tabular-nums text-paper-muted">
-                      Page {idx() + 1} of {totalPages()}
-                    </Text>
-                  </View>
-                </If>
+                  <Each of={page().rows} key={(_, r) => `r-${r}`}>
+                    {(row) => (
+                      <View class="flex-row border-b border-border/35 last:border-b-0 bg-paper">
+                        <Each of={row()} key={(_, c) => `c-${c}`}>
+                          {(cell) => (
+                            <View class="flex-1 min-w-0 px-2.5 py-2">
+                              <Text class="truncate text-xs tabular-nums text-paper-foreground">
+                                {cell()}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </View>
-            )}
-          </Each>
-        </If>
-      </Scroll>
+
+              <If when={a4ShowFooter()}>
+                <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
+                  <Text class="text-xs text-paper-muted">CommaHash · Tabular Sheet</Text>
+                  <Text class="font-mono text-xs tabular-nums text-paper-muted">
+                    Page {page().pageIndex + 1} of {totalPages()}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          )}
+        </List>
+      </If>
     </View>
   );
 }

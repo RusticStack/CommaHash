@@ -1,8 +1,16 @@
-import { keymap, signal, Text, View } from "nsh";
+import { effect, keymap, signal, Text, View } from "nsh";
 import { Editor, type EditorRef, type EditorSearchResult } from "nsh/base";
 import { fileUriToPath, isImageFile } from "../../lib/files";
 import { saveImageAsset } from "../../lib/vaultFs";
-import { refreshVault, updateTabContent, vaultRoot, type DocumentTab } from "../../store";
+import {
+  refreshVault,
+  tabContent,
+  tabKind,
+  tabPath,
+  tabTitle,
+  updateTabContent,
+  vaultRoot,
+} from "../../store";
 import {
   Button,
   IconButton,
@@ -16,8 +24,11 @@ import {
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
 import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
 
-/** Native virtualized syntax-highlighted Source Editor with a single lightweight context bar. */
-export function SourceEditor(props: { tab: DocumentTab }) {
+/**
+ * Pooled native virtualized syntax-highlighted Source Editor.
+ * Kept mounted (hidden via `display: "none"` when inactive) so switching modes leaks zero nodes.
+ */
+export function SourceEditor(props: { tabId: string | null; active: boolean }) {
   let editorRef: EditorRef | undefined;
   const softWrap = signal(true);
   const showSearch = signal(false);
@@ -28,13 +39,24 @@ export function SourceEditor(props: { tab: DocumentTab }) {
   const linkDialogOpen = signal(false);
 
   keymap.bind("mod+f", () => {
-    showSearch.set(true);
+    if (props.active) showSearch.set(true);
   });
 
-  const language = () => {
-    if (props.tab.kind === "csv") return "csv";
-    return "markdown";
-  };
+  // Reset search bar cleanly when switching away or changing tabs
+  effect(() => {
+    const _id = props.tabId;
+    if (!props.active) {
+      showSearch.set(false);
+      searchQuery.set("");
+    }
+    void _id;
+  });
+
+  const currentKind = () => (props.tabId ? tabKind(props.tabId) : "markdown");
+  const currentTitle = () => (props.tabId ? tabTitle(props.tabId) : "");
+  const currentPath = () => (props.tabId ? tabPath(props.tabId) : null);
+  const currentValue = () => (props.active && props.tabId ? tabContent(props.tabId) : "");
+  const language = () => (currentKind() === "csv" ? "csv" : "markdown");
 
   const insertSnippet = (snippet: string) => {
     editorRef?.insert(snippet);
@@ -42,6 +64,7 @@ export function SourceEditor(props: { tab: DocumentTab }) {
   };
 
   const handleDrop = async (uris: string[]) => {
+    if (!props.active || !props.tabId) return;
     const fs = await import("fs/promises");
     for (const uri of uris) {
       const localPath = fileUriToPath(uri);
@@ -50,7 +73,7 @@ export function SourceEditor(props: { tab: DocumentTab }) {
         const bytes = await fs.readFile(localPath);
         const name = localPath.split(/[\\/]/).pop() ?? "image.png";
         const ext = name.includes(".") ? `.${name.split(".").pop()}` : ".png";
-        const saved = await saveImageAsset(vaultRoot(), props.tab.path, bytes, ext, name);
+        const saved = await saveImageAsset(vaultRoot(), currentPath(), bytes, ext, name);
         await refreshVault();
         insertSnippet(`\n![${name.replace(/\.[^.]+$/, "")}](${saved.markdownSrc})\n`);
         showToast("Inserted image link", { description: saved.markdownSrc, tone: "success", timeout: 2000 });
@@ -86,7 +109,7 @@ export function SourceEditor(props: { tab: DocumentTab }) {
             accessibilityLabel="Find and replace"
             tooltip="Find & Replace (Ctrl+F)"
           />
-          <If when={props.tab.kind !== "csv"}>
+          <If when={currentKind() !== "csv"}>
             <Menu
               trigger={
                 <Button variant="ghost" size="xs" icon="plus" label="Snippet" />
@@ -109,7 +132,9 @@ export function SourceEditor(props: { tab: DocumentTab }) {
           </If>
         </View>
 
-        <DocumentModeControls tab={props.tab} />
+        <If when={props.tabId}>
+          {(id) => <DocumentModeControls tabId={id()} />}
+        </If>
       </View>
 
       {/* Soft Inline Find & Replace pill bar (only shown when active) */}
@@ -184,7 +209,7 @@ export function SourceEditor(props: { tab: DocumentTab }) {
       {/* Virtualized Code / Source Editor */}
       <Editor
         ref={(r) => (editorRef = r)}
-        value={props.tab.content}
+        value={currentValue()}
         language={language()}
         softWrap={softWrap()}
         lineNumbers
@@ -192,8 +217,8 @@ export function SourceEditor(props: { tab: DocumentTab }) {
         activeLine
         fontSize={13}
         lineHeight={22}
-        search={searchQuery().trim() ? { query: searchQuery() } : null}
-        accessibilityLabel={`Source editor for ${props.tab.title}`}
+        search={props.active && searchQuery().trim() ? { query: searchQuery() } : null}
+        accessibilityLabel={`Source editor for ${currentTitle()}`}
         classes={{
           gutter: "bg-background px-3",
           lineNumber: "text-muted-foreground/50 font-mono text-xs tabular-nums",
@@ -202,11 +227,17 @@ export function SourceEditor(props: { tab: DocumentTab }) {
           activeLine: "bg-muted/35",
           selection: "bg-primary/20",
         }}
-        onChange={({ value }) => updateTabContent(props.tab.id, value)}
+        onChange={({ value }) => {
+          if (props.active && props.tabId) {
+            updateTabContent(props.tabId, value);
+          }
+        }}
         onSearchChange={({ result }) => searchResult.set(result)}
         onFindWithSelection={({ query }) => {
-          searchQuery.set(query);
-          showSearch.set(true);
+          if (props.active) {
+            searchQuery.set(query);
+            showSearch.set(true);
+          }
         }}
         class="flex-1 min-h-0"
       />

@@ -14,14 +14,18 @@ import {
   a4MarginPreset,
   a4ShowFooter,
   a4ShowHeader,
-  activeTab,
+  activeTabId,
   closeExportDialog,
   exportDefaultFormat,
   exportDialogOpen,
+  flushTabContent,
   setA4IncludeFrontmatter,
   setA4MarginPreset,
   setA4ShowFooter,
   setA4ShowHeader,
+  tabKind,
+  tabPath,
+  tabTitle,
   vaultAssetIndex,
   vaultRoot,
   type A4MarginPreset,
@@ -49,9 +53,10 @@ export function ExportDialog() {
   const error = signal<string | null>(null);
 
   const computeDefaultPath = (fmt: "pdf" | "docx") => {
-    const tab = activeTab();
-    const base = tab ? getBaseNameWithoutExt(tab.title) : "document";
-    const dir = tab?.path ? path.dirname(tab.path) : vaultRoot() ?? safeHomeDir();
+    const id = activeTabId();
+    const base = id ? getBaseNameWithoutExt(tabTitle(id)) : "document";
+    const p = id ? tabPath(id) : null;
+    const dir = p ? path.dirname(p) : vaultRoot() ?? safeHomeDir();
     return path.join(dir, `${base}.${fmt}`);
   };
 
@@ -77,8 +82,8 @@ export function ExportDialog() {
   };
 
   const browseSavePath = async () => {
-    const tab = activeTab();
-    const base = tab ? getBaseNameWithoutExt(tab.title) : "document";
+    const id = activeTabId();
+    const base = id ? getBaseNameWithoutExt(tabTitle(id)) : "document";
     const dir = destPath() ? path.dirname(destPath()) : vaultRoot() ?? safeHomeDir();
     const picked = await pickNativeSaveFile(`${base}.${format()}`, format(), dir);
     if (picked) {
@@ -88,8 +93,8 @@ export function ExportDialog() {
   };
 
   const runExport = async () => {
-    const tab = activeTab();
-    if (!tab) return;
+    const id = activeTabId();
+    if (!id) return;
     const outPath = destPath().trim();
     if (!outPath) {
       error.set("Choose a destination path for the exported file.");
@@ -99,11 +104,12 @@ export function ExportDialog() {
     exporting.set(true);
     error.set(null);
     try {
+      const content = flushTabContent(id);
       const opts = {
-        title: tab.title,
-        kind: tab.kind,
-        content: tab.content,
-        docPath: tab.path,
+        title: tabTitle(id),
+        kind: tabKind(id),
+        content,
+        docPath: tabPath(id),
         vaultRoot: vaultRoot(),
         vaultAssets: vaultAssetIndex(),
         marginMm: A4_MARGIN_MM[a4MarginPreset()],
@@ -138,8 +144,8 @@ export function ExportDialog() {
       }}
       title="Export document"
       description={
-        activeTab()
-          ? `Export “${activeTab()!.title}” with A4 layout matching your preview settings.`
+        activeTabId()
+          ? `Export “${tabTitle(activeTabId()!)}” with A4 layout matching your preview settings.`
           : "Choose an output format and destination."
       }
       width="md"
@@ -242,7 +248,7 @@ export function ExportDialog() {
               onChange={setA4ShowFooter}
               label="Include footer with page numbers"
             />
-            <If when={activeTab()?.kind !== "csv"}>
+            <If when={activeTabId() ? tabKind(activeTabId()!) !== "csv" : true}>
               <Checkbox
                 checked={a4IncludeFrontmatter()}
                 onChange={setA4IncludeFrontmatter}

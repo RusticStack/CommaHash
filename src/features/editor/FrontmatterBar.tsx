@@ -1,16 +1,22 @@
-import { signal, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import {
   combineFrontmatter,
   extractFrontmatter,
+  extractRawFrontmatterYaml,
+  parseYamlProperties,
   serializeFrontmatter,
   type FrontmatterProperty,
 } from "../../lib/obsidian";
+import { tabContent } from "../../store";
 import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
 
-/** Soft, collapsible Obsidian Properties (YAML Frontmatter) card above the live editor. */
+/**
+ * Soft, collapsible Obsidian Properties (YAML Frontmatter) card above the live editor.
+ * Memoizes raw YAML header slice so typing in the document body never re-parses properties.
+ */
 export function FrontmatterBar(props: {
-  source: string;
+  tabId: string;
   onUpdateSource: (nextSource: string) => void;
 }) {
   const expanded = signal(false);
@@ -18,12 +24,16 @@ export function FrontmatterBar(props: {
   const newKey = signal("");
   const newVal = signal("");
 
-  const parsed = () => extractFrontmatter(props.source);
-  const properties = () => parsed().properties;
+  const rawYaml = computed(() => extractRawFrontmatterYaml(tabContent(props.tabId)));
+  const properties = computed<FrontmatterProperty[]>(() => {
+    const y = rawYaml();
+    return y ? parseYamlProperties(y) : [];
+  });
 
   const commitProperties = (nextProps: FrontmatterProperty[]) => {
     const yaml = serializeFrontmatter(nextProps);
-    const updated = combineFrontmatter(yaml || null, parsed().body);
+    const { body } = extractFrontmatter(tabContent(props.tabId));
+    const updated = combineFrontmatter(yaml || null, body);
     props.onUpdateSource(updated);
   };
 

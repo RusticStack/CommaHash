@@ -1,39 +1,44 @@
 import { computed, keymap, Text, View } from "nsh";
-import { parseCsv } from "../../lib/csv";
 import { documentKindLabel } from "../../lib/files";
-import { computeDocumentStats } from "../../lib/obsidian";
 import {
-  activeTab,
+  activeTabId,
   autosaveEnabled,
-  isTabDirty,
   openCommandPalette,
   saveActiveTab,
   saveStatus,
   setAutosaveEnabled,
+  tabDirty,
+  tabDocStats,
+  tabKind,
+  tabParsedCsv,
 } from "../../store";
 import { Button, StatusDot } from "../../ui";
 
-/** Minimal, whisper-quiet bottom status strip integrated into the outer recessed shell. */
+/**
+ * Minimal, whisper-quiet bottom status strip integrated into the outer recessed shell.
+ * Reads shared cached CSV row/col counts and debounced Markdown stats (zero double-parse).
+ */
 export function StatusBar() {
   const summary = computed(() => {
-    const tab = activeTab();
-    if (!tab) return "Ready";
-    const kind = documentKindLabel(tab.kind);
-    if (tab.kind === "csv") {
-      const parsed = parseCsv(tab.content, undefined, tab.path);
-      return `${kind} · ${parsed.rows.length.toLocaleString()} rows · ${parsed.headers.length} cols`;
+    const id = activeTabId();
+    if (!id) return "Ready";
+    const kind = tabKind(id);
+    const label = documentKindLabel(kind);
+    if (kind === "csv") {
+      const parsed = tabParsedCsv(id);
+      return `${label} · ${parsed.rows.length.toLocaleString()} rows · ${parsed.headers.length} cols`;
     }
-    const stats = computeDocumentStats(tab.content);
-    return `${kind} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;
+    const stats = tabDocStats(id);
+    return `${label} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;
   });
 
   const dirty = () => {
-    const tab = activeTab();
-    return tab ? isTabDirty(tab) : false;
+    const id = activeTabId();
+    return id ? tabDirty(id) : false;
   };
 
   const stateLabel = () => {
-    if (!activeTab()) return null;
+    if (!activeTabId()) return null;
     if (saveStatus() === "saving") return "Saving…";
     if (dirty()) return "Unsaved";
     return "Saved";

@@ -17,18 +17,28 @@ export interface ExportOptions {
   includeFrontmatter: boolean;
 }
 
+const RE_XML_SPECIAL = /[&<>"']/;
+const RE_XML_REPLACE = /[&<>"']/g;
+const XML_ENTITY_MAP: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+};
+
 function xmlEscape(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  if (!RE_XML_SPECIAL.test(text)) return text;
+  return text.replace(RE_XML_REPLACE, (ch) => XML_ENTITY_MAP[ch] ?? ch);
 }
+
+const RE_EXTERNAL_LINK = /^https?:|^mailto:/i;
 
 function mmToTwips(mm: number): number {
   return Math.round((mm / 25.4) * 1440);
 }
+
+const yieldTick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 const CALLOUT_HEX: Record<string, { fill: string; border: string; title: string }> = {
   info: { fill: "EFF5FC", border: "1D63B8", title: "1D63B8" },
@@ -39,6 +49,9 @@ const CALLOUT_HEX: Record<string, { fill: string; border: string; title: string 
   example: { fill: "F5F0FC", border: "6E40C9", title: "6E40C9" },
   quote: { fill: "F3F5F8", border: "596273", title: "596273" },
 };
+
+const TBL_BORDERS_XML =
+  '<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/></w:tblBorders>';
 
 /**
  * Generates a spec-compliant Office Open XML (`.docx`) archive for Markdown, MDX, or CSV documents.
@@ -73,86 +86,101 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
   };
 
   const renderRuns = (runs: InlineRun[]): string => {
-    return runs
-      .map((run) => {
-        const rPr: string[] = [];
-        if (run.bold) rPr.push("<w:b/>");
-        if (run.italic) rPr.push("<w:i/>");
-        if (run.strike) rPr.push("<w:strike/>");
-        if (run.highlight) rPr.push('<w:shd w:val="clear" w:color="auto" w:fill="FEF08A"/>');
-        if (run.code) {
-          rPr.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>');
-          rPr.push('<w:sz w:val="19"/>');
-          rPr.push('<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>');
-        }
-        if (run.link && /^https?:|^mailto:/i.test(run.link)) {
-          rPr.push('<w:color w:val="1D4ED8"/>');
-          rPr.push('<w:u w:val="single"/>');
-          const rId = allocLinkRel(run.link);
-          return `<w:hyperlink r:id="${rId}"><w:r><w:rPr>${rPr.join("")}</w:rPr><w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r></w:hyperlink>`;
-        }
-        if (run.link) {
-          rPr.push('<w:color w:val="1D4ED8"/>');
-        }
-        const prXml = rPr.length > 0 ? `<w:rPr>${rPr.join("")}</w:rPr>` : "";
-        return `<w:r>${prXml}<w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r>`;
-      })
-      .join("");
+    const n = runs.length;
+    if (n === 1) {
+      const run = runs[0];
+      if (!run.bold && !run.italic && !run.strike && !run.highlight && !run.code && !run.link) {
+        return `<w:r><w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r>`;
+      }
+    }
+    const parts = new Array<string>(n);
+    for (let i = 0; i < n; i++) {
+      const run = runs[i];
+      let pr = "";
+      if (run.bold) pr += "<w:b/>";
+      if (run.italic) pr += "<w:i/>";
+      if (run.strike) pr += "<w:strike/>";
+      if (run.highlight) pr += '<w:shd w:val="clear" w:color="auto" w:fill="FEF08A"/>';
+      if (run.code) {
+        pr += '<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="19"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>';
+      }
+      if (run.link && RE_EXTERNAL_LINK.test(run.link)) {
+        pr += '<w:color w:val="1D4ED8"/><w:u w:val="single"/>';
+        const rId = allocLinkRel(run.link);
+        parts[i] = `<w:hyperlink r:id="${rId}"><w:r><w:rPr>${pr}</w:rPr><w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r></w:hyperlink>`;
+        continue;
+      }
+      if (run.link) pr += '<w:color w:val="1D4ED8"/>';
+      parts[i] = pr
+        ? `<w:r><w:rPr>${pr}</w:rPr><w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r>`
+        : `<w:r><w:t xml:space="preserve">${xmlEscape(run.text)}</w:t></w:r>`;
+    }
+    return parts.join("");
   };
 
-  const renderTableXml = (
+  const renderTableXmlAsync = async (
     headers: string[],
     rows: string[][],
     alignments: ("left" | "center" | "right")[],
-  ): string => {
+  ): Promise<string> => {
     const colCount = Math.max(1, headers.length);
     const usableTwips = 11906 - mmToTwips(options.marginMm) * 2;
     const colWidth = Math.max(800, Math.floor(usableTwips / colCount));
 
-    const cellXml = (text: string, isHeader: boolean, align: "left" | "center" | "right") => {
+    // Precompute cell open/close templates once per column (eliminates O(R*C) template rebuilds)
+    const hdrCellOpen = new Array<string>(colCount);
+    const bodyCellOpen = new Array<string>(colCount);
+    const cellClose = "</w:t></w:r></w:p></w:tc>";
+    const tcMar = `<w:tcW w:w="${colWidth}" w:type="dxa"/>`;
+    const tcPad = '<w:tcMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar>';
+
+    for (let c = 0; c < colCount; c++) {
+      const align = alignments[c] ?? "left";
       const jc = align === "right" ? "right" : align === "center" ? "center" : "left";
-      const fill = isHeader ? '<w:shd w:val="clear" w:color="auto" w:fill="F4F6F9"/>' : "";
-      const bold = isHeader ? "<w:b/>" : "";
-      return [
-        "<w:tc>",
-        `<w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/>${fill}<w:tcMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar></w:tcPr>`,
-        `<w:p><w:pPr><w:jc w:val="${jc}"/><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:rPr>${bold}<w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`,
-        "</w:tc>",
-      ].join("");
-    };
+      hdrCellOpen[c] =
+        `<w:tc><w:tcPr>${tcMar}<w:shd w:val="clear" w:color="auto" w:fill="F4F6F9"/>${tcPad}</w:tcPr><w:p><w:pPr><w:jc w:val="${jc}"/><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">`;
+      bodyCellOpen[c] =
+        `<w:tc><w:tcPr>${tcMar}${tcPad}</w:tcPr><w:p><w:pPr><w:jc w:val="${jc}"/><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">`;
+    }
 
-    const headerRow = `<w:tr><w:trPr><w:tblHeader/></w:trPr>${headers
-      .map((h, i) => cellXml(h, true, alignments[i] ?? "left"))
-      .join("")}</w:tr>`;
-    const bodyRows = rows
-      .map(
-        (r) =>
-          `<w:tr>${headers
-            .map((_, i) => cellXml(r[i] ?? "", false, alignments[i] ?? "left"))
-            .join("")}</w:tr>`,
-      )
-      .join("");
+    const out: string[] = [
+      `<w:tbl><w:tblPr><w:tblW w:w="${usableTwips}" w:type="dxa"/>${TBL_BORDERS_XML}</w:tblPr>`,
+      "<w:tr><w:trPr><w:tblHeader/></w:trPr>",
+    ];
+    for (let c = 0; c < colCount; c++) {
+      out.push(hdrCellOpen[c], xmlEscape(headers[c] ?? ""), cellClose);
+    }
+    out.push("</w:tr>");
 
-    return [
-      "<w:tbl>",
-      `<w:tblPr><w:tblW w:w="${usableTwips}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/></w:tblBorders></w:tblPr>`,
-      headerRow,
-      bodyRows,
-      "</w:tbl>",
-      '<w:p><w:pPr><w:spacing w:before="0" w:after="120"/></w:pPr></w:p>',
-    ].join("");
+    const rowCount = rows.length;
+    for (let r = 0; r < rowCount; r++) {
+      const row = rows[r];
+      out.push("<w:tr>");
+      for (let c = 0; c < colCount; c++) {
+        const val = row[c];
+        out.push(bodyCellOpen[c], val ? xmlEscape(val) : "", cellClose);
+      }
+      out.push("</w:tr>");
+      if ((r + 1) % 600 === 0 && r + 1 < rowCount) {
+        await yieldTick();
+      }
+    }
+
+    out.push('</w:tbl><w:p><w:pPr><w:spacing w:before="0" w:after="120"/></w:pPr></w:p>');
+    return out.join("");
   };
 
   const bodyParts: string[] = [];
 
-  for (const block of blocks) {
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx];
     switch (block.kind) {
       case "frontmatter": {
         const rows = block.properties.map((p) => [
           p.key,
           Array.isArray(p.value) ? p.value.join(", ") : String(p.value),
         ]);
-        bodyParts.push(renderTableXml(["Property", "Value"], rows, ["left", "left"]));
+        bodyParts.push(await renderTableXmlAsync(["Property", "Value"], rows, ["left", "left"]));
         break;
       }
       case "heading": {
@@ -186,19 +214,20 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
       }
       case "code": {
         const codeLines = block.code.split("\n");
-        const runs = codeLines
-          .map((line, i) => {
-            const br = i > 0 ? "<w:br/>" : "";
-            return `<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="18"/><w:color w:val="16191F"/></w:rPr>${br}<w:t xml:space="preserve">${xmlEscape(line)}</w:t></w:r>`;
-          })
-          .join("");
+        const runs = new Array<string>(codeLines.length);
+        for (let i = 0; i < codeLines.length; i++) {
+          const br = i > 0 ? "<w:br/>" : "";
+          runs[i] = `<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="18"/><w:color w:val="16191F"/></w:rPr>${br}<w:t xml:space="preserve">${xmlEscape(codeLines[i])}</w:t></w:r>`;
+        }
         bodyParts.push(
-          `<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="6" w:color="E2E5EC"/><w:bottom w:val="single" w:sz="4" w:space="6" w:color="E2E5EC"/><w:left w:val="single" w:sz="4" w:space="8" w:color="E2E5EC"/><w:right w:val="single" w:sz="4" w:space="8" w:color="E2E5EC"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F6F8FA"/><w:spacing w:before="80" w:after="140" w:line="240" w:lineRule="auto"/></w:pPr>${runs}</w:p>`,
+          `<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="6" w:color="E2E5EC"/><w:bottom w:val="single" w:sz="4" w:space="6" w:color="E2E5EC"/><w:left w:val="single" w:sz="4" w:space="8" w:color="E2E5EC"/><w:right w:val="single" w:sz="4" w:space="8" w:color="E2E5EC"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F6F8FA"/><w:spacing w:before="80" w:after="140" w:line="240" w:lineRule="auto"/></w:pPr>${runs.join("")}</w:p>`,
         );
         break;
       }
       case "list": {
-        block.items.forEach((item, idx) => {
+        const items = block.items;
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
           const indent = 360 + item.indent * 320;
           const bullet =
             item.checked !== undefined
@@ -209,13 +238,13 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
                 ? `${idx + 1}. `
                 : "• ";
           bodyParts.push(
-            `<w:p><w:pPr><w:ind w:left="${indent}" w:hanging="240"/><w:spacing w:before="0" w:after="80"/></w:pPr><w:r><w:t xml:space="preserve">${xmlEscape(bullet)}</w:t></w:r>${renderRuns(item.runs)}</w:p>`,
+            `<w:p><w:pPr><w:ind w:left="${indent}" w:hanging="240"/><w:spacing w:before="0" w:after="80"/></w:pPr><w:r><w:t xml:space="preserve">${bullet}</w:t></w:r>${renderRuns(item.runs)}</w:p>`,
           );
-        });
+        }
         break;
       }
       case "table": {
-        bodyParts.push(renderTableXml(block.headers, block.rows, block.alignments));
+        bodyParts.push(await renderTableXmlAsync(block.headers, block.rows, block.alignments));
         break;
       }
       case "image": {
@@ -255,6 +284,9 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
         bodyParts.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
         break;
       }
+    }
+    if ((bIdx + 1) % 300 === 0 && bIdx + 1 < blocks.length) {
+      await yieldTick();
     }
   }
 

@@ -1,22 +1,24 @@
 import { computed, effect, signal, Text, View } from "nsh";
 import type {
   DataTableColumn,
+  DataTableRange,
   DataTableRef,
   DataTableSelection,
   DataTableSort,
 } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
+import { filterAndSortCsvRows, type CsvSortSpec } from "../../lib/csv";
 import {
-  filterAndSortCsvRows,
-  parseCsv,
-  serializeCsv,
-  type CsvSortSpec,
-} from "../../lib/csv";
-import {
+  appendCsvTabColumn,
+  appendCsvTabRow,
+  deleteCsvTabRow,
   redoTabEdit,
+  tabParsedCsv,
+  tabRedoDepth,
+  tabTitle,
+  tabUndoDepth,
   undoTabEdit,
-  updateTabContent,
-  type DocumentTab,
+  updateCsvTabCell,
 } from "../../store";
 import {
   animateLayoutChange,
@@ -34,12 +36,16 @@ import {
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
 
+const WINDOW_THRESHOLD = 320;
+const WINDOW_OVERSCAN = 120;
+
 /**
- * Modern interactive virtualized CSV / TSV Data Table (Linear / Notion / Arc style).
- * Single light context bar, rounded table container, soft row hover, minimal grid lines,
- * toggleable row density (comfortable / compact), and contextual-only cell editor.
+ * High-performance virtualized CSV / TSV Data Table.
+ * - Shares cached CsvDocument with StatusBar & A4Preview (zero double parsing).
+ * - Mutates rows/cells directly in memory (zero full-file serialize/re-parse per edit).
+ * - Bridges only a ~260-row sliding window of raw string[] arrays to DataTable for large CSVs.
  */
-export function CsvTableView(props: { tab: DocumentTab }) {
+export function CsvTableView(props: { tabId: string }) {
   let tableRef: DataTableRef | undefined;
 
   const filterQuery = signal("");
@@ -51,8 +57,9 @@ export function CsvTableView(props: { tab: DocumentTab }) {
   const addingCol = signal(false);
   const newColName = signal("");
   const density = signal<TableDensity>("comfortable");
+  const visibleWindow = signal<{ start: number; end: number }>({ start: 0, end: 260 });
 
-  const parsed = computed(() => parseCsv(props.tab.content, undefined, props.tab.path));
+  const parsed = () => tabParsedCsv(props.tabId);
 
   const sortSpec = computed<CsvSortSpec | null>(() => {
     const s = sortState();
@@ -66,53 +73,131 @@ export function CsvTableView(props: { tab: DocumentTab }) {
     filterAndSortCsvRows(parsed().rows, filterQuery(), sortSpec(), parsed().columns),
   );
 
+  // Ordered column indices mapping display col -> source col index
+  const orderedColIndices = computed<number[]>(() => {
+    const baseCols = parsed().columns;
+    const order = columnOrder();
+    if (!order || order.length !== baseCols.length) {
+      return baseCols.map((_, idx) => idx);
+    }
+    const map = new Map<string, number>();
+    for (let i = 0; i < baseCols.length; i++) map.set(baseCols[i].key, i);
+    const out: number[] = [];
+    for (let i = 0; i < order.length; i++) {
+      const idx = map.get(order[i]);
+      if (idx !== undefined) out.push(idx);
+    }
+    return out.length === baseCols.length ? out : baseCols.map((_, idx) => idx);
+  });
+
+  const isDefaultColumnOrder = computed(() => {
+    const indices = orderedColIndices();
+    for (let i = 0; i < indices.length; i++) {
+      if (indices[i] !== i) return false;
+    }
+    return true;
+  });
+
   const tableColumns = computed<DataTableColumn[]>(() => {
     const baseCols = parsed().columns;
     const widths = columnWidths();
-    const order = columnOrder();
-    const ordered =
-      order && order.length === baseCols.length
-        ? order
-            .map((k) => baseCols.find((c) => c.key === k))
-            .filter((c): c is NonNullable<typeof c> => Boolean(c))
-        : baseCols;
+    const indices = orderedColIndices();
+    const out = new Array<DataTableColumn>(indices.length);
 
-    return ordered.map((col) => ({
-      key: col.key,
-      title: col.title,
-      width: widths[col.key] ?? col.suggestedWidth,
-      minWidth: 76,
-      maxWidth: 560,
-      sortable: true,
-      resizable: true,
-      movable: true,
-      align: col.isNumeric ? "end" : "start",
-      cellClass: col.isNumeric ? "font-mono tabular-nums" : undefined,
-    }));
+    for (let i = 0; i < indices.length; i++) {
+      const col = baseCols[indices[i]];
+      out[i] = {
+        key: col.key,
+        title: col.title,
+        width: widths[col.key] ?? col.suggestedWidth,
+        minWidth: 76,
+        maxWidth: 560,
+        sortable: true,
+        resizable: true,
+        movable: true,
+        align: col.isNumeric ? "end" : "start",
+        cellClass: col.isNumeric ? "font-mono tabular-nums" : undefined,
+      };
+    }
+    return out;
   });
 
-  const tableData = computed(() => {
-    const cols = parsed().columns;
-    return viewRows().map((row) => {
-      const record: Record<string, string> = {};
-      for (let i = 0; i < cols.length; i++) {
-        record[cols[i].key] = row.cells[i] ?? "";
+  /**
+   * Sliding-window raw array payload for DataTable:
+   * - Zero Record<string, string> dictionary allocations (DataTable reads string[] directly by column index!).
+   * - Transfers at most ~260 rows across the JS->Rust bridge even for 50,000-row CSVs!
+   */
+  const windowedData = computed<{ dataStart: number; rowCount: number; rows: string[][] }>(() => {
+    const all = viewRows();
+    const total = all.length;
+    if (total === 0) {
+      return { dataStart: 0, rowCount: 0, rows: [] };
+    }
+
+    let start = 0;
+    let end = total;
+    if (total > WINDOW_THRESHOLD) {
+      const win = visibleWindow();
+      start = Math.max(0, Math.min(win.start, Math.max(0, total - 1)));
+      end = Math.min(total, Math.max(win.end, start + 120));
+    }
+
+    const sliceLen = end - start;
+    const rows = new Array<string[]>(sliceLen);
+    if (isDefaultColumnOrder()) {
+      for (let i = 0; i < sliceLen; i++) {
+        rows[i] = all[start + i].cells;
       }
-      return record;
-    });
+    } else {
+      const colOrder = orderedColIndices();
+      const colCount = colOrder.length;
+      for (let i = 0; i < sliceLen; i++) {
+        const src = all[start + i].cells;
+        const reordered = new Array<string>(colCount);
+        for (let c = 0; c < colCount; c++) reordered[c] = src[colOrder[c]] ?? "";
+        rows[i] = reordered;
+      }
+    }
+
+    return { dataStart: start, rowCount: total, rows };
   });
+
+  const handleVisibleRowsChange = (range: DataTableRange) => {
+    const total = viewRows().length;
+    if (total <= WINDOW_THRESHOLD) return;
+    const cur = visibleWindow();
+    // Only shift the sliding window when the viewport nears the overscan edges (prevents scroll churn)
+    const margin = 40;
+    if (
+      range.start < cur.start + margin &&
+      cur.start > 0
+    ) {
+      const nextStart = Math.max(0, range.start - WINDOW_OVERSCAN);
+      const nextEnd = Math.min(total, range.end + WINDOW_OVERSCAN);
+      visibleWindow.set({ start: nextStart, end: nextEnd });
+    } else if (
+      range.end > cur.end - margin &&
+      cur.end < total
+    ) {
+      const nextStart = Math.max(0, range.start - WINDOW_OVERSCAN);
+      const nextEnd = Math.min(total, range.end + WINDOW_OVERSCAN);
+      visibleWindow.set({ start: nextStart, end: nextEnd });
+    }
+  };
 
   const activeCell = computed(() => {
     const sel = selection();
     if (!sel) return null;
     const displayRow = sel.row ?? sel.range?.active?.row ?? sel.range?.start.row ?? -1;
     const displayCol = sel.column ?? sel.range?.active?.column ?? sel.range?.start.column ?? 0;
-    if (displayRow < 0 || displayRow >= viewRows().length) return null;
-    const colDef = tableColumns()[displayCol];
+    const all = viewRows();
+    if (displayRow < 0 || displayRow >= all.length) return null;
+    const indices = orderedColIndices();
+    const sourceCol = indices[displayCol];
+    if (sourceCol === undefined) return null;
+    const colDef = parsed().columns[sourceCol];
     if (!colDef) return null;
-    const sourceCol = parsed().columns.findIndex((c) => c.key === colDef.key);
-    if (sourceCol < 0) return null;
-    const indexedRow = viewRows()[displayRow];
+    const indexedRow = all[displayRow];
     return {
       displayRow,
       sourceRow: indexedRow.sourceIndex,
@@ -127,47 +212,31 @@ export function CsvTableView(props: { tab: DocumentTab }) {
     editingDraft.set(cell ? cell.value : "");
   });
 
-  const commitCsv = (nextHeaders: string[], nextRows: string[][]) => {
-    const text = serializeCsv(nextHeaders, nextRows, parsed().delimiter);
-    updateTabContent(props.tab.id, text);
-  };
-
   const commitActiveCell = () => {
     const cell = activeCell();
     if (!cell) return;
     const nextVal = editingDraft();
     if (nextVal === cell.value) return;
-    const doc = parsed();
-    const nextRows = doc.rows.map((r, idx) =>
-      idx === cell.sourceRow ? r.map((v, c) => (c === cell.sourceCol ? nextVal : v)) : r,
-    );
-    commitCsv(doc.headers, nextRows);
+    updateCsvTabCell(props.tabId, cell.sourceRow, cell.sourceCol, nextVal);
   };
 
   const addRow = () => {
-    const doc = parsed();
-    const emptyRow = doc.headers.map(() => "");
-    commitCsv(doc.headers, [...doc.rows, emptyRow]);
+    appendCsvTabRow(props.tabId);
     showToast("Added empty row", { tone: "info", timeout: 1800 });
   };
 
   const deleteSelectedRow = (sourceRowIndex?: number) => {
     const targetRow = sourceRowIndex ?? activeCell()?.sourceRow;
     if (targetRow === undefined || targetRow < 0) return;
-    const doc = parsed();
-    const nextRows = doc.rows.filter((_, i) => i !== targetRow);
-    commitCsv(doc.headers, nextRows);
+    deleteCsvTabRow(props.tabId, targetRow);
     selection.set(null);
   };
 
   const commitNewColumn = () => {
     const title = newColName().trim();
     if (!title) return;
-    const doc = parsed();
-    const nextHeaders = [...doc.headers, title];
-    const nextRows = doc.rows.map((r) => [...r, ""]);
     columnOrder.set(null);
-    commitCsv(nextHeaders, nextRows);
+    appendCsvTabColumn(props.tabId, title);
     newColName.set("");
     addingCol.set(false);
   };
@@ -197,7 +266,10 @@ export function CsvTableView(props: { tab: DocumentTab }) {
           <Input
             variant="soft"
             value={filterQuery()}
-            onChange={filterQuery.set}
+            onChange={(q) => {
+              filterQuery.set(q);
+              visibleWindow.set({ start: 0, end: 260 });
+            }}
             leadingIcon="filter"
             placeholder="Filter rows…"
             accessibilityLabel="Filter CSV rows"
@@ -280,19 +352,19 @@ export function CsvTableView(props: { tab: DocumentTab }) {
             <MenuItem
               label="Undo"
               icon="undo"
-              disabled={props.tab.undoStack.length === 0}
-              onSelect={() => undoTabEdit(props.tab.id)}
+              disabled={tabUndoDepth(props.tabId) === 0}
+              onSelect={() => undoTabEdit(props.tabId)}
             />
             <MenuItem
               label="Redo"
               icon="redo"
-              disabled={props.tab.redoStack.length === 0}
-              onSelect={() => redoTabEdit(props.tab.id)}
+              disabled={tabRedoDepth(props.tabId) === 0}
+              onSelect={() => redoTabEdit(props.tabId)}
             />
           </Menu>
         </View>
 
-        <DocumentModeControls tab={props.tab} />
+        <DocumentModeControls tabId={props.tabId} />
       </View>
 
       {/* Optional Add Column Pill Strip */}
@@ -361,14 +433,20 @@ export function CsvTableView(props: { tab: DocumentTab }) {
           <DataTable
             ref={(r) => (tableRef = r)}
             columns={tableColumns()}
-            data={tableData()}
+            data={windowedData().rows}
+            rowCount={windowedData().rowCount}
+            dataStart={windowedData().dataStart}
             sort={sortState()}
             selection={selection()}
             density={density()}
             stripe={false}
-            accessibilityLabel={`CSV table ${props.tab.title}`}
-            onSortChange={sortState.set}
+            accessibilityLabel={`CSV table ${tabTitle(props.tabId)}`}
+            onSortChange={(s) => {
+              sortState.set(s);
+              visibleWindow.set({ start: 0, end: 260 });
+            }}
             onSelectionChange={selection.set}
+            onVisibleRowsChange={handleVisibleRowsChange}
             onColumnResize={({ key, width }) =>
               columnWidths.update((prev) => ({ ...prev, [key]: width }))
             }

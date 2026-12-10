@@ -1,17 +1,17 @@
-import { computed, keymap, View } from "nsh";
+import { computed, effect, keymap, signal, View } from "nsh";
 import {
-  activeTab,
+  activeTabId,
   createNewDocument,
-  isTabDirty,
   openCommandPalette,
   openExportDialog,
-  openTabs,
   pickAndOpenFiles,
   saveActiveTab,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setTabViewMode,
-  type DocumentTab,
+  tabDirty,
+  tabKind,
+  tabViewMode,
   type DocumentViewMode,
 } from "../../store";
 import {
@@ -30,10 +30,12 @@ import { CsvTableView } from "../table/CsvTableView";
 
 /**
  * Compact, reusable right-side mode switcher + dirty Save + Export trigger.
- * Embedded inside each document surface's single contextual bar (no repeated filename header).
+ * Subscribes only to per-tab dirty/kind/viewMode signals (zero keystroke churn).
  */
-export function DocumentModeControls(props: { tab: DocumentTab; hideExport?: boolean }) {
-  const dirty = () => isTabDirty(props.tab);
+export function DocumentModeControls(props: { tabId: string; hideExport?: boolean }) {
+  const dirty = () => tabDirty(props.tabId);
+  const kind = () => tabKind(props.tabId);
+  const mode = () => tabViewMode(props.tabId);
 
   return (
     <View class="flex-row items-center gap-1.5 shrink-0">
@@ -51,54 +53,54 @@ export function DocumentModeControls(props: { tab: DocumentTab; hideExport?: boo
         </Button>
       </If>
 
-      <If when={props.tab.kind !== "csv"}>
+      <If when={kind() !== "csv"}>
         <SegmentedTabs accessibilityLabel="Document view mode">
           <SegmentedTab
             label="Live"
-            selected={props.tab.viewMode === "live"}
+            selected={mode() === "live"}
             testID="mode-live"
-            onPress={() => setTabViewMode(props.tab.id, "live")}
+            onPress={() => setTabViewMode(props.tabId, "live")}
           />
           <SegmentedTab
             label="Reading"
-            selected={props.tab.viewMode === "reading"}
+            selected={mode() === "reading"}
             testID="mode-reading"
-            onPress={() => setTabViewMode(props.tab.id, "reading")}
+            onPress={() => setTabViewMode(props.tabId, "reading")}
           />
           <SegmentedTab
             label="Source"
-            selected={props.tab.viewMode === "source"}
+            selected={mode() === "source"}
             testID="mode-source"
-            onPress={() => setTabViewMode(props.tab.id, "source")}
+            onPress={() => setTabViewMode(props.tabId, "source")}
           />
           <SegmentedTab
             label="A4"
-            selected={props.tab.viewMode === "a4"}
+            selected={mode() === "a4"}
             testID="mode-a4"
-            onPress={() => setTabViewMode(props.tab.id, "a4")}
+            onPress={() => setTabViewMode(props.tabId, "a4")}
           />
         </SegmentedTabs>
       </If>
 
-      <If when={props.tab.kind === "csv"}>
+      <If when={kind() === "csv"}>
         <SegmentedTabs accessibilityLabel="CSV view mode">
           <SegmentedTab
             label="Table"
-            selected={props.tab.viewMode === "table"}
+            selected={mode() === "table"}
             testID="mode-table"
-            onPress={() => setTabViewMode(props.tab.id, "table")}
+            onPress={() => setTabViewMode(props.tabId, "table")}
           />
           <SegmentedTab
             label="Source"
-            selected={props.tab.viewMode === "source"}
+            selected={mode() === "source"}
             testID="mode-source"
-            onPress={() => setTabViewMode(props.tab.id, "source")}
+            onPress={() => setTabViewMode(props.tabId, "source")}
           />
           <SegmentedTab
             label="A4"
-            selected={props.tab.viewMode === "a4"}
+            selected={mode() === "a4"}
             testID="mode-a4"
-            onPress={() => setTabViewMode(props.tab.id, "a4")}
+            onPress={() => setTabViewMode(props.tabId, "a4")}
           />
         </SegmentedTabs>
       </If>
@@ -118,33 +120,45 @@ export function DocumentModeControls(props: { tab: DocumentTab; hideExport?: boo
 }
 
 function MountedDocumentSurface(props: { tabId: string; mode: DocumentViewMode }) {
-  const tab = computed(() => openTabs().find((t) => t.id === props.tabId) ?? null);
-  return (
-    <If when={tab()}>
-      {(current) => {
-        if (props.mode === "a4") return <A4Preview tab={current()} />;
-        if (props.mode === "source") return <SourceEditor tab={current()} />;
-        if (current().kind === "csv") return <CsvTableView tab={current()} />;
-        if (props.mode === "reading") return <MarkdownReadingView tab={current()} />;
-        return <MarkdownLiveEditor tab={current()} />;
-      }}
-    </If>
-  );
+  const kind = tabKind(props.tabId);
+  if (props.mode === "a4") return <A4Preview tabId={props.tabId} />;
+  if (kind === "csv") return <CsvTableView tabId={props.tabId} />;
+  if (props.mode === "reading") return <MarkdownReadingView tabId={props.tabId} />;
+  return <MarkdownLiveEditor tabId={props.tabId} />;
 }
 
-/** Central floating document canvas hosting the active surface with zero redundant headers. */
+/**
+ * Central floating document canvas hosting the active surface.
+ * Pools a single lazy-mounted `<SourceEditor>` (hidden via `display: "none"` when inactive)
+ * to eliminate native Editor unmount node leaks and make Ctrl+E toggles near-instant.
+ */
 export function DocumentWorkspace() {
-  // Key strictly by tabId + viewMode so typing never remounts editors.
-  const activeSurfaceKey = computed(() => {
-    const t = activeTab();
-    if (!t) return null;
-    return `${t.id}\u0000${t.viewMode}`;
+  const sourceEverMounted = signal(false);
+
+  const isSourceActive = computed(() => {
+    const id = activeTabId();
+    return Boolean(id && tabViewMode(id) === "source");
+  });
+
+  effect(() => {
+    if (isSourceActive() && !sourceEverMounted()) {
+      sourceEverMounted.set(true);
+    }
+  });
+
+  // Key strictly by tabId + non-source viewMode so typing never remounts editors.
+  const nonSourceSurfaceKey = computed(() => {
+    const id = activeTabId();
+    if (!id) return null;
+    const mode = tabViewMode(id);
+    if (mode === "source") return null;
+    return `${id}\u0000${mode}`;
   });
 
   return (
     <View class="flex-1 min-w-0 min-h-0 bg-background">
       <If
-        when={activeTab()}
+        when={activeTabId()}
         else={
           <View class="flex-1 items-center justify-center bg-background p-10">
             <EmptyState
@@ -198,14 +212,30 @@ export function DocumentWorkspace() {
       >
         {() => (
           <View class="flex-1 min-h-0">
-            {(() => {
-              const key = activeSurfaceKey();
-              if (!key) return null;
-              const sep = key.indexOf("\u0000");
-              const id = key.slice(0, sep);
-              const mode = key.slice(sep + 1) as DocumentViewMode;
-              return <MountedDocumentSurface tabId={id} mode={mode} />;
-            })()}
+            {/* Active non-source surface (Live / Reading / Table / A4) */}
+            <View
+              style={{ display: isSourceActive() ? "none" : "flex" }}
+              class="flex-1 min-h-0 flex-col"
+            >
+              {(() => {
+                const key = nonSourceSurfaceKey();
+                if (!key) return null;
+                const sep = key.indexOf("\u0000");
+                const id = key.slice(0, sep);
+                const mode = key.slice(sep + 1) as DocumentViewMode;
+                return <MountedDocumentSurface tabId={id} mode={mode} />;
+              })()}
+            </View>
+
+            {/* Persistent lazy-mounted SourceEditor (prevents Editor unmount leaks & instant Ctrl+E) */}
+            <If when={sourceEverMounted()}>
+              <View
+                style={{ display: isSourceActive() ? "flex" : "none" }}
+                class="flex-1 min-h-0 flex-col"
+              >
+                <SourceEditor tabId={activeTabId()} active={isSourceActive()} />
+              </View>
+            </If>
           </View>
         )}
       </If>
