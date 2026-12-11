@@ -13,12 +13,13 @@ use nsh_core::prelude::*;
 
 pub use csv::{CsvNative, CsvSheet, NativeCsvColumnMeta, NativeCsvDocument};
 pub use export::{
-    ExportNative, NativeDocxHyperlink, NativeDocxImageInput, NativeDocxXmlOutput, NativeImageRef,
-    NativePdfImageInput, NativePreparedPng,
+    ExportNative, NativeAssetPair, NativeDocxHyperlink, NativeDocxImageInput, NativeDocxXmlOutput,
+    NativeImageRef, NativePdfImageInput, NativePreparedPng,
 };
 pub use markdown::{
-    MarkdownNative, NativeDocumentStats, NativeExportBlock, NativeExtractedFrontmatter,
-    NativeFrontmatterProp, NativeHeading, NativeInlineRun, NativeListItem, NativeReadingChunk,
+    MarkdownDoc, MarkdownNative, NativeDocumentStats, NativeExportBlock,
+    NativeExtractedFrontmatter, NativeFrontmatterProp, NativeHeading, NativeInlineRun,
+    NativeListItem, NativeReadingChunk,
 };
 pub use system::{
     NativeDefaultAppsStatus, NativeFileFormatStatus, NativeRegisterResult, SystemNative,
@@ -33,6 +34,7 @@ pub use vault::{
 fn native(registry: &mut Registry) {
     registry
         .class::<CsvSheet>()
+        .class::<MarkdownDoc>()
         .module::<CsvNative>()
         .module::<MarkdownNative>()
         .module::<ExportNative>()
@@ -204,6 +206,63 @@ mod bench_tests {
                     .render_docx_document_xml("Metrics".to_owned(), 25.0, true, true)
                     .is_empty()
             );
+        });
+        run_bench("csv10k FULL binary PDF (parallel layout+zlib)", || {
+            let pdf = s10.export_pdf_bytes("csv10k.csv".to_owned(), 25.0, true, true);
+            assert!(pdf.starts_with(b"%PDF-1.4") && pdf.len() > 100_000);
+        });
+        run_bench("csv10k FULL binary DOCX (parallel XML+ZIP)", || {
+            let docx = s10.export_docx_bytes("csv10k.csv".to_owned(), 25.0, true, true);
+            assert!(docx.starts_with(b"PK\x03\x04") && docx.len() > 50_000);
+        });
+        let direct_save_path = std::env::temp_dir().join("commahash-bench-csv50k.csv");
+        run_bench("csv50k direct-to-disk Rust BufWriter save", || {
+            let written =
+                csv::write_csv_data_to_file(s50.data_ref(), &direct_save_path.to_string_lossy())
+                    .expect("write csv50k");
+            assert!(written > 4_000_000);
+        });
+        let _ = std::fs::remove_file(&direct_save_path);
+
+        let mut md_doc = MarkdownDoc::new(make_markdown(1600));
+        run_bench(
+            "md497k MarkdownDoc 5x cached queries (stats+fm+chunks+A4)",
+            || {
+                for _ in 0..5 {
+                    assert!(md_doc.stats().words > 50_000);
+                    assert!(md_doc.raw_frontmatter_yaml().is_some());
+                    assert!(md_doc.reading_chunk_count(3200) > 100);
+                    assert!(md_doc.a4_page_count(25.0, true) > 500);
+                }
+            },
+        );
+        run_bench("md232k FULL binary PDF (native Rust)", || {
+            let pdf = ExportNative::export_markdown_pdf_bytes(
+                md232k.clone(),
+                "Benchmark".to_owned(),
+                None,
+                None,
+                Vec::new(),
+                25.0,
+                true,
+                true,
+                true,
+            );
+            assert!(pdf.starts_with(b"%PDF-1.4"));
+        });
+        run_bench("md232k FULL binary DOCX (native Rust)", || {
+            let docx = ExportNative::export_markdown_docx_bytes(
+                md232k.clone(),
+                "Benchmark".to_owned(),
+                None,
+                None,
+                Vec::new(),
+                25.0,
+                true,
+                true,
+                true,
+            );
+            assert!(docx.starts_with(b"PK\x03\x04"));
         });
 
         run_bench("md232k extract_frontmatter x20", || {

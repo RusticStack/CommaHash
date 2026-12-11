@@ -6,8 +6,11 @@
 //! and A4 sheet pagination.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use nsh_core::prelude::*;
+
+use crate::export::NativeAssetPair;
 
 /// Document reading statistics computed in a single UTF-8 pass.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1288,6 +1291,697 @@ pub(crate) fn parse_markdown_blocks_internal(
     (raw_yaml, blocks)
 }
 
+/* ── Internal Borrowed `&str` Engines (Shared by `MarkdownNative` & Cached `MarkdownDoc`) ── */
+
+fn compute_document_stats_str(source: &str) -> NativeDocumentStats {
+    if source.is_empty() {
+        return NativeDocumentStats {
+            words: 0,
+            characters: 0,
+            lines: 0,
+            reading_minutes: 1,
+        };
+    }
+    let bounds = find_frontmatter_bounds(source);
+    let body_start = if let Some(ref b) = bounds {
+        b.body_start
+    } else if source.starts_with('\u{FEFF}') {
+        3
+    } else {
+        0
+    };
+    let body = &source[body_start..];
+    let mut words = 0u32;
+    let mut in_word = false;
+    let mut utf16_chars = 0u32;
+
+    if body.is_ascii() {
+        utf16_chars = body.len() as u32;
+        for &b in body.as_bytes() {
+            if b.is_ascii_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words += 1;
+            }
+        }
+    } else {
+        for ch in body.chars() {
+            utf16_chars += ch.len_utf16() as u32;
+            if ch.is_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words += 1;
+            }
+        }
+    }
+
+    let lines = (source.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1) as u32;
+    let reading_minutes = words.div_ceil(220).max(1);
+
+    NativeDocumentStats {
+        words,
+        characters: utf16_chars,
+        lines,
+        reading_minutes,
+    }
+}
+
+fn extract_raw_frontmatter_yaml_str(markdown: &str) -> Option<String> {
+    find_frontmatter_bounds(markdown).map(|b| markdown[b.yaml_start..b.yaml_end].to_owned())
+}
+
+fn toggle_task_in_markdown_str(markdown: &str, target_index: u32, checked: bool) -> Option<String> {
+    let lines = split_lines(markdown);
+    let mut in_fence = false;
+    let mut count = 0u32;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if match_fence_start(line).is_some() {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(box_byte) = find_task_checkbox_byte(line) {
+            if count == target_index {
+                let mut out = String::with_capacity(markdown.len());
+                for (i, l) in lines.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    if i == idx {
+                        out.push_str(&l[..box_byte]);
+                        out.push(if checked { 'x' } else { ' ' });
+                        out.push_str(&l[box_byte + 1..]);
+                    } else {
+                        out.push_str(l);
+                    }
+                }
+                return Some(out);
+            }
+            count += 1;
+        }
+    }
+    None
+}
+
+fn extract_headings_str(markdown: &str) -> Vec<NativeHeading> {
+    let body = if let Some(b) = find_frontmatter_bounds(markdown) {
+        &markdown[b.body_start..]
+    } else {
+        markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown)
+    };
+
+    let mut headings = Vec::new();
+    let mut in_fence = false;
+    for (idx, raw) in body.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if match_fence_start(line).is_some() {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence
+            && line.starts_with('#')
+            && let Some((level, text)) = parse_heading_line(line)
+        {
+            headings.push(NativeHeading {
+                level,
+                text: text.to_owned(),
+                anchor: slugify_heading(text),
+                line: (idx + 1) as u32,
+            });
+        }
+    }
+    headings
+}
+
+fn split_markdown_into_reading_chunks_str(
+    source: &str,
+    target_chunk_chars: u32,
+) -> Vec<NativeReadingChunk> {
+    let bounds = find_frontmatter_bounds(source);
+    let body_start = bounds.as_ref().map_or(0, |b| b.body_start);
+    let lines = split_lines(source);
+    let target = target_chunk_chars.max(200) as usize;
+
+    let mut body_start_line = 0usize;
+    if body_start > 0 {
+        let mut byte_acc = 0usize;
+        for (idx, raw) in source.split('\n').enumerate() {
+            byte_acc += raw.len() + 1;
+            if byte_acc >= body_start {
+                body_start_line = idx + 1;
+                break;
+            }
+        }
+    }
+
+    let mut chunks = Vec::new();
+    let mut chunk_buf = String::with_capacity(target + 256);
+    let mut chunk_has_lines = false;
+    let mut chunk_task_offset = 0u32;
+    let mut global_tasks = 0u32;
+    let mut in_fence = false;
+    let mut fence_byte = 0u8;
+
+    let flush = |chunks: &mut Vec<NativeReadingChunk>,
+                 buf: &mut String,
+                 has_lines: &mut bool,
+                 task_off: &mut u32,
+                 global_t: u32,
+                 has_fm: bool| {
+        if !*has_lines {
+            return;
+        }
+        let idx = chunks.len();
+        chunks.push(NativeReadingChunk {
+            key: format!("sec-{idx}"),
+            markdown: std::mem::take(buf),
+            task_offset: *task_off,
+            has_frontmatter: idx == 0 && has_fm,
+        });
+        *has_lines = false;
+        *task_off = global_t;
+    };
+
+    for (i, line) in lines.iter().enumerate() {
+        if i < body_start_line {
+            if chunk_has_lines {
+                chunk_buf.push('\n');
+            }
+            chunk_buf.push_str(line);
+            chunk_has_lines = true;
+            continue;
+        }
+
+        if let Some((mb, _)) = match_fence_start(line) {
+            if !in_fence {
+                in_fence = true;
+                fence_byte = mb;
+            } else if mb == fence_byte {
+                in_fence = false;
+                fence_byte = 0;
+            }
+        }
+
+        if !in_fence
+            && chunk_buf.len() >= target
+            && line.starts_with('#')
+            && parse_heading_line(line).is_some()
+        {
+            flush(
+                &mut chunks,
+                &mut chunk_buf,
+                &mut chunk_has_lines,
+                &mut chunk_task_offset,
+                global_tasks,
+                bounds.is_some(),
+            );
+        }
+
+        if !in_fence && find_task_checkbox_byte(line).is_some() {
+            global_tasks += 1;
+        }
+
+        if chunk_has_lines {
+            chunk_buf.push('\n');
+        }
+        chunk_buf.push_str(line);
+        chunk_has_lines = true;
+    }
+
+    flush(
+        &mut chunks,
+        &mut chunk_buf,
+        &mut chunk_has_lines,
+        &mut chunk_task_offset,
+        global_tasks,
+        bounds.is_some(),
+    );
+
+    if chunks.is_empty() {
+        chunks.push(NativeReadingChunk {
+            key: "sec-0".to_owned(),
+            markdown: source.to_owned(),
+            task_offset: 0,
+            has_frontmatter: bounds.is_some(),
+        });
+    }
+    chunks
+}
+
+fn paginate_markdown_for_a4_str(
+    source: &str,
+    margin_mm: f64,
+    include_frontmatter: bool,
+) -> Vec<String> {
+    let (raw_yaml, blocks) = parse_markdown_blocks_internal(source, include_frontmatter, false);
+    if blocks.is_empty() {
+        return vec![source.to_owned()];
+    }
+
+    let margin_pt = (margin_mm / 25.4) * 72.0;
+    let usable_height = (841.89 - margin_pt * 2.0 - 48.0).max(420.0);
+
+    let mut pages: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut current_height = 0.0f64;
+
+    for (bi, blk) in blocks.iter().enumerate() {
+        if blk.kind == "pagebreak" {
+            if !pages.last().unwrap().is_empty() {
+                pages.push(Vec::new());
+                current_height = 0.0;
+            }
+            continue;
+        }
+
+        let h = match blk.kind.as_str() {
+            "frontmatter" => 36.0 + blk.properties.len() as f64 * 20.0,
+            "heading" => match blk.level {
+                1 => 46.0,
+                2 => 36.0,
+                _ => 28.0,
+            },
+            "paragraph" => ((blk.raw.chars().count() as f64 / 76.0).ceil().max(1.0)) * 18.0 + 12.0,
+            "blockquote" => (blk.lines.len().max(1) as f64) * 18.0 + 18.0,
+            "callout" => 34.0 + (blk.lines.len().max(1) as f64) * 18.0 + 16.0,
+            "code" => {
+                let nl = blk.code.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+                26.0 + nl as f64 * 15.0 + 16.0
+            }
+            "list" => blk.items.len() as f64 * 22.0 + 12.0,
+            "table" => 34.0 + blk.rows.len() as f64 * 26.0 + 16.0,
+            "image" => {
+                let est = blk.width.map_or(220.0, |w| (f64::from(w) * 0.62).round());
+                est.min(320.0) + 20.0
+            }
+            _ => 22.0,
+        };
+
+        if current_height > 0.0 && current_height + h > usable_height {
+            pages.push(vec![bi]);
+            current_height = h;
+        } else {
+            pages.last_mut().unwrap().push(bi);
+            current_height += h;
+        }
+    }
+
+    let mut result = Vec::with_capacity(pages.len());
+    for (idx, page_indices) in pages.into_iter().enumerate() {
+        if page_indices.is_empty() {
+            continue;
+        }
+        let mut md = String::with_capacity(1024);
+        let mut first = true;
+        for bi in page_indices {
+            let b = &blocks[bi];
+            let mut part = String::new();
+            match b.kind.as_str() {
+                "frontmatter" => {
+                    if idx == 0
+                        && let Some(ref yaml) = raw_yaml
+                    {
+                        let _ = write!(part, "---\n{yaml}\n---");
+                    }
+                }
+                "heading" => {
+                    for _ in 0..b.level {
+                        part.push('#');
+                    }
+                    part.push(' ');
+                    part.push_str(&b.raw);
+                }
+                "paragraph" => part.push_str(&b.raw),
+                "blockquote" => {
+                    for (li, l) in b.lines.iter().enumerate() {
+                        if li > 0 {
+                            part.push('\n');
+                        }
+                        part.push_str("> ");
+                        part.push_str(l);
+                    }
+                }
+                "callout" => {
+                    let _ = write!(part, "> [!{}] {}", b.callout_type, b.title);
+                    for l in &b.lines {
+                        part.push_str("\n> ");
+                        part.push_str(l);
+                    }
+                }
+                "code" => {
+                    let _ = write!(part, "```{}\n{}\n```", b.language, b.code);
+                }
+                "list" => {
+                    for (k, item) in b.items.iter().enumerate() {
+                        if k > 0 {
+                            part.push('\n');
+                        }
+                        for _ in 0..item.indent {
+                            part.push_str("  ");
+                        }
+                        if b.ordered {
+                            let _ = write!(part, "{}. ", k + 1);
+                        } else {
+                            part.push_str("- ");
+                        }
+                        if let Some(checked) = item.checked {
+                            part.push_str(if checked { "[x] " } else { "[ ] " });
+                        }
+                        part.push_str(&item.text);
+                    }
+                }
+                "table" => {
+                    part.push_str("| ");
+                    part.push_str(&b.headers.join(" | "));
+                    part.push_str(" |\n| ");
+                    for (c, align) in b.alignments.iter().enumerate() {
+                        if c > 0 {
+                            part.push_str(" | ");
+                        }
+                        part.push_str(match align.as_str() {
+                            "center" => ":---:",
+                            "right" => "---:",
+                            _ => "---",
+                        });
+                    }
+                    part.push_str(" |");
+                    for r in &b.rows {
+                        part.push_str("\n| ");
+                        part.push_str(&r.join(" | "));
+                        part.push_str(" |");
+                    }
+                }
+                "image" => {
+                    if let Some(w) = b.width {
+                        let _ = write!(part, "![{}|{}]({})", b.alt, w, b.src);
+                    } else {
+                        let _ = write!(part, "![{}]({})", b.alt, b.src);
+                    }
+                }
+                "rule" => part.push_str("---"),
+                _ => {}
+            }
+            if !part.is_empty() {
+                if !first {
+                    md.push_str("\n\n");
+                }
+                first = false;
+                md.push_str(&part);
+            }
+        }
+        if !md.is_empty() {
+            result.push(md);
+        }
+    }
+
+    if result.is_empty() {
+        vec![source.to_owned()]
+    } else {
+        result
+    }
+}
+
+/// Native Rust arena-backed Markdown/MDX document owning UTF-8 source once with cached derived views.
+///
+/// Eliminates repeated multi-MB JS-to-Rust string marshaling across stats, frontmatter,
+/// virtualized Reading View section chunks, A4 pagination, disk saving, and PDF/DOCX exports.
+#[class]
+pub struct MarkdownDoc {
+    source: Arc<String>,
+    stats_cache: Option<NativeDocumentStats>,
+    raw_yaml_cache: Option<Option<String>>,
+    chunks_cache: Option<(u32, Vec<NativeReadingChunk>)>,
+    a4_cache: Option<(i64, bool, Vec<String>)>,
+    headings_cache: Option<Vec<NativeHeading>>,
+}
+
+impl MarkdownDoc {
+    fn clear_caches(&mut self) {
+        self.stats_cache = None;
+        self.raw_yaml_cache = None;
+        self.chunks_cache = None;
+        self.a4_cache = None;
+        self.headings_cache = None;
+    }
+
+    fn ensure_chunks(&mut self, target_chunk_chars: u32) -> &[NativeReadingChunk] {
+        let need_build = !matches!(self.chunks_cache, Some((t, _)) if t == target_chunk_chars);
+        if need_build {
+            let chunks = split_markdown_into_reading_chunks_str(&self.source, target_chunk_chars);
+            self.chunks_cache = Some((target_chunk_chars, chunks));
+        }
+        &self.chunks_cache.as_ref().unwrap().1
+    }
+
+    fn ensure_a4(&mut self, margin_mm: f64, include_frontmatter: bool) -> &[String] {
+        let key_mm = (margin_mm * 100.0).round() as i64;
+        let need_build = !matches!(
+            self.a4_cache,
+            Some((m, fm, _)) if m == key_mm && fm == include_frontmatter
+        );
+        if need_build {
+            let pages = paginate_markdown_for_a4_str(&self.source, margin_mm, include_frontmatter);
+            self.a4_cache = Some((key_mm, include_frontmatter, pages));
+        }
+        &self.a4_cache.as_ref().unwrap().2
+    }
+}
+
+#[class]
+impl MarkdownDoc {
+    /// Creates a cached native Markdown document from raw UTF-8 text.
+    pub fn new(source: String) -> Self {
+        Self {
+            source: Arc::new(source),
+            stats_cache: None,
+            raw_yaml_cache: None,
+            chunks_cache: None,
+            a4_cache: None,
+            headings_cache: None,
+        }
+    }
+
+    /// Reads a Markdown/MDX file from disk and precomputes stats, frontmatter, and (if >12 KB) Reading chunks.
+    pub fn from_file(file_path: String) -> Result<Self, String> {
+        let source = std::fs::read_to_string(&file_path)
+            .map_err(|err| format!("Failed to read Markdown file `{file_path}`: {err}"))?;
+        let stats = compute_document_stats_str(&source);
+        let raw_yaml = extract_raw_frontmatter_yaml_str(&source);
+        let chunks = if source.len() > 12_000 {
+            Some((3200, split_markdown_into_reading_chunks_str(&source, 3200)))
+        } else {
+            None
+        };
+        Ok(Self {
+            source: Arc::new(source),
+            stats_cache: Some(stats),
+            raw_yaml_cache: Some(raw_yaml),
+            chunks_cache: chunks,
+            a4_cache: None,
+            headings_cache: None,
+        })
+    }
+
+    /// Reads a Markdown/MDX file and precomputes initial caches on a background OS thread (0 ms UI stall).
+    pub async fn from_file_async(file_path: String) -> Result<Self, String> {
+        blocking(move || Self::from_file(file_path))
+            .await
+            .map_err(|err| format!("Background Markdown load failed: {err}"))?
+    }
+
+    /// UTF-8 byte length of the Markdown document.
+    #[getter]
+    pub fn len(&self) -> u32 {
+        self.source.len() as u32
+    }
+
+    /// Whether the Markdown document is empty.
+    #[getter]
+    pub fn is_empty(&self) -> bool {
+        self.source.is_empty()
+    }
+
+    /// Returns a copy of the full Markdown source string when editing in Live/Source mode.
+    pub fn source(&self) -> String {
+        (*self.source).clone()
+    }
+
+    /// Updates the owned source text if changed, invalidating cached derived views. Returns `true` if modified.
+    pub fn set_source(&mut self, next: String) -> bool {
+        if *self.source == next {
+            return false;
+        }
+        self.source = Arc::new(next);
+        self.clear_caches();
+        true
+    }
+
+    /// Returns cached word/character/line/reading-time statistics (O(1) on cache hit).
+    pub fn stats(&mut self) -> NativeDocumentStats {
+        if let Some(ref cached) = self.stats_cache {
+            return cached.clone();
+        }
+        let computed = compute_document_stats_str(&self.source);
+        self.stats_cache = Some(computed.clone());
+        computed
+    }
+
+    /// Returns cached raw YAML frontmatter slice or `null` (O(1) on cache hit).
+    pub fn raw_frontmatter_yaml(&mut self) -> Option<String> {
+        if let Some(ref cached) = self.raw_yaml_cache {
+            return cached.clone();
+        }
+        let computed = extract_raw_frontmatter_yaml_str(&self.source);
+        self.raw_yaml_cache = Some(computed.clone());
+        computed
+    }
+
+    /// Returns cached document heading outline (O(1) on cache hit).
+    pub fn headings(&mut self) -> Vec<NativeHeading> {
+        if let Some(ref cached) = self.headings_cache {
+            return cached.clone();
+        }
+        let computed = extract_headings_str(&self.source);
+        self.headings_cache = Some(computed.clone());
+        computed
+    }
+
+    /// Returns all cached Reading View section chunks.
+    pub fn reading_chunks(&mut self, target_chunk_chars: u32) -> Vec<NativeReadingChunk> {
+        self.ensure_chunks(target_chunk_chars).to_vec()
+    }
+
+    /// Returns the count of virtualizable Reading View section chunks without marshaling strings to QuickJS.
+    pub fn reading_chunk_count(&mut self, target_chunk_chars: u32) -> u32 {
+        self.ensure_chunks(target_chunk_chars).len() as u32
+    }
+
+    /// Returns a single Reading View section chunk by index (used by virtualized `<List>`).
+    pub fn reading_chunk_at(
+        &mut self,
+        target_chunk_chars: u32,
+        index: u32,
+    ) -> Option<NativeReadingChunk> {
+        self.ensure_chunks(target_chunk_chars)
+            .get(index as usize)
+            .cloned()
+    }
+
+    /// Returns all cached A4 page Markdown sheets.
+    pub fn a4_pages(&mut self, margin_mm: f64, include_frontmatter: bool) -> Vec<String> {
+        self.ensure_a4(margin_mm, include_frontmatter).to_vec()
+    }
+
+    /// Returns the cached A4 page count without marshaling every page string into QuickJS.
+    pub fn a4_page_count(&mut self, margin_mm: f64, include_frontmatter: bool) -> u32 {
+        self.ensure_a4(margin_mm, include_frontmatter).len() as u32
+    }
+
+    /// Returns a single A4 page Markdown string by index (used by virtualized `<List>`).
+    pub fn a4_page_at(
+        &mut self,
+        margin_mm: f64,
+        include_frontmatter: bool,
+        index: u32,
+    ) -> Option<String> {
+        self.ensure_a4(margin_mm, include_frontmatter)
+            .get(index as usize)
+            .cloned()
+    }
+
+    /// Toggles the N-th task checkbox in-place in Rust, invalidates caches, and returns whether it changed.
+    pub fn toggle_task(&mut self, target_index: u32, checked: bool) -> bool {
+        if let Some(updated) = toggle_task_in_markdown_str(&self.source, target_index, checked) {
+            self.source = Arc::new(updated);
+            self.clear_caches();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes this Markdown document directly to disk on a background OS thread (lifts 8 MiB JS limit).
+    pub async fn save_to_file_async(
+        this: Instance<Self>,
+        file_path: String,
+    ) -> Result<u64, String> {
+        let src = this.with(|doc| Arc::clone(&doc.source));
+        blocking(move || crate::export::write_bytes_to_file(&file_path, src.as_bytes()))
+            .await
+            .map_err(|err| format!("Background Markdown save failed: {err}"))?
+    }
+
+    /// Generates and writes a complete A4 PDF 1.4 directly from Rust's owned Markdown source on a background OS thread.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_pdf_to_file_async(
+        this: Instance<Self>,
+        out_path: String,
+        title: String,
+        doc_path: Option<String>,
+        vault_root: Option<String>,
+        vault_assets: Vec<NativeAssetPair>,
+        margin_mm: f64,
+        show_header: bool,
+        show_footer: bool,
+        include_frontmatter: bool,
+    ) -> Result<u64, String> {
+        let src = this.with(|doc| Arc::clone(&doc.source));
+        blocking(move || {
+            let bytes = crate::export::build_markdown_pdf_bytes(
+                &src,
+                &title,
+                doc_path.as_deref(),
+                vault_root.as_deref(),
+                &vault_assets,
+                margin_mm,
+                show_header,
+                show_footer,
+                include_frontmatter,
+            );
+            crate::export::write_bytes_to_file(&out_path, &bytes)
+        })
+        .await
+        .map_err(|err| format!("Background Markdown PDF export failed: {err}"))?
+    }
+
+    /// Generates and writes a complete OOXML `.docx` directly from Rust's owned Markdown source on a background OS thread.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_docx_to_file_async(
+        this: Instance<Self>,
+        out_path: String,
+        title: String,
+        doc_path: Option<String>,
+        vault_root: Option<String>,
+        vault_assets: Vec<NativeAssetPair>,
+        margin_mm: f64,
+        show_header: bool,
+        show_footer: bool,
+        include_frontmatter: bool,
+    ) -> Result<u64, String> {
+        let src = this.with(|doc| Arc::clone(&doc.source));
+        blocking(move || {
+            let bytes = crate::export::build_markdown_docx_bytes(
+                &src,
+                &title,
+                doc_path.as_deref(),
+                vault_root.as_deref(),
+                &vault_assets,
+                margin_mm,
+                show_header,
+                show_footer,
+                include_frontmatter,
+            );
+            crate::export::write_bytes_to_file(&out_path, &bytes)
+        })
+        .await
+        .map_err(|err| format!("Background Markdown DOCX export failed: {err}"))?
+    }
+}
+
 /// Native Rust Markdown & Obsidian processing module.
 #[module]
 pub struct MarkdownNative;
@@ -1296,63 +1990,12 @@ pub struct MarkdownNative;
 impl MarkdownNative {
     /// Computes words, UTF-16 character length, line count, and reading minutes in one pass.
     pub fn compute_document_stats(source: String) -> NativeDocumentStats {
-        if source.is_empty() {
-            return NativeDocumentStats {
-                words: 0,
-                characters: 0,
-                lines: 0,
-                reading_minutes: 1,
-            };
-        }
-        let bounds = find_frontmatter_bounds(&source);
-        let body_start = if let Some(ref b) = bounds {
-            b.body_start
-        } else if source.starts_with('\u{FEFF}') {
-            3
-        } else {
-            0
-        };
-        let body = &source[body_start..];
-        let mut words = 0u32;
-        let mut in_word = false;
-        let mut utf16_chars = 0u32;
-
-        if body.is_ascii() {
-            utf16_chars = body.len() as u32;
-            for &b in body.as_bytes() {
-                if b.is_ascii_whitespace() {
-                    in_word = false;
-                } else if !in_word {
-                    in_word = true;
-                    words += 1;
-                }
-            }
-        } else {
-            for ch in body.chars() {
-                utf16_chars += ch.len_utf16() as u32;
-                if ch.is_whitespace() {
-                    in_word = false;
-                } else if !in_word {
-                    in_word = true;
-                    words += 1;
-                }
-            }
-        }
-
-        let lines = (source.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1) as u32;
-        let reading_minutes = words.div_ceil(220).max(1);
-
-        NativeDocumentStats {
-            words,
-            characters: utf16_chars,
-            lines,
-            reading_minutes,
-        }
+        compute_document_stats_str(&source)
     }
 
     /// Returns only the raw YAML frontmatter header (or `null`) in O(header) time.
     pub fn extract_raw_frontmatter_yaml(markdown: String) -> Option<String> {
-        find_frontmatter_bounds(&markdown).map(|b| markdown[b.yaml_start..b.yaml_end].to_owned())
+        extract_raw_frontmatter_yaml_str(&markdown)
     }
 
     /// Extracts typed YAML frontmatter properties, raw YAML text, and body.
@@ -1497,70 +2140,12 @@ impl MarkdownNative {
 
     /// Toggles the `target_index`-th Markdown task checkbox outside fenced code blocks.
     pub fn toggle_task_in_markdown(markdown: String, target_index: u32, checked: bool) -> String {
-        let lines = split_lines(&markdown);
-        let mut in_fence = false;
-        let mut count = 0u32;
-
-        for (idx, line) in lines.iter().enumerate() {
-            if match_fence_start(line).is_some() {
-                in_fence = !in_fence;
-                continue;
-            }
-            if in_fence {
-                continue;
-            }
-            if let Some(box_byte) = find_task_checkbox_byte(line) {
-                if count == target_index {
-                    let mut out = String::with_capacity(markdown.len());
-                    for (i, l) in lines.iter().enumerate() {
-                        if i > 0 {
-                            out.push('\n');
-                        }
-                        if i == idx {
-                            out.push_str(&l[..box_byte]);
-                            out.push(if checked { 'x' } else { ' ' });
-                            out.push_str(&l[box_byte + 1..]);
-                        } else {
-                            out.push_str(l);
-                        }
-                    }
-                    return out;
-                }
-                count += 1;
-            }
-        }
-        markdown
+        toggle_task_in_markdown_str(&markdown, target_index, checked).unwrap_or(markdown)
     }
 
     /// Extracts all Markdown headings outside fenced code blocks with line numbers and anchors.
     pub fn extract_headings(markdown: String) -> Vec<NativeHeading> {
-        let body = if let Some(b) = find_frontmatter_bounds(&markdown) {
-            &markdown[b.body_start..]
-        } else {
-            markdown.strip_prefix('\u{FEFF}').unwrap_or(&markdown)
-        };
-
-        let mut headings = Vec::new();
-        let mut in_fence = false;
-        for (idx, raw) in body.split('\n').enumerate() {
-            let line = raw.strip_suffix('\r').unwrap_or(raw);
-            if match_fence_start(line).is_some() {
-                in_fence = !in_fence;
-                continue;
-            }
-            if !in_fence
-                && line.starts_with('#')
-                && let Some((level, text)) = parse_heading_line(line)
-            {
-                headings.push(NativeHeading {
-                    level,
-                    text: text.to_owned(),
-                    anchor: slugify_heading(text),
-                    line: (idx + 1) as u32,
-                });
-            }
-        }
-        headings
+        extract_headings_str(&markdown)
     }
 
     /// Splits large Markdown documents into virtualizable Reading View section chunks while
@@ -1569,115 +2154,7 @@ impl MarkdownNative {
         source: String,
         target_chunk_chars: u32,
     ) -> Vec<NativeReadingChunk> {
-        let bounds = find_frontmatter_bounds(&source);
-        let body_start = bounds.as_ref().map_or(0, |b| b.body_start);
-        let lines = split_lines(&source);
-        let target = target_chunk_chars.max(200) as usize;
-
-        let mut body_start_line = 0usize;
-        if body_start > 0 {
-            let mut byte_acc = 0usize;
-            for (idx, raw) in source.split('\n').enumerate() {
-                byte_acc += raw.len() + 1;
-                if byte_acc >= body_start {
-                    body_start_line = idx + 1;
-                    break;
-                }
-            }
-        }
-
-        let mut chunks = Vec::new();
-        let mut chunk_buf = String::with_capacity(target + 256);
-        let mut chunk_has_lines = false;
-        let mut chunk_task_offset = 0u32;
-        let mut global_tasks = 0u32;
-        let mut in_fence = false;
-        let mut fence_byte = 0u8;
-
-        let flush = |chunks: &mut Vec<NativeReadingChunk>,
-                     buf: &mut String,
-                     has_lines: &mut bool,
-                     task_off: &mut u32,
-                     global_t: u32,
-                     has_fm: bool| {
-            if !*has_lines {
-                return;
-            }
-            let idx = chunks.len();
-            chunks.push(NativeReadingChunk {
-                key: format!("sec-{idx}"),
-                markdown: std::mem::take(buf),
-                task_offset: *task_off,
-                has_frontmatter: idx == 0 && has_fm,
-            });
-            *has_lines = false;
-            *task_off = global_t;
-        };
-
-        for (i, line) in lines.iter().enumerate() {
-            if i < body_start_line {
-                if chunk_has_lines {
-                    chunk_buf.push('\n');
-                }
-                chunk_buf.push_str(line);
-                chunk_has_lines = true;
-                continue;
-            }
-
-            if let Some((mb, _)) = match_fence_start(line) {
-                if !in_fence {
-                    in_fence = true;
-                    fence_byte = mb;
-                } else if mb == fence_byte {
-                    in_fence = false;
-                    fence_byte = 0;
-                }
-            }
-
-            if !in_fence
-                && chunk_buf.len() >= target
-                && line.starts_with('#')
-                && parse_heading_line(line).is_some()
-            {
-                flush(
-                    &mut chunks,
-                    &mut chunk_buf,
-                    &mut chunk_has_lines,
-                    &mut chunk_task_offset,
-                    global_tasks,
-                    bounds.is_some(),
-                );
-            }
-
-            if !in_fence && find_task_checkbox_byte(line).is_some() {
-                global_tasks += 1;
-            }
-
-            if chunk_has_lines {
-                chunk_buf.push('\n');
-            }
-            chunk_buf.push_str(line);
-            chunk_has_lines = true;
-        }
-
-        flush(
-            &mut chunks,
-            &mut chunk_buf,
-            &mut chunk_has_lines,
-            &mut chunk_task_offset,
-            global_tasks,
-            bounds.is_some(),
-        );
-
-        if chunks.is_empty() {
-            chunks.push(NativeReadingChunk {
-                key: "sec-0".to_owned(),
-                markdown: source,
-                task_offset: 0,
-                has_frontmatter: bounds.is_some(),
-            });
-        }
-        chunks
+        split_markdown_into_reading_chunks_str(&source, target_chunk_chars)
     }
 
     /// Parses Markdown + Obsidian conventions into structured blocks for PDF/DOCX export.
@@ -1695,174 +2172,7 @@ impl MarkdownNative {
         margin_mm: f64,
         include_frontmatter: bool,
     ) -> Vec<String> {
-        let (raw_yaml, blocks) =
-            parse_markdown_blocks_internal(&source, include_frontmatter, false);
-        if blocks.is_empty() {
-            return vec![source];
-        }
-
-        let margin_pt = (margin_mm / 25.4) * 72.0;
-        let usable_height = (841.89 - margin_pt * 2.0 - 48.0).max(420.0);
-
-        let mut pages: Vec<Vec<usize>> = vec![Vec::new()];
-        let mut current_height = 0.0f64;
-
-        for (bi, blk) in blocks.iter().enumerate() {
-            if blk.kind == "pagebreak" {
-                if !pages.last().unwrap().is_empty() {
-                    pages.push(Vec::new());
-                    current_height = 0.0;
-                }
-                continue;
-            }
-
-            let h = match blk.kind.as_str() {
-                "frontmatter" => 36.0 + blk.properties.len() as f64 * 20.0,
-                "heading" => match blk.level {
-                    1 => 46.0,
-                    2 => 36.0,
-                    _ => 28.0,
-                },
-                "paragraph" => {
-                    ((blk.raw.chars().count() as f64 / 76.0).ceil().max(1.0)) * 18.0 + 12.0
-                }
-                "blockquote" => (blk.lines.len().max(1) as f64) * 18.0 + 18.0,
-                "callout" => 34.0 + (blk.lines.len().max(1) as f64) * 18.0 + 16.0,
-                "code" => {
-                    let nl = blk.code.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-                    26.0 + nl as f64 * 15.0 + 16.0
-                }
-                "list" => blk.items.len() as f64 * 22.0 + 12.0,
-                "table" => 34.0 + blk.rows.len() as f64 * 26.0 + 16.0,
-                "image" => {
-                    let est = blk.width.map_or(220.0, |w| (f64::from(w) * 0.62).round());
-                    est.min(320.0) + 20.0
-                }
-                _ => 22.0,
-            };
-
-            if current_height > 0.0 && current_height + h > usable_height {
-                pages.push(vec![bi]);
-                current_height = h;
-            } else {
-                pages.last_mut().unwrap().push(bi);
-                current_height += h;
-            }
-        }
-
-        let mut result = Vec::with_capacity(pages.len());
-        for (idx, page_indices) in pages.into_iter().enumerate() {
-            if page_indices.is_empty() {
-                continue;
-            }
-            let mut md = String::with_capacity(1024);
-            let mut first = true;
-            for bi in page_indices {
-                let b = &blocks[bi];
-                let mut part = String::new();
-                match b.kind.as_str() {
-                    "frontmatter" => {
-                        if idx == 0
-                            && let Some(ref yaml) = raw_yaml
-                        {
-                            let _ = write!(part, "---\n{yaml}\n---");
-                        }
-                    }
-                    "heading" => {
-                        for _ in 0..b.level {
-                            part.push('#');
-                        }
-                        part.push(' ');
-                        part.push_str(&b.raw);
-                    }
-                    "paragraph" => part.push_str(&b.raw),
-                    "blockquote" => {
-                        for (li, l) in b.lines.iter().enumerate() {
-                            if li > 0 {
-                                part.push('\n');
-                            }
-                            part.push_str("> ");
-                            part.push_str(l);
-                        }
-                    }
-                    "callout" => {
-                        let _ = write!(part, "> [!{}] {}", b.callout_type, b.title);
-                        for l in &b.lines {
-                            part.push_str("\n> ");
-                            part.push_str(l);
-                        }
-                    }
-                    "code" => {
-                        let _ = write!(part, "```{}\n{}\n```", b.language, b.code);
-                    }
-                    "list" => {
-                        for (k, item) in b.items.iter().enumerate() {
-                            if k > 0 {
-                                part.push('\n');
-                            }
-                            for _ in 0..item.indent {
-                                part.push_str("  ");
-                            }
-                            if b.ordered {
-                                let _ = write!(part, "{}. ", k + 1);
-                            } else {
-                                part.push_str("- ");
-                            }
-                            if let Some(checked) = item.checked {
-                                part.push_str(if checked { "[x] " } else { "[ ] " });
-                            }
-                            part.push_str(&item.text);
-                        }
-                    }
-                    "table" => {
-                        part.push_str("| ");
-                        part.push_str(&b.headers.join(" | "));
-                        part.push_str(" |\n| ");
-                        for (c, align) in b.alignments.iter().enumerate() {
-                            if c > 0 {
-                                part.push_str(" | ");
-                            }
-                            part.push_str(match align.as_str() {
-                                "center" => ":---:",
-                                "right" => "---:",
-                                _ => "---",
-                            });
-                        }
-                        part.push_str(" |");
-                        for r in &b.rows {
-                            part.push_str("\n| ");
-                            part.push_str(&r.join(" | "));
-                            part.push_str(" |");
-                        }
-                    }
-                    "image" => {
-                        if let Some(w) = b.width {
-                            let _ = write!(part, "![{}|{}]({})", b.alt, w, b.src);
-                        } else {
-                            let _ = write!(part, "![{}]({})", b.alt, b.src);
-                        }
-                    }
-                    "rule" => part.push_str("---"),
-                    _ => {}
-                }
-                if !part.is_empty() {
-                    if !first {
-                        md.push_str("\n\n");
-                    }
-                    first = false;
-                    md.push_str(&part);
-                }
-            }
-            if !md.is_empty() {
-                result.push(md);
-            }
-        }
-
-        if result.is_empty() {
-            vec![source]
-        } else {
-            result
-        }
+        paginate_markdown_for_a4_str(&source, margin_mm, include_frontmatter)
     }
 }
 

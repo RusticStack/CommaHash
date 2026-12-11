@@ -2,12 +2,11 @@ import { computed, signal, Text, View } from "nsh";
 import {
   combineFrontmatter,
   extractFrontmatter,
-  extractRawFrontmatterYaml,
   parseYamlProperties,
   serializeFrontmatter,
   type FrontmatterProperty,
 } from "../../lib/obsidian";
-import { tabContent } from "../../store";
+import { tabContent, tabRawFrontmatterYaml } from "../../store";
 import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
 
@@ -24,7 +23,7 @@ export function FrontmatterBar(props: {
   const newKey = signal("");
   const newVal = signal("");
 
-  const rawYaml = computed(() => extractRawFrontmatterYaml(tabContent(props.tabId)));
+  const rawYaml = computed(() => tabRawFrontmatterYaml(props.tabId));
   const properties = computed<FrontmatterProperty[]>(() => {
     const y = rawYaml();
     return y ? parseYamlProperties(y) : [];

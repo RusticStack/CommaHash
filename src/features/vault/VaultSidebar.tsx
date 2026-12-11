@@ -1,5 +1,6 @@
 import { computed, keymap, signal, Text, View } from "nsh";
 import type { TreeItem } from "nsh/base";
+import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import path from "path";
 import type { DocumentKind } from "../../lib/files";
 import type { VaultNode } from "../../lib/vaultFs";
@@ -27,13 +28,10 @@ import {
 import {
   animateLayoutChange,
   Button,
-  ContextMenu,
   EmptyState,
   Icon,
   IconButton,
   Input,
-  MenuItem,
-  MenuSeparator,
   Spinner,
   Tree,
   type IconName,
@@ -229,61 +227,47 @@ export function VaultSidebar() {
             const node = () => nodeLookup().get(entry.id);
             const indentPx = entry.depth * 14;
             return (
-              <ContextMenu
-                disabled={entry.folder}
-                trigger={
-                  <View
-                    style={{ paddingLeft: indentPx }}
-                    class="flex-row flex-1 min-w-0 items-center gap-2"
-                  >
-                    <View class="size-3.5 items-center justify-center">
-                      <If when={entry.folder}>
-                        <Icon
-                          name="chevronRight"
-                          size="xs"
-                          tone="muted-foreground"
-                          class={`${motionClass.chevron} group-aria-expanded:rotate-90`}
-                        />
-                      </If>
-                    </View>
-                    <Icon
-                      name={entry.folder ? "folder" : iconForKind(node()?.kind)}
-                      size="xs"
-                      tone={selectedTreeId() === entry.id ? "foreground" : "muted-foreground"}
-                    />
-                    <Text class="flex-1 truncate text-xs text-sidebar-foreground group-selected:font-medium group-selected:text-sidebar-accent-foreground">
-                      {entry.label}
-                    </Text>
-                  </View>
-                }
+              <View
+                style={{ paddingLeft: indentPx }}
+                onContextMenu={(e) => {
+                  if (entry.folder || !desktopAvailable) return;
+                  const n = node();
+                  if (!n) return;
+                  void DesktopMenu.popup(
+                    [
+                      { label: "Open", onSelect: () => void openFileFromDisk(n.path) },
+                      { label: "Rename…", onSelect: () => setRenameTargetPath(n.path) },
+                      { type: "separator" },
+                      {
+                        label: "Delete…",
+                        destructive: true,
+                        onSelect: () => void deleteVaultFile(n.path),
+                      },
+                    ],
+                    e.pagePosition,
+                  );
+                }}
+                class="flex-row flex-1 min-w-0 items-center gap-2"
               >
-                <MenuItem
-                  label="Open"
-                  icon="fileText"
-                  onSelect={() => {
-                    const n = node();
-                    if (n) void openFileFromDisk(n.path);
-                  }}
+                <View class="size-3.5 items-center justify-center">
+                  <If when={entry.folder}>
+                    <Icon
+                      name="chevronRight"
+                      size="xs"
+                      tone="muted-foreground"
+                      class={`${motionClass.chevron} group-aria-expanded:rotate-90`}
+                    />
+                  </If>
+                </View>
+                <Icon
+                  name={entry.folder ? "folder" : iconForKind(node()?.kind)}
+                  size="xs"
+                  tone={selectedTreeId() === entry.id ? "foreground" : "muted-foreground"}
                 />
-                <MenuItem
-                  label="Rename…"
-                  icon="edit"
-                  onSelect={() => {
-                    const n = node();
-                    if (n) setRenameTargetPath(n.path);
-                  }}
-                />
-                <MenuSeparator />
-                <MenuItem
-                  label="Delete…"
-                  icon="trash"
-                  destructive
-                  onSelect={() => {
-                    const n = node();
-                    if (n) void deleteVaultFile(n.path);
-                  }}
-                />
-              </ContextMenu>
+                <Text class="flex-1 truncate text-xs text-sidebar-foreground group-selected:font-medium group-selected:text-sidebar-accent-foreground">
+                  {entry.label}
+                </Text>
+              </View>
             );
           }}
           empty={

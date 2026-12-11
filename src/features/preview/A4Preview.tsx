@@ -1,5 +1,4 @@
 import { computed, List, Text, View } from "nsh";
-import { paginateMarkdownForA4 } from "../../lib/obsidian";
 import {
   A4_MARGIN_MM,
   a4IncludeFrontmatter,
@@ -13,9 +12,9 @@ import {
   setA4ShowFooter,
   setA4ShowHeader,
   setA4Zoom,
-  tabContent,
   tabCsvSheet,
   tabKind,
+  tabMarkdownDoc,
   tabPath,
   tabTitle,
   type A4MarginPreset,
@@ -35,7 +34,6 @@ const A4_BASE_HEIGHT_PT = 842;
 
 interface MdA4PageItem {
   key: string;
-  pageMd: string;
   pageIndex: number;
 }
 
@@ -63,15 +61,13 @@ export function A4Preview(props: { tabId: string }) {
 
   const mdPages = computed<MdA4PageItem[]>(() => {
     if (kind() === "csv") return [];
-    const pages = paginateMarkdownForA4(tabContent(props.tabId), {
-      marginMm: marginMm(),
-      includeFrontmatter: a4IncludeFrontmatter(),
-    });
-    return pages.map((pageMd, pageIndex) => ({
-      key: `md-page-${pageIndex}`,
-      pageMd,
-      pageIndex,
-    }));
+    const count = tabMarkdownDoc(props.tabId).a4PageCount(marginMm(), a4IncludeFrontmatter());
+    // Store only lightweight page index stubs (zero eager 800-page Markdown string marshaling!)
+    const stubs = new Array<MdA4PageItem>(count);
+    for (let pageIndex = 0; pageIndex < count; pageIndex++) {
+      stubs[pageIndex] = { key: `md-page-${pageIndex}`, pageIndex };
+    }
+    return stubs;
   });
 
   const csvPages = computed<CsvA4PageItem[]>(() => {
@@ -218,7 +214,13 @@ export function A4Preview(props: { tabId: string }) {
                 </If>
 
                 <MarkdownContent
-                  source={item().pageMd}
+                  source={
+                    tabMarkdownDoc(props.tabId).a4PageAt(
+                      marginMm(),
+                      a4IncludeFrontmatter(),
+                      item().pageIndex,
+                    ) ?? ""
+                  }
                   docPath={docPath()}
                   isMdx={kind() === "mdx"}
                   compact

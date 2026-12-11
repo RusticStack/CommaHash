@@ -1,5 +1,6 @@
 import { Scroll, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
+import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import type { DocumentKind } from "../../lib/files";
 import {
   activeTabId,
@@ -13,11 +14,8 @@ import {
   tabTitle,
 } from "../../store";
 import {
-  ContextMenu,
   Icon,
   IconButton,
-  MenuItem,
-  MenuSeparator,
   StatusDot,
   type IconName,
 } from "../../ui";
@@ -63,60 +61,59 @@ export function TitleBarTabs() {
                 const title = () => tabTitle(id());
                 const kind = () => tabKind(id());
                 return (
-                  <ContextMenu
-                    trigger={
-                      <Tab
-                        selected={isSelected()}
-                        onPress={() => selectTab(id())}
-                        desktop={{ windowDrag: false }}
-                        testID={`tab-${id()}`}
-                        class={`group h-7 max-w-52 flex-row items-center gap-1.5 rounded-(--radius) pl-2.5 pr-1.5 hover:bg-muted/60 selected:bg-transparent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
-                      >
-                        <Icon
-                          name={tabIcon(kind())}
-                          size="xs"
-                          tone={isSelected() ? "foreground" : "muted-foreground"}
-                        />
-                        <Text
-                          class={`flex-1 truncate text-xs ${
-                            isSelected()
-                              ? "font-medium text-foreground"
-                              : "text-muted-foreground group-hover:text-foreground"
-                          }`}
-                        >
-                          {title()}
-                        </Text>
-                        <If when={dirty()}>
-                          <StatusDot tone="dirty" />
-                        </If>
-                        <IconButton
-                          icon="x"
-                          size="xs"
-                          accessibilityLabel={`Close ${title()}`}
-                          onPress={() => void closeTab(id())}
-                          class={`size-5 ${isSelected() ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:opacity-100"}`}
-                        />
-                      </Tab>
-                    }
+                  <Tab
+                    selected={isSelected()}
+                    onPress={() => selectTab(id())}
+                    onContextMenu={(e) => {
+                      if (!desktopAvailable) return;
+                      const currentId = id();
+                      void DesktopMenu.popup(
+                        [
+                          {
+                            label: "Save",
+                            disabled: !dirty(),
+                            onSelect: () => void saveTab(currentId),
+                          },
+                          { type: "separator" },
+                          { label: "Close", onSelect: () => void closeTab(currentId) },
+                          {
+                            label: "Close other tabs",
+                            disabled: tabIds().length <= 1,
+                            onSelect: () => void closeOthers(currentId),
+                          },
+                        ],
+                        e.pagePosition,
+                      );
+                    }}
+                    desktop={{ windowDrag: false }}
+                    testID={`tab-${id()}`}
+                    class={`group h-7 max-w-52 flex-row items-center gap-1.5 rounded-(--radius) pl-2.5 pr-1.5 hover:bg-muted/60 selected:bg-transparent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
                   >
-                    <MenuItem
-                      label="Save"
-                      icon="save"
-                      disabled={!dirty()}
-                      onSelect={() => void saveTab(id())}
+                    <Icon
+                      name={tabIcon(kind())}
+                      size="xs"
+                      tone={isSelected() ? "foreground" : "muted-foreground"}
                     />
-                    <MenuSeparator />
-                    <MenuItem
-                      label="Close"
+                    <Text
+                      class={`flex-1 truncate text-xs ${
+                        isSelected()
+                          ? "font-medium text-foreground"
+                          : "text-muted-foreground group-hover:text-foreground"
+                      }`}
+                    >
+                      {title()}
+                    </Text>
+                    <If when={dirty()}>
+                      <StatusDot tone="dirty" />
+                    </If>
+                    <IconButton
                       icon="x"
-                      onSelect={() => void closeTab(id())}
+                      size="xs"
+                      accessibilityLabel={`Close ${title()}`}
+                      onPress={() => void closeTab(id())}
+                      class={`size-5 ${isSelected() ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:opacity-100"}`}
                     />
-                    <MenuItem
-                      label="Close other tabs"
-                      disabled={tabIds().length <= 1}
-                      onSelect={() => void closeOthers(id())}
-                    />
-                  </ContextMenu>
+                  </Tab>
                 );
               }}
             </Each>

@@ -1,9 +1,10 @@
-import { SystemNative } from "commahash-native";
+import { MarkdownDoc, SystemNative } from "commahash-native";
 import { expect, test } from "nsh/test";
 import path from "path";
-import { generateDocxBytes } from "../features/export/docxExporter";
+import { exportDocxToFile, generateDocxBytes } from "../features/export/docxExporter";
 import { preparePngForPdfAsync } from "../features/export/imageBytes";
-import { generatePdfBytes } from "../features/export/pdfExporter";
+import { exportPdfToFile, generatePdfBytes } from "../features/export/pdfExporter";
+import { iconDataUri } from "../ui/Icon";
 import {
   CsvSheet,
   filterAndSortCsvIndices,
@@ -306,4 +307,137 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(defaultApps.formats.some((f) => f.ext === ".csv")).toBe(true);
   expect(defaultApps.isDevRuntime).toBe(true);
   expect(Array.isArray(SystemNative.launchFileArgs())).toBe(true);
+});
+
+test("v1.5.0 MarkdownDoc arena, direct-to-disk Rust save/export, and iconDataUri cache work cleanly", async () => {
+  const fs = await import("fs/promises");
+  const sampleVault = path.resolve("sample-vault");
+  const welcomePath = path.join(sampleVault, "Welcome.md");
+  const csvPath = path.join(sampleVault, "Quarterly Metrics.csv");
+  const tmpDir = path.resolve(".nsh", "test-v150");
+  await fs.mkdir(tmpDir, { recursive: true });
+
+  // 1. IconDataUri memoization returns identical cached string reference
+  const u1 = iconDataUri("fileText", "#e4e4e7ff");
+  const u2 = iconDataUri("fileText", "#e4e4e7ff");
+  expect(u1).toBe(u2);
+
+  // 2. MarkdownDoc off-thread load, cached queries, task toggle, save, and direct-to-disk PDF/DOCX export
+  const mdDoc = await MarkdownDoc.fromFileAsync(welcomePath);
+  try {
+    expect(mdDoc.len).toBeGreaterThan(500);
+    expect(mdDoc.isEmpty).toBe(false);
+    expect(mdDoc.stats().words).toBeGreaterThan(50);
+    expect(mdDoc.rawFrontmatterYaml()).not.toBeNull();
+    expect(mdDoc.readingChunkCount(3200)).toBeGreaterThanOrEqual(1);
+    expect(mdDoc.readingChunkAt(3200, 0)?.markdown.length ?? 0).toBeGreaterThan(100);
+    expect(mdDoc.a4PageCount(25, true)).toBe(3);
+    expect(mdDoc.a4PageAt(25, true, 0)?.length ?? 0).toBeGreaterThan(50);
+
+    const mdSavePath = path.join(tmpDir, "welcome-copy.md");
+    const savedMdBytes = await mdDoc.saveToFileAsync(mdSavePath);
+    expect(savedMdBytes).toBe(mdDoc.len);
+
+    const mdPdfPath = path.join(tmpDir, "welcome-direct.pdf");
+    const mdPdfSize = await exportPdfToFile(
+      {
+        title: "Welcome.md",
+        kind: "markdown",
+        content: "",
+        markdownDoc: mdDoc,
+        docPath: welcomePath,
+        vaultRoot: sampleVault,
+        marginMm: 25,
+        showHeader: true,
+        showFooter: true,
+        includeFrontmatter: true,
+      },
+      mdPdfPath,
+    );
+    expect(mdPdfSize).toBeGreaterThan(2000);
+    const mdPdfHead = new TextDecoder().decode((await fs.readFile(mdPdfPath)).subarray(0, 8));
+    expect(mdPdfHead).toBe("%PDF-1.4");
+
+    const mdDocxPath = path.join(tmpDir, "welcome-direct.docx");
+    const mdDocxSize = await exportDocxToFile(
+      {
+        title: "Welcome.md",
+        kind: "markdown",
+        content: "",
+        markdownDoc: mdDoc,
+        docPath: welcomePath,
+        vaultRoot: sampleVault,
+        marginMm: 25,
+        showHeader: true,
+        showFooter: true,
+        includeFrontmatter: true,
+      },
+      mdDocxPath,
+    );
+    expect(mdDocxSize).toBeGreaterThan(2500);
+    const mdDocxRaw = await fs.readFile(mdDocxPath);
+    expect(mdDocxRaw[0]).toBe(0x50);
+    expect(mdDocxRaw[1]).toBe(0x4b);
+  } finally {
+    mdDoc.dispose();
+  }
+
+  // 3. CsvSheet direct-to-disk Rust save and off-thread PDF/DOCX export
+  const sheet = await CsvSheet.fromFileAsync(csvPath);
+  try {
+    const csvSavePath = path.join(tmpDir, "metrics-copy.csv");
+    const savedCsvBytes = await sheet.saveToFileAsync(csvSavePath);
+    expect(savedCsvBytes).toBeGreaterThan(500);
+    const reloaded = await CsvSheet.fromFileAsync(csvSavePath);
+    expect(reloaded.rowCount).toBe(sheet.rowCount);
+    reloaded.dispose();
+
+    const csvPdfPath = path.join(tmpDir, "metrics-direct.pdf");
+    const csvPdfSize = await exportPdfToFile(
+      {
+        title: "Quarterly Metrics.csv",
+        kind: "csv",
+        content: "",
+        csvSheet: sheet,
+        docPath: csvPath,
+        vaultRoot: sampleVault,
+        marginMm: 25,
+        showHeader: true,
+        showFooter: true,
+        includeFrontmatter: false,
+      },
+      csvPdfPath,
+    );
+    expect(csvPdfSize).toBeGreaterThan(1000);
+
+    const csvDocxPath = path.join(tmpDir, "metrics-direct.docx");
+    const csvDocxSize = await exportDocxToFile(
+      {
+        title: "Quarterly Metrics.csv",
+        kind: "csv",
+        content: "",
+        csvSheet: sheet,
+        docPath: csvPath,
+        vaultRoot: sampleVault,
+        marginMm: 25,
+        showHeader: true,
+        showFooter: true,
+        includeFrontmatter: false,
+      },
+      csvDocxPath,
+    );
+    expect(csvDocxSize).toBeGreaterThan(1500);
+  } finally {
+    sheet.dispose();
+    for (const f of [
+      "welcome-copy.md",
+      "welcome-direct.pdf",
+      "welcome-direct.docx",
+      "metrics-copy.csv",
+      "metrics-direct.pdf",
+      "metrics-direct.docx",
+    ]) {
+      await fs.unlink(path.join(tmpDir, f)).catch(() => {});
+    }
+  }
 });

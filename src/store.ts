@@ -1,4 +1,4 @@
-import { SystemNative } from "commahash-native";
+import { MarkdownDoc, SystemNative } from "commahash-native";
 import fs from "fs/promises";
 import { batch, Picker, setColorScheme, signal, Storage, type Signal } from "nsh";
 import path from "path";
@@ -12,7 +12,7 @@ import {
   sanitizeFileName,
   type DocumentKind,
 } from "./lib/files";
-import { computeDocumentStats, type DocumentStats } from "./lib/obsidian";
+import { computeDocumentStats, toggleTaskInMarkdown, type DocumentStats } from "./lib/obsidian";
 import {
   resolveInitialVaultPath,
   safeHomeDir,
@@ -127,6 +127,11 @@ interface TabRuntime {
   csvSerializationPending: boolean;
   /** False when a CSV tab was opened directly via CsvSheet.fromFile (avoids 5-10MB QuickJS string). */
   csvContentMaterialized: boolean;
+  /** Native Rust arena-backed Markdown document with cached stats, YAML, Reading chunks & A4 pages. */
+  mdDoc: MarkdownDoc | null;
+  mdVersion: Signal<number>;
+  /** False when a large Markdown tab opened via MarkdownDoc.fromFileAsync in Reading View. */
+  mdContentMaterialized: boolean;
   /** Cached debounced Markdown stats for StatusBar (eliminates per-keystroke full-doc word scan). */
   docStats: Signal<DocumentStats | null>;
   statsTimer: ReturnType<typeof setTimeout> | null;
@@ -199,6 +204,9 @@ function createTabRuntime(init: {
   lastSavedAt: number | null;
   csvSheet?: CsvSheet | null;
   csvContentMaterialized?: boolean;
+  mdDoc?: MarkdownDoc | null;
+  mdContentMaterialized?: boolean;
+  initialStats?: DocumentStats | null;
 }): TabRuntime {
   return {
     id: init.id,
@@ -220,7 +228,10 @@ function createTabRuntime(init: {
     csvVersion: signal(0),
     csvSerializationPending: false,
     csvContentMaterialized: init.csvContentMaterialized ?? true,
-    docStats: signal<DocumentStats | null>(null),
+    mdDoc: init.mdDoc ?? null,
+    mdVersion: signal(0),
+    mdContentMaterialized: init.mdContentMaterialized ?? true,
+    docStats: signal<DocumentStats | null>(init.initialStats ?? null),
     statsTimer: null,
     flushEditor: null,
   };
@@ -258,6 +269,11 @@ function pushUndoEntry(rt: TabRuntime, entry: UndoEntry): void {
   rt.redoDepth.set(0);
 }
 
+function computeStatsForRuntime(rt: TabRuntime): DocumentStats {
+  if (rt.mdDoc) return rt.mdDoc.stats();
+  return computeDocumentStats(rt.content());
+}
+
 function scheduleStatsRefresh(rt: TabRuntime, immediate = false): void {
   if (rt.kind() === "csv") return;
   if (rt.statsTimer) {
@@ -265,13 +281,13 @@ function scheduleStatsRefresh(rt: TabRuntime, immediate = false): void {
     rt.statsTimer = null;
   }
   if (immediate || rt.docStats() === null) {
-    rt.docStats.set(computeDocumentStats(rt.content()));
+    rt.docStats.set(computeStatsForRuntime(rt));
     return;
   }
   rt.statsTimer = setTimeout(() => {
     rt.statsTimer = null;
     if (tabRuntimes.get(rt.id) === rt) {
-      rt.docStats.set(computeDocumentStats(rt.content()));
+      rt.docStats.set(computeStatsForRuntime(rt));
     }
   }, 180);
 }
@@ -290,7 +306,15 @@ function scheduleAutosave(tabId: string): void {
   autosaveTimers.set(tabId, timer);
 }
 
-/** Flushes any debounced live-editor serialization or lazy CSV text serialization synchronously. */
+/** Flushes any active debounced editor without forcing native Rust CSV/Markdown arenas into QuickJS strings. */
+export function flushTabEditorOnly(tabId: string): void {
+  const rt = getRuntime(tabId);
+  if (rt?.flushEditor) {
+    rt.flushEditor();
+  }
+}
+
+/** Flushes any debounced live-editor serialization or lazy native Rust arena materialization synchronously. */
 export function flushTabContent(tabId: string): string {
   const rt = getRuntime(tabId);
   if (!rt) return "";
@@ -309,6 +333,16 @@ export function flushTabContent(tabId: string): string {
       rt.dirty.set(false);
     } else if (wasMaterialized) {
       rt.dirty.set(serialized !== rt.savedContent());
+    }
+  }
+  if (rt.kind() !== "csv" && !rt.mdContentMaterialized && rt.mdDoc) {
+    const text = rt.mdDoc.source();
+    const wasDirty = rt.dirty();
+    rt.mdContentMaterialized = true;
+    rt.content.set(text);
+    if (!wasDirty) {
+      rt.savedContent.set(text);
+      rt.dirty.set(false);
     }
   }
   return rt.content();
@@ -365,17 +399,33 @@ export const tabPath = (id: string): string | null => getRuntime(id)?.path() ?? 
 export const tabKind = (id: string): DocumentKind => getRuntime(id)?.kind() ?? "markdown";
 export const tabViewMode = (id: string): DocumentViewMode => getRuntime(id)?.viewMode() ?? "live";
 export const tabDirty = (id: string): boolean => getRuntime(id)?.dirty() ?? false;
-export const tabContent = (id: string): string => getRuntime(id)?.content() ?? "";
+export const tabContent = (id: string): string => {
+  const rt = getRuntime(id);
+  if (!rt) return "";
+  if (rt.kind() !== "csv" && !rt.mdContentMaterialized && rt.mdDoc) {
+    rt.mdVersion();
+    return rt.mdDoc.source();
+  }
+  return rt.content();
+};
 export const tabExternalRevision = (id: string): number => getRuntime(id)?.externalRevision() ?? 0;
 export const tabUndoDepth = (id: string): number => getRuntime(id)?.undoDepth() ?? 0;
 export const tabRedoDepth = (id: string): number => getRuntime(id)?.redoDepth() ?? 0;
 
 const EMPTY_CSV_SHEET = new CsvSheet("", null, null);
+const EMPTY_MARKDOWN_DOC = new MarkdownDoc("");
 
 function disposeCsvSheet(rt: TabRuntime): void {
   if (rt.csvSheet) {
     rt.csvSheet.dispose();
     rt.csvSheet = null;
+  }
+}
+
+function disposeMarkdownDoc(rt: TabRuntime): void {
+  if (rt.mdDoc) {
+    rt.mdDoc.dispose();
+    rt.mdDoc = null;
   }
 }
 
@@ -391,6 +441,24 @@ export const tabCsvSheet = (id: string): CsvSheet => {
   return rt.csvSheet;
 };
 
+/** Shared native Rust MarkdownDoc per tab: owns UTF-8 once with cached stats, YAML, chunks & A4 pages. */
+export const tabMarkdownDoc = (id: string): MarkdownDoc => {
+  const rt = getRuntime(id);
+  if (!rt) return EMPTY_MARKDOWN_DOC;
+  rt.mdVersion();
+  if (!rt.mdDoc) {
+    rt.mdDoc = new MarkdownDoc(rt.content());
+  }
+  return rt.mdDoc;
+};
+
+/** O(1) cached raw YAML frontmatter header slice via native Rust MarkdownDoc. */
+export const tabRawFrontmatterYaml = (id: string): string | null => {
+  const rt = getRuntime(id);
+  if (!rt || rt.kind() === "csv") return null;
+  return tabMarkdownDoc(id).rawFrontmatterYaml();
+};
+
 /** Reactive CSV revision counter for a tab (triggers downstream computed views). */
 export const tabCsvVersion = (id: string): number => getRuntime(id)?.csvVersion() ?? 0;
 
@@ -400,7 +468,7 @@ export const tabDocStats = (id: string): DocumentStats => {
   if (!rt) return { words: 0, characters: 0, lines: 0, readingMinutes: 1 };
   const existing = rt.docStats();
   if (existing) return existing;
-  const computed = computeDocumentStats(rt.content());
+  const computed = computeStatsForRuntime(rt);
   rt.docStats.set(computed);
   return computed;
 };
@@ -483,10 +551,6 @@ function recordRecentFile(filePath: string, kind: DocumentKind): void {
 /** Markdown documents above 48 KB open directly into virtualized Reading View (<15 ms vs 320+ ms RichEditor mount). */
 const LARGE_MARKDOWN_READING_THRESHOLD = 48_000;
 
-function initialMarkdownViewMode(content: string): MarkdownViewMode {
-  return content.length > LARGE_MARKDOWN_READING_THRESHOLD ? "reading" : "live";
-}
-
 async function loadTabRuntimeFromDisk(filePath: string): Promise<TabRuntime> {
   const normalized = path.resolve(filePath);
   const kind = classifyDocument(normalized) ?? "markdown";
@@ -505,7 +569,10 @@ async function loadTabRuntimeFromDisk(filePath: string): Promise<TabRuntime> {
       csvContentMaterialized: false,
     });
   }
-  const content = await fs.readFile(normalized, "utf8");
+  // Load Markdown/MDX directly in Rust off-thread (precomputes stats, YAML & Reading chunks)
+  const mdDoc = await MarkdownDoc.fromFileAsync(normalized);
+  const isLarge = mdDoc.len > LARGE_MARKDOWN_READING_THRESHOLD;
+  const content = isLarge ? "" : mdDoc.source();
   return createTabRuntime({
     id: normalized,
     path: normalized,
@@ -513,8 +580,11 @@ async function loadTabRuntimeFromDisk(filePath: string): Promise<TabRuntime> {
     kind,
     content,
     savedContent: content,
-    viewMode: initialMarkdownViewMode(content),
+    viewMode: isLarge ? "reading" : "live",
     lastSavedAt: Date.now(),
+    mdDoc,
+    mdContentMaterialized: !isLarge,
+    initialStats: mdDoc.stats(),
   });
 }
 
@@ -663,37 +733,9 @@ export async function openVaultFolder(
         scan.allFiles[0];
       if (welcome) {
         try {
-          const docPath = path.resolve(welcome.path);
-          const docKind = classifyDocument(docPath) ?? "markdown";
-          if (docKind === "csv") {
-            const sheet = await CsvSheet.fromFileAsync(docPath);
-            initialRt = createTabRuntime({
-              id: docPath,
-              path: docPath,
-              title: getFileName(docPath),
-              kind: docKind,
-              content: "",
-              savedContent: "",
-              viewMode: "table",
-              lastSavedAt: Date.now(),
-              csvSheet: sheet,
-              csvContentMaterialized: false,
-            });
-          } else {
-            const content = await fs.readFile(docPath, "utf8");
-            initialRt = createTabRuntime({
-              id: docPath,
-              path: docPath,
-              title: getFileName(docPath),
-              kind: docKind,
-              content,
-              savedContent: content,
-              viewMode: "live",
-              lastSavedAt: Date.now(),
-            });
-          }
+          initialRt = await loadTabRuntimeFromDisk(welcome.path);
           tabRuntimes.set(initialRt.id, initialRt);
-          nextRecent = buildNextRecent(docPath, docKind);
+          nextRecent = buildNextRecent(initialRt.path()!, initialRt.kind());
         } catch {
           initialRt = null;
         }
@@ -956,6 +998,7 @@ export async function closeTab(tabId: string, force = false): Promise<void> {
     rt.statsTimer = null;
   }
   disposeCsvSheet(rt);
+  disposeMarkdownDoc(rt);
 
   tabRuntimes.delete(tabId);
   const next = ids.filter((id) => id !== tabId);
@@ -974,10 +1017,12 @@ export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
   if (rt.viewMode() === mode) return;
-  // For CSV tabs, table <-> a4 both read straight from Rust CsvSheet without serializing;
-  // only flush/materialize text when entering Source mode or leaving a live Markdown editor.
-  if (rt.kind() !== "csv" || mode === "source") {
+  // CSV table <-> a4 reads straight from Rust CsvSheet; Markdown reading <-> a4 reads straight
+  // from Rust MarkdownDoc. Only materialize full JS strings when entering Live or Source editors!
+  if (mode === "source" || mode === "live") {
     flushTabContent(tabId);
+  } else {
+    flushTabEditorOnly(tabId);
   }
   batch(() => {
     rt.viewMode.set(mode);
@@ -993,6 +1038,9 @@ export function updateTabContent(
 ): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
+  if (rt.kind() !== "csv" && !rt.mdContentMaterialized) {
+    flushTabContent(tabId);
+  }
   const prev = rt.content();
   if (prev === nextContent && !rt.csvSerializationPending) return;
 
@@ -1009,11 +1057,33 @@ export function updateTabContent(
       disposeCsvSheet(rt);
       rt.csvSerializationPending = false;
       rt.csvVersion.update((v) => v + 1);
+    } else if (rt.mdDoc) {
+      if (rt.mdDoc.setSource(nextContent)) {
+        rt.mdVersion.update((v) => v + 1);
+      }
     }
   });
 
   scheduleStatsRefresh(rt, Boolean(options?.external));
   scheduleAutosave(tabId);
+}
+
+/** Toggles a Markdown task checkbox directly in Rust (zero full-doc JS copy for large Reading View notes). */
+export function toggleMarkdownTabTask(tabId: string, globalIndex: number, checked: boolean): void {
+  const rt = getRuntime(tabId);
+  if (!rt || rt.kind() === "csv") return;
+  if (!rt.mdContentMaterialized && rt.mdDoc) {
+    if (!rt.mdDoc.toggleTask(globalIndex, checked)) return;
+    batch(() => {
+      rt.mdVersion.update((v) => v + 1);
+      if (!rt.dirty()) rt.dirty.set(true);
+      rt.docStats.set(rt.mdDoc!.stats());
+    });
+    scheduleAutosave(tabId);
+    return;
+  }
+  const next = toggleTaskInMarkdown(tabContent(tabId), globalIndex, checked);
+  updateTabContent(tabId, next, { external: true });
 }
 
 /* ── Direct In-Memory Native Rust CSV Mutations (Zero Full-File Serialize/Re-Parse!) ── */
@@ -1097,6 +1167,8 @@ export function undoTabEdit(tabId: string): boolean {
         disposeCsvSheet(rt);
         rt.csvSerializationPending = false;
         rt.csvVersion.update((v) => v + 1);
+      } else if (rt.mdDoc && rt.mdDoc.setSource(restored)) {
+        rt.mdVersion.update((v) => v + 1);
       }
       scheduleStatsRefresh(rt, true);
     } else {
@@ -1136,6 +1208,8 @@ export function redoTabEdit(tabId: string): boolean {
         disposeCsvSheet(rt);
         rt.csvSerializationPending = false;
         rt.csvVersion.update((v) => v + 1);
+      } else if (rt.mdDoc && rt.mdDoc.setSource(next)) {
+        rt.mdVersion.update((v) => v + 1);
       }
       scheduleStatsRefresh(rt, true);
     } else {
@@ -1163,7 +1237,7 @@ export async function saveTab(tabId: string, options?: { quiet?: boolean }): Pro
   const rt = getRuntime(tabId);
   if (!rt) return false;
 
-  const contentToWrite = flushTabContent(tabId);
+  flushTabEditorOnly(tabId);
   let targetPath = rt.path();
   const wasNew = targetPath === null;
 
@@ -1174,17 +1248,46 @@ export async function saveTab(tabId: string, options?: { quiet?: boolean }): Pro
 
   _saveStatus.set("saving");
   try {
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
-    await fs.writeFile(targetPath, contentToWrite);
+    let savedTextSnapshot: string | null = null;
+    if (rt.kind() === "csv" && rt.csvSheet) {
+      // Stream directly from Rust CsvSheet arena via BufWriter off-thread (0 JS string, no 8 MiB cap!)
+      await rt.csvSheet.saveToFileAsync(targetPath);
+    } else if (rt.kind() !== "csv") {
+      const doc = rt.mdDoc ?? (rt.mdDoc = new MarkdownDoc(rt.content()));
+      if (rt.mdContentMaterialized) {
+        const text = rt.content();
+        doc.setSource(text);
+        savedTextSnapshot = text;
+      }
+      await doc.saveToFileAsync(targetPath);
+    } else {
+      // CSV edited directly in Source mode without an active CsvSheet
+      const text = rt.content();
+      savedTextSnapshot = text;
+      const tmpDoc = new MarkdownDoc(text);
+      try {
+        await tmpDoc.saveToFileAsync(targetPath);
+      } finally {
+        tmpDoc.dispose();
+      }
+    }
+
     const savedAt = Date.now();
     const renamedId = targetPath !== tabId;
 
     batch(() => {
       rt.path.set(targetPath!);
       rt.title.set(getFileName(targetPath!));
-      rt.savedContent.set(contentToWrite);
-      rt.csvContentMaterialized = true;
-      rt.dirty.set(rt.content() !== contentToWrite);
+      if (rt.kind() === "csv" && rt.csvSheet) {
+        rt.csvSerializationPending = false;
+        rt.csvContentMaterialized = false;
+        rt.dirty.set(false);
+      } else if (savedTextSnapshot !== null) {
+        rt.savedContent.set(savedTextSnapshot);
+        rt.dirty.set(rt.content() !== savedTextSnapshot);
+      } else {
+        rt.dirty.set(false);
+      }
       rt.lastSavedAt.set(savedAt);
 
       if (renamedId) {
@@ -1429,7 +1532,7 @@ export function setRenameTargetPath(filePath: string | null): void {
 }
 export function openExportDialog(format: "pdf" | "docx" = "pdf"): void {
   const id = _activeTabId();
-  if (id) flushTabContent(id);
+  if (id) flushTabEditorOnly(id);
   batch(() => {
     _exportDefaultFormat.set(format);
     _exportDialogOpen.set(true);

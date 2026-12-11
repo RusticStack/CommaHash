@@ -1,4 +1,3 @@
-import fs from "fs/promises";
 import { effect, signal, Text, View } from "nsh";
 import path from "path";
 import { getBaseNameWithoutExt } from "../../lib/files";
@@ -18,13 +17,14 @@ import {
   closeExportDialog,
   exportDefaultFormat,
   exportDialogOpen,
-  flushTabContent,
+  flushTabEditorOnly,
   setA4IncludeFrontmatter,
   setA4MarginPreset,
   setA4ShowFooter,
   setA4ShowHeader,
   tabCsvSheet,
   tabKind,
+  tabMarkdownDoc,
   tabPath,
   tabTitle,
   vaultAssetIndex,
@@ -42,8 +42,8 @@ import {
   showToast,
   Surface,
 } from "../../ui";
-import { generateDocxBytes } from "./docxExporter";
-import { generatePdfBytes } from "./pdfExporter";
+import { exportDocxToFile } from "./docxExporter";
+import { exportPdfToFile } from "./pdfExporter";
 
 /** Modal Export Dialog for exporting the active Markdown, MDX, or CSV document to PDF or DOCX. */
 export function ExportDialog() {
@@ -107,12 +107,13 @@ export function ExportDialog() {
     error.set(null);
     try {
       const kind = tabKind(id);
-      const content = kind === "csv" ? "" : flushTabContent(id);
+      if (kind !== "csv") flushTabEditorOnly(id);
       const opts = {
         title: tabTitle(id),
         kind,
-        content,
+        content: "",
         csvSheet: kind === "csv" ? tabCsvSheet(id) : null,
+        markdownDoc: kind !== "csv" ? tabMarkdownDoc(id) : null,
         docPath: tabPath(id),
         vaultRoot: vaultRoot(),
         vaultAssets: vaultAssetIndex(),
@@ -122,13 +123,13 @@ export function ExportDialog() {
         includeFrontmatter: a4IncludeFrontmatter(),
       };
 
-      const bytes =
-        format() === "pdf" ? await generatePdfBytes(opts) : await generateDocxBytes(opts);
-      await fs.mkdir(path.dirname(outPath), { recursive: true });
-      await fs.writeFile(outPath, bytes);
+      const writtenBytes =
+        format() === "pdf"
+          ? await exportPdfToFile(opts, outPath)
+          : await exportDocxToFile(opts, outPath);
 
       lastExportedPath.set(outPath);
-      const kb = Math.max(1, Math.round(bytes.length / 1024));
+      const kb = Math.max(1, Math.round(writtenBytes / 1024));
       showToast(`Exported ${path.basename(outPath)} (${kb} KB)`, {
         description: outPath,
         tone: "success",

@@ -1,8 +1,8 @@
 {
   "name": "CommaHash",
   "id": "dev.commahash.desktop",
-  "version": "1.4.1",
-  "build": 6,
+  "version": "1.5.0",
+  "build": 7,
   "theme": "theme.json",
   "singleInstance": true,
   "dependencies": {

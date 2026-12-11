@@ -12,17 +12,15 @@ import {
   parseYamlProperties,
   preprocessObsidianForPreview,
   resolveCalloutSpec,
-  splitMarkdownIntoReadingChunks,
-  toggleTaskInMarkdown,
-  type ReadingSectionChunk,
 } from "../../lib/obsidian";
 import {
   openWikilink,
   tabContent,
   tabDocStats,
   tabKind,
+  tabMarkdownDoc,
   tabPath,
-  updateTabContent,
+  toggleMarkdownTabTask,
   vaultAssetIndex,
   vaultNoteIndex,
   vaultRoot,
@@ -411,10 +409,15 @@ export function MarkdownContent(props: {
 
 const VIRTUAL_READING_THRESHOLD = 12_000;
 
+interface ReadingChunkStub {
+  key: string;
+  index: number;
+}
+
 /**
  * Calm continuous Reading view for Markdown and MDX documents with a single lightweight top bar.
- * Automatically virtualizes large documents (> 12 KB) into section chunks via `<List>` so
- * 80 KB–1 MB+ Obsidian notes open in ~20ms and mount only visible sections.
+ * Automatically virtualizes large documents (> 12 KB) via cached native Rust `MarkdownDoc`
+ * section chunks so 80 KB–2 MB+ Obsidian notes never marshal off-screen sections into QuickJS.
  */
 export function MarkdownReadingView(props: { tabId: string }) {
   const folderHint = computed(() => {
@@ -435,11 +438,16 @@ export function MarkdownReadingView(props: { tabId: string }) {
     return dir ? `${dir} · ${min}` : min;
   });
 
-  const useVirtualized = computed(() => tabContent(props.tabId).length > VIRTUAL_READING_THRESHOLD);
+  const useVirtualized = computed(() => tabMarkdownDoc(props.tabId).len > VIRTUAL_READING_THRESHOLD);
 
-  const chunks = computed<ReadingSectionChunk[]>(() => {
+  const chunkStubs = computed<ReadingChunkStub[]>(() => {
     if (!useVirtualized()) return [];
-    return splitMarkdownIntoReadingChunks(tabContent(props.tabId), 3200);
+    const count = tabMarkdownDoc(props.tabId).readingChunkCount(3200);
+    const stubs = new Array<ReadingChunkStub>(count);
+    for (let i = 0; i < count; i++) {
+      stubs[i] = { key: `sec-${i}`, index: i };
+    }
+    return stubs;
   });
 
   return (
@@ -461,8 +469,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
                 isMdx={tabKind(props.tabId) === "mdx"}
                 includeFrontmatter
                 onToggleTask={(index, checked) => {
-                  const next = toggleTaskInMarkdown(tabContent(props.tabId), index, checked);
-                  updateTabContent(props.tabId, next, { external: true });
+                  toggleMarkdownTabTask(props.tabId, index, checked);
                 }}
               />
             </View>
@@ -470,27 +477,29 @@ export function MarkdownReadingView(props: { tabId: string }) {
         }
       >
         <List
-          each={chunks()}
-          keyExtractor={(c: ReadingSectionChunk) => c.key}
+          each={chunkStubs()}
+          keyExtractor={(c: ReadingChunkStub) => c.key}
           estimatedItemSize={420}
           class="flex-1 min-h-0 bg-background"
           contentClass="px-8 pt-6 pb-28 gap-4"
         >
-          {(chunk) => (
-            <View class="mx-auto w-full max-w-[700px]">
-              <MarkdownContent
-                source={chunk().markdown}
-                docPath={tabPath(props.tabId)}
-                isMdx={tabKind(props.tabId) === "mdx"}
-                includeFrontmatter={chunk().hasFrontmatter}
-                onToggleTask={(localIdx, checked) => {
-                  const globalIdx = chunk().taskOffset + localIdx;
-                  const next = toggleTaskInMarkdown(tabContent(props.tabId), globalIdx, checked);
-                  updateTabContent(props.tabId, next, { external: true });
-                }}
-              />
-            </View>
-          )}
+          {(stub) => {
+            const chunk = () => tabMarkdownDoc(props.tabId).readingChunkAt(3200, stub().index);
+            return (
+              <View class="mx-auto w-full max-w-[700px]">
+                <MarkdownContent
+                  source={chunk()?.markdown ?? ""}
+                  docPath={tabPath(props.tabId)}
+                  isMdx={tabKind(props.tabId) === "mdx"}
+                  includeFrontmatter={chunk()?.hasFrontmatter ?? false}
+                  onToggleTask={(localIdx, checked) => {
+                    const globalIdx = (chunk()?.taskOffset ?? 0) + localIdx;
+                    toggleMarkdownTabTask(props.tabId, globalIdx, checked);
+                  }}
+                />
+              </View>
+            );
+          }}
         </List>
       </If>
     </View>

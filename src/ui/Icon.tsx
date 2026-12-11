@@ -145,11 +145,22 @@ function stripAlpha(hex: string): string {
   return hex;
 }
 
+const ICON_DATA_URI_CACHE = new Map<string, string>();
+const MAX_ICON_CACHE_ENTRIES = 512;
+
 export function iconDataUri(name: IconName, colorHex: string, strokeWidth = 1.75): string {
   const stroke = stripAlpha(colorHex);
+  const key = `${name}\0${stroke}\0${strokeWidth}`;
+  const cached = ICON_DATA_URI_CACHE.get(key);
+  if (cached !== undefined) return cached;
   const body = ICON_PATHS[name];
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  const uri = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  if (ICON_DATA_URI_CACHE.size >= MAX_ICON_CACHE_ENTRIES) {
+    ICON_DATA_URI_CACHE.clear();
+  }
+  ICON_DATA_URI_CACHE.set(key, uri);
+  return uri;
 }
 
 export interface IconProps {
