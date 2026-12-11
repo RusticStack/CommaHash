@@ -80,23 +80,39 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
-            ext/commahash-native/target
-          key: cargo-test-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/describe/deps
+            target/describe/build
+            target/describe/.fingerprint
+            ext/commahash-native/target/debug/deps
+            ext/commahash-native/target/debug/build
+            ext/commahash-native/target/debug/.fingerprint
+          key: cargo-test-${{ matrix.target }}-${{ env.NSH_VERSION }}-${{ hashFiles('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
-            cargo-test-${{ runner.os }}-${{ env.NSH_VERSION }}-
-            cargo-test-${{ runner.os }}-
+            cargo-test-${{ matrix.target }}-${{ env.NSH_VERSION }}-
+            cargo-test-${{ matrix.target }}-
 
       - name: Lint native Rust crate (clippy -D warnings)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: cargo clippy --manifest-path ext/commahash-native/Cargo.toml --all-targets -- -D warnings
 
       - name: Type-check Rust and TSX sources
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: nsh check
 
       - name: Bundle and verify Tailwind, capabilities, and bytecode
         run: nsh build
 
       - name: Run headless hardened tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: nsh test
 
       - name: Validate exported DOCX and PDF (headless - Windows)
@@ -112,17 +128,25 @@ jobs:
       - name: Run native UI tests (Windows)
         if: matrix.target == 'windows'
         shell: pwsh
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: nsh test App.test.tsx --target windows
 
       - name: Run native UI tests (macOS)
         if: matrix.target == 'macos'
         shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: nsh test App.test.tsx --target macos
 
       - name: Run native UI tests (Linux via Xvfb)
         if: matrix.target == 'linux'
         shell: bash
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24" nsh test App.test.tsx --target linux
@@ -142,8 +166,7 @@ jobs:
 
   package-verify:
     name: Package (${{ matrix.name }})
-    needs: test
-    timeout-minutes: 60
+    timeout-minutes: 55
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -152,14 +175,17 @@ jobs:
           - name: Windows
             os: windows-latest
             target: windows
+            cache_id: windows
             linker: windows-linker
           - name: macOS
             os: macos-15
             target: macos
+            cache_id: macos-arm64
             linker: macos-linker
           - name: Linux
             os: ubuntu-24.04
             target: linux
+            cache_id: linux
             linker: linux-linker
 
     steps:
@@ -212,12 +238,22 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/runner
-            ext/commahash-native/target
-          key: cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+            target/describe/deps
+            target/describe/build
+            target/describe/.fingerprint
+            target/runner/deps
+            target/runner/build
+            target/runner/.fingerprint
+            target/aarch64-apple-darwin/runner/deps
+            target/aarch64-apple-darwin/runner/build
+            target/aarch64-apple-darwin/runner/.fingerprint
+            ext/commahash-native/target/release/deps
+            ext/commahash-native/target/release/build
+            ext/commahash-native/target/release/.fingerprint
+          key: cargo-runner-${{ matrix.cache_id }}-${{ env.NSH_VERSION }}-${{ hashFiles('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
-            cargo-runner-${{ runner.os }}-${{ env.NSH_VERSION }}-
-            cargo-runner-${{ runner.os }}-
+            cargo-runner-${{ matrix.cache_id }}-${{ env.NSH_VERSION }}-
+            cargo-runner-${{ matrix.cache_id }}-
 
       - name: Package Windows (directory, ZIP, Inno Setup, and single-file EXE)
         if: matrix.target == 'windows'

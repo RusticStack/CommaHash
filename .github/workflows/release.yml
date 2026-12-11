@@ -65,9 +65,16 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/runner
-            ext/commahash-native/target
-          key: cargo-runner-windows-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+            target/describe/deps
+            target/describe/build
+            target/describe/.fingerprint
+            target/runner/deps
+            target/runner/build
+            target/runner/.fingerprint
+            ext/commahash-native/target/release/deps
+            ext/commahash-native/target/release/build
+            ext/commahash-native/target/release/.fingerprint
+          key: cargo-runner-windows-${{ env.NSH_VERSION }}-${{ hashFiles('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-windows-${{ env.NSH_VERSION }}-
             cargo-runner-windows-
@@ -112,7 +119,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    timeout-minutes: 60
+    timeout-minutes: 55
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -120,24 +127,29 @@ jobs:
         include:
           - os: macos-15
             arch: arm64
-            has_linker: true
-          - os: macos-15-intel
+            nsh_arch: arm64
+            rust_target: ""
+            target_dir: target/runner
+          - os: macos-15
             arch: x64
-            has_linker: false
+            nsh_arch: x86_64
+            rust_target: x86_64-apple-darwin
+            target_dir: target/x86_64-apple-darwin/runner
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install NSH
+      - name: Install NSH and prebuilt macOS linker
         shell: bash
         run: |
           curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="${{ env.NSH_VERSION }}" sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" component add macos-linker
 
-      - name: Install prebuilt macOS linker component (Apple Silicon)
-        if: matrix.has_linker
+      - name: Add x86_64 macOS Rust target (cross-compile on Apple Silicon)
+        if: matrix.rust_target != ''
         shell: bash
-        run: nsh component add macos-linker
+        run: rustup target add ${{ matrix.rust_target }}
 
       - name: Cache Cargo registry and runner target
         uses: actions/cache@v4
@@ -146,9 +158,22 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/runner
-            ext/commahash-native/target
-          key: cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+            target/describe/deps
+            target/describe/build
+            target/describe/.fingerprint
+            target/runner/deps
+            target/runner/build
+            target/runner/.fingerprint
+            target/aarch64-apple-darwin/runner/deps
+            target/aarch64-apple-darwin/runner/build
+            target/aarch64-apple-darwin/runner/.fingerprint
+            ${{ matrix.target_dir }}/deps
+            ${{ matrix.target_dir }}/build
+            ${{ matrix.target_dir }}/.fingerprint
+            ext/commahash-native/target/release/deps
+            ext/commahash-native/target/release/build
+            ext/commahash-native/target/release/.fingerprint
+          key: cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-${{ hashFiles('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-
             cargo-runner-macos-${{ matrix.arch }}-
@@ -159,9 +184,10 @@ jobs:
           TAG="${{ needs.prepare.outputs.tag }}"
           VER="${{ needs.prepare.outputs.version }}"
           ARCH="${{ matrix.arch }}"
+          NSH_ARCH="${{ matrix.nsh_arch }}"
           BUILD="${{ github.run_number }}"
 
-          nsh package --target macos --app-version "$VER" --build "$BUILD" --out dist/macos
+          nsh package --target macos --arch "$NSH_ARCH" --app-version "$VER" --build "$BUILD" --out dist/macos
           codesign --verify --deep --strict dist/macos/CommaHash.app
 
           mkdir -p release-assets dist/dmg-stage
@@ -224,9 +250,16 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/runner
-            ext/commahash-native/target
-          key: cargo-runner-linux-${{ env.NSH_VERSION }}-${{ hashFiles('nsh.json', 'ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
+            target/describe/deps
+            target/describe/build
+            target/describe/.fingerprint
+            target/runner/deps
+            target/runner/build
+            target/runner/.fingerprint
+            ext/commahash-native/target/release/deps
+            ext/commahash-native/target/release/build
+            ext/commahash-native/target/release/.fingerprint
+          key: cargo-runner-linux-${{ env.NSH_VERSION }}-${{ hashFiles('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}
           restore-keys: |
             cargo-runner-linux-${{ env.NSH_VERSION }}-
             cargo-runner-linux-
@@ -262,23 +295,23 @@ jobs:
           path: release-assets/*
 
   publish:
-    name: Publish GitHub Release
-    needs: [prepare, build-windows, build-macos, build-linux]
+    name: Publish GitHub Release (Windows first)
+    needs: [prepare, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all release artifacts
+      - name: Download Windows release artifacts
         uses: actions/download-artifact@v4
         with:
-          path: all-artifacts
-          merge-multiple: true
+          name: release-windows
+          path: win-artifacts
 
-      - name: Generate SHA-256 checksums
+      - name: Generate initial SHA-256 checksums
         shell: bash
         run: |
-          cd all-artifacts
+          cd win-artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -332,7 +365,7 @@ jobs:
           prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
           generate_release_notes: true
           body_path: release-body.md
-          files: all-artifacts/*
+          files: win-artifacts/*
 
   attach-macos:
     name: Attach macOS assets
