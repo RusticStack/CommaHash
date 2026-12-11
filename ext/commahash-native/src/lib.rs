@@ -6,6 +6,7 @@
 mod csv;
 mod export;
 mod markdown;
+mod system;
 mod vault;
 
 use nsh_core::prelude::*;
@@ -18,6 +19,9 @@ pub use export::{
 pub use markdown::{
     MarkdownNative, NativeDocumentStats, NativeExportBlock, NativeExtractedFrontmatter,
     NativeFrontmatterProp, NativeHeading, NativeInlineRun, NativeListItem, NativeReadingChunk,
+};
+pub use system::{
+    NativeDefaultAppsStatus, NativeFileFormatStatus, NativeRegisterResult, SystemNative,
 };
 pub use vault::{
     NativeSubdirEntry, NativeVaultAsset, NativeVaultFile, NativeVaultNode, NativeVaultScanResult,
@@ -32,6 +36,7 @@ fn native(registry: &mut Registry) {
         .module::<CsvNative>()
         .module::<MarkdownNative>()
         .module::<ExportNative>()
+        .module::<SystemNative>()
         .module::<VaultNative>();
 }
 

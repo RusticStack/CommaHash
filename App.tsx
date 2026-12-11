@@ -3,6 +3,7 @@ import { Application, isAvailable as desktopAvailable, Window, type WindowRef } 
 import path from "path";
 import { ExportDialog } from "./src/features/export/ExportDialog";
 import { CommandPalette } from "./src/features/shell/CommandPalette";
+import { DefaultAppsDialog } from "./src/features/shell/DefaultAppsDialog";
 import { DocumentWorkspace } from "./src/features/shell/DocumentWorkspace";
 import { StatusBar } from "./src/features/shell/StatusBar";
 import { TitleBarHeader, useApplicationMenu } from "./src/features/shell/TitleBarHeader";
@@ -13,6 +14,7 @@ import {
   activeTabId,
   closeTab,
   commandPaletteOpen,
+  defaultAppsDialogOpen,
   exportDialogOpen,
   fileDragOver,
   galleryOpen,
@@ -50,9 +52,6 @@ import {
 
 function CommaHashShell() {
   useApplicationMenu();
-
-  // Bootstrap persisted vault, theme, and sample workspace once on launch
-  void initializeWorkspace();
 
   // Bind desktop keyboard shortcuts once for the shell's lifetime
   keymap.bind("mod+p", () => openCommandPalette("files"));
@@ -175,12 +174,18 @@ function CommaHashShell() {
       <If when={exportDialogOpen()}>
         <ExportDialog />
       </If>
+      <If when={defaultAppsDialogOpen()}>
+        <DefaultAppsDialog />
+      </If>
       <ToastViewport />
     </View>
   );
 }
 
 function Root() {
+  // Overlap Storage + disk file / vault loading with Win32 window creation & Frame 1 mount
+  void initializeWorkspace();
+
   const mainOpen = signal(true);
   let mainWindowRef: WindowRef | undefined;
 

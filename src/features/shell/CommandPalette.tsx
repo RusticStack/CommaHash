@@ -13,6 +13,7 @@ import {
   recentFiles,
   refreshVault,
   saveActiveTab,
+  setDefaultAppsDialogOpen,
   setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
@@ -157,6 +158,7 @@ export function CommandPalette() {
       addCmd("cmd:theme-system", "Theme: Follow system", "Appearance", "monitor", () => setThemePreference("system"), undefined, ["appearance", "auto"]);
       addCmd("cmd:theme-light", "Theme: Light", "Appearance", "sun", () => setThemePreference("light"), undefined, ["appearance", "day"]);
       addCmd("cmd:theme-dark", "Theme: Dark", "Appearance", "moon", () => setThemePreference("dark"), undefined, ["appearance", "night"]);
+      addCmd("cmd:default-apps", "Set CommaHash as Default App…", "Workspace", "checkCircle", () => setDefaultAppsDialogOpen(true), undefined, ["default", "associate", "extensions", "open with", "markdown", "csv", "mdx"]);
       addCmd("cmd:ui-gallery", "Open UI Component Gallery", "Help", "palette", () => setGalleryOpen(true), undefined, ["design", "tokens", "components"]);
     }
 

@@ -35,8 +35,9 @@ import {
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
 
-const WINDOW_THRESHOLD = 320;
-const WINDOW_OVERSCAN = 120;
+const WINDOW_THRESHOLD = 160;
+const WINDOW_OVERSCAN = 64;
+const INITIAL_WINDOW_END = 96;
 
 /**
  * High-performance virtualized CSV / TSV Data Table.
@@ -56,7 +57,7 @@ export function CsvTableView(props: { tabId: string }) {
   const addingCol = signal(false);
   const newColName = signal("");
   const density = signal<TableDensity>("comfortable");
-  const visibleWindow = signal<{ start: number; end: number }>({ start: 0, end: 260 });
+  const visibleWindow = signal<{ start: number; end: number }>({ start: 0, end: INITIAL_WINDOW_END });
 
   const sheet = () => tabCsvSheet(props.tabId);
   const columnsMeta = computed(() => sheet().columns());
@@ -153,7 +154,7 @@ export function CsvTableView(props: { tabId: string }) {
     if (total <= WINDOW_THRESHOLD) return;
     const cur = visibleWindow();
     // Only shift the sliding window when the viewport nears the overscan edges (prevents scroll churn)
-    const margin = 40;
+    const margin = 28;
     if (
       range.start < cur.start + margin &&
       cur.start > 0
@@ -256,7 +257,7 @@ export function CsvTableView(props: { tabId: string }) {
             value={filterQuery()}
             onChange={(q) => {
               filterQuery.set(q);
-              visibleWindow.set({ start: 0, end: 260 });
+              visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
             }}
             leadingIcon="filter"
             placeholder="Filter rows…"
@@ -431,7 +432,7 @@ export function CsvTableView(props: { tabId: string }) {
             accessibilityLabel={`CSV table ${tabTitle(props.tabId)}`}
             onSortChange={(s) => {
               sortState.set(s);
-              visibleWindow.set({ start: 0, end: 260 });
+              visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
             }}
             onSelectionChange={selection.set}
             onVisibleRowsChange={handleVisibleRowsChange}

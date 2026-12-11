@@ -136,4 +136,15 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   expect(docxBytes[1]).toBe(0x4b);
 
   await app.press("role:button[Close]");
+
+  // Open Default File Associations dialog via Command Palette and verify format checklist renders
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette-dialog");
+  await app.type("id:command-palette-dialog", "Default App");
+  await app.waitFor("Set CommaHash as Default App…");
+  await app.press("Set CommaHash as Default App…");
+  await app.waitFor("id:default-apps-dialog");
+  await app.waitFor("Markdown (.md)");
+  await app.waitFor("CSV Table (.csv)");
+  await app.press("role:button[Close]");
 });

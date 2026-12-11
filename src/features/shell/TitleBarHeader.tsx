@@ -16,6 +16,7 @@ import {
   refreshVault,
   saveActiveTab,
   setAutosaveEnabled,
+  setDefaultAppsDialogOpen,
   setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
@@ -26,6 +27,7 @@ import {
   tabViewMode,
   themePreference,
   toggleSidebar,
+  workspaceReady,
 } from "../../store";
 import { IconButton, Menu, MenuItem, MenuSeparator, Submenu, type IconName } from "../../ui";
 import { TitleBarTabs } from "./TabStrip";
@@ -33,7 +35,7 @@ import { TitleBarTabs } from "./TabStrip";
 /** Wires the native desktop application menu (macOS global menu bar + OS shortcuts) reactively. */
 export function useApplicationMenu(): void {
   effect(() => {
-    if (!desktopAvailable) return;
+    if (!desktopAvailable || !workspaceReady()) return;
     const id = activeTabId();
     const hasTab = Boolean(id);
     const kind = id ? tabKind(id) : null;
@@ -76,6 +78,10 @@ export function useApplicationMenu(): void {
             label: "Autosave Changes",
             checked: auto,
             onSelect: () => setAutosaveEnabled(!auto),
+          },
+          {
+            label: "Default File Associations…",
+            onSelect: () => setDefaultAppsDialogOpen(true),
           },
           { type: "separator" },
           {
@@ -304,6 +310,11 @@ export function TitleBarHeader() {
                 onSelect={() => setThemePreference("dark")}
               />
             </Submenu>
+            <MenuItem
+              label="Default File Associations…"
+              icon="checkCircle"
+              onSelect={() => setDefaultAppsDialogOpen(true)}
+            />
             <MenuItem
               label="UI Component Gallery"
               icon="sparkles"

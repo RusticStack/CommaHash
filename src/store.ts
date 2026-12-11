@@ -1,3 +1,4 @@
+import { SystemNative } from "commahash-native";
 import fs from "fs/promises";
 import { batch, Picker, setColorScheme, signal, Storage, type Signal } from "nsh";
 import path from "path";
@@ -176,6 +177,7 @@ const _newFileDialogOpen = signal(false);
 const _renameTargetPath = signal<string | null>(null);
 const _exportDialogOpen = signal(false);
 const _exportDefaultFormat = signal<"pdf" | "docx">("pdf");
+const _defaultAppsDialogOpen = signal(false);
 const _galleryOpen = signal(false);
 const _fileDragOver = signal(false);
 
@@ -445,6 +447,7 @@ export const newFileDialogOpen = () => _newFileDialogOpen();
 export const renameTargetPath = () => _renameTargetPath();
 export const exportDialogOpen = () => _exportDialogOpen();
 export const exportDefaultFormat = () => _exportDefaultFormat();
+export const defaultAppsDialogOpen = () => _defaultAppsDialogOpen();
 export const galleryOpen = () => _galleryOpen();
 export const fileDragOver = () => _fileDragOver();
 
@@ -477,19 +480,127 @@ function recordRecentFile(filePath: string, kind: DocumentKind): void {
 
 /* ── Initialization (parallel Storage reads for faster cold boot) ── */
 
+/** Markdown documents above 48 KB open directly into virtualized Reading View (<15 ms vs 320+ ms RichEditor mount). */
+const LARGE_MARKDOWN_READING_THRESHOLD = 48_000;
+
+function initialMarkdownViewMode(content: string): MarkdownViewMode {
+  return content.length > LARGE_MARKDOWN_READING_THRESHOLD ? "reading" : "live";
+}
+
+async function loadTabRuntimeFromDisk(filePath: string): Promise<TabRuntime> {
+  const normalized = path.resolve(filePath);
+  const kind = classifyDocument(normalized) ?? "markdown";
+  if (kind === "csv") {
+    const sheet = await CsvSheet.fromFileAsync(normalized);
+    return createTabRuntime({
+      id: normalized,
+      path: normalized,
+      title: getFileName(normalized),
+      kind,
+      content: "",
+      savedContent: "",
+      viewMode: "table",
+      lastSavedAt: Date.now(),
+      csvSheet: sheet,
+      csvContentMaterialized: false,
+    });
+  }
+  const content = await fs.readFile(normalized, "utf8");
+  return createTabRuntime({
+    id: normalized,
+    path: normalized,
+    title: getFileName(normalized),
+    kind,
+    content,
+    savedContent: content,
+    viewMode: initialMarkdownViewMode(content),
+    lastSavedAt: Date.now(),
+  });
+}
+
 let initialized = false;
 
-/** Bootstraps persisted preferences, opens the last or sample vault, and opens a welcome document. */
+/**
+ * Bootstraps persisted preferences and workspace.
+ * Fast-path on double-click cold launch (`CommaHash.exe <file>`): starts loading the target file
+ * immediately in parallel with Storage, commits it on the first batch with ZERO wait on vault
+ * scanning, then populates the parent folder in the sidebar asynchronously in the background.
+ */
 export async function initializeWorkspace(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
-  const [savedTheme, savedAuto, savedRecent, storedVault] = await Promise.all([
+  const launchFiles = SystemNative.launchFileArgs();
+
+  const prefsPromise = Promise.all([
     Storage.getItem(STORAGE_THEME_KEY).catch(() => null),
     Storage.getItem(STORAGE_AUTOSAVE_KEY).catch(() => null),
     Storage.getItem(STORAGE_RECENT_KEY).catch(() => null),
     Storage.getItem(STORAGE_VAULT_KEY).catch(() => null),
   ]);
+
+  if (launchFiles.length > 0) {
+    // Priority #0: load double-clicked document(s) immediately off-thread in parallel with Storage
+    const loadedResults = await Promise.allSettled(
+      launchFiles.map((filePath) => loadTabRuntimeFromDisk(filePath)),
+    );
+    const [savedTheme, savedAuto, savedRecent] = await prefsPromise;
+
+    const openedRts: TabRuntime[] = [];
+    for (let i = 0; i < loadedResults.length; i++) {
+      const res = loadedResults[i];
+      if (res.status === "fulfilled") {
+        tabRuntimes.set(res.value.id, res.value);
+        openedRts.push(res.value);
+      }
+    }
+
+    let parsedRecent: RecentFileEntry[] = [];
+    if (savedRecent) {
+      try {
+        const parsed = JSON.parse(savedRecent) as RecentFileEntry[];
+        if (Array.isArray(parsed)) parsedRecent = parsed;
+      } catch {
+        // Ignore malformed cache
+      }
+    }
+
+    const primaryRt = openedRts[0] ?? null;
+    if (primaryRt) {
+      const primaryPath = primaryRt.path()!;
+      const primaryDir = path.dirname(primaryPath);
+      const entry: RecentFileEntry = {
+        path: primaryPath,
+        name: primaryRt.title(),
+        kind: primaryRt.kind(),
+        openedAt: Date.now(),
+      };
+      const lower = primaryPath.toLowerCase();
+      const nextRecent = [entry, ...parsedRecent.filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
+
+      batch(() => {
+        if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+          _themePreference.set(savedTheme);
+          setColorScheme(savedTheme);
+        }
+        if (savedAuto === "false") _autosaveEnabled.set(false);
+        _recentFiles.set(nextRecent);
+        _vaultRoot.set(primaryDir);
+        _tabIds.set(openedRts.map((r) => r.id));
+        _activeTabId.set(primaryRt.id);
+        _selectedTreeId.set(primaryPath);
+        _galleryOpen.set(false);
+        _workspaceReady.set(true);
+      });
+
+      void persistRecent(nextRecent);
+      // Populate sidebar tree asynchronously in the background after document is already interactive
+      void openVaultFolder(primaryDir, { autoOpenFirst: false });
+      return;
+    }
+  }
+
+  const [savedTheme, savedAuto, savedRecent, storedVault] = await prefsPromise;
 
   batch(() => {
     if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
@@ -671,35 +782,7 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
 
   const kind = classifyDocument(normalized) ?? "markdown";
   try {
-    let rt: TabRuntime;
-    if (kind === "csv") {
-      // Load & parse CSV off the UI thread straight into Rust's zero-copy flat UTF-8 arena
-      const sheet = await CsvSheet.fromFileAsync(normalized);
-      rt = createTabRuntime({
-        id: normalized,
-        path: normalized,
-        title: getFileName(normalized),
-        kind,
-        content: "",
-        savedContent: "",
-        viewMode: "table",
-        lastSavedAt: Date.now(),
-        csvSheet: sheet,
-        csvContentMaterialized: false,
-      });
-    } else {
-      const content = await fs.readFile(normalized, "utf8");
-      rt = createTabRuntime({
-        id: normalized,
-        path: normalized,
-        title: getFileName(normalized),
-        kind,
-        content,
-        savedContent: content,
-        viewMode: "live",
-        lastSavedAt: Date.now(),
-      });
-    }
+    const rt = await loadTabRuntimeFromDisk(normalized);
     tabRuntimes.set(rt.id, rt);
     const nextRecent = buildNextRecent(normalized, kind);
     batch(() => {
@@ -710,6 +793,13 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
       _recentFiles.set(nextRecent);
     });
     void persistRecent(nextRecent);
+    if (kind !== "csv" && rt.viewMode() === "reading") {
+      showToast("Opened large note in fast Reading View", {
+        description: "Switch to Live or Source anytime from the top bar.",
+        tone: "info",
+        timeout: 2600,
+      });
+    }
     return snapshotTab(rt);
   } catch (err) {
     showToast("Could not open file", {
@@ -1347,6 +1437,9 @@ export function openExportDialog(format: "pdf" | "docx" = "pdf"): void {
 }
 export function closeExportDialog(): void {
   _exportDialogOpen.set(false);
+}
+export function setDefaultAppsDialogOpen(open: boolean): void {
+  _defaultAppsDialogOpen.set(open);
 }
 export function setGalleryOpen(open: boolean): void {
   _galleryOpen.set(open);

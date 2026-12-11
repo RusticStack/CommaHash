@@ -2,6 +2,43 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.4.1] — 2026-12-11
+
+### In-App Default File Associations, Zero-Wait Cold Double-Click Launch & Fast Fat-LTO CI/Release
+
+Adds an in-app **Default File Associations** manager (App Menu, native OS menu, and Command Palette) so you can set CommaHash as your default desktop app for Markdown, MDX, Obsidian, CSV, and TSV files — paired with a zero-wait cold-launch file fast path that opens a double-clicked 50,000-row CSV in **~428 ms** and a large 77 KB Markdown document in **~289 ms** from a cold start.
+
+#### Startup, Cold Double-Click & UI Performance (`v1.2.0` → `v1.3.0` → `v1.4.0` → `v1.4.1`)
+
+| Workload / Metric | `v1.2.0` | `v1.3.0` | `v1.4.0` | **`v1.4.1`** |
+| --- | ---: | ---: | ---: | ---: |
+| **Normal Launch (`CommaHash.exe`):** window / priv RAM | 299 ms / 91.6 MB WS | 367 ms / 117.2 MB | 222 ms / 83.4 MB | **`234 ms` / `81.1 MB` priv (`0 ms` idle)** |
+| **Cold Double-Click (50k-row / 4.7 MB CSV):** doc ready | — | — | — | **`428 ms` (`100.1 MB` priv, `0 ms` idle)** |
+| **Cold Double-Click (77 KB Markdown):** doc ready | — | — | — | **`289 ms` (virtualized Reading View)** |
+| **UI Trace:** Frame 1 commit / initial workspace mount | 13.4 ms | 670 ops / 130 nodes | 416 ops / 53.4 ms | **`414 ops / 76 nodes` (`30.9–35.9 ms` mount)** |
+| **UI Trace:** `Ctrl+E` Live ↔ Source round-trip | ~22 ms | 64.1 ms | 18.9 ms | **`16.7 ms` (`7 ops`/dir)** |
+| **CSV Table Initial Window:** JS rows bridged on open | 260 rows | 260 rows | 260 rows | **`96 rows` (2.7× fewer initial JS allocs)** |
+| **Windows Default Apps Check (8 formats):** | — | — | — | **`< 1 ms` (in-process `winreg`, 0 subprocesses)** |
+| **CSV 100k rows (10.7 MB):** native zero-copy parse | ~380 ms | 22.92 ms | 10.66 ms | **`10.66 ms` (`1.005 GB/s`)** |
+| **Markdown 75 KB / 232 KB:** native DOCX XML | 13 / ~45 ms | ~13 / ~45 ms | 0.91 / 3.13 ms | **`0.91 / 3.13 ms`** |
+| **Markdown 75 KB / 232 KB:** native PDF streams | 30 / ~95 ms | ~30 / ~95 ms | 2.73 / 6.38 ms | **`2.73 / 6.38 ms`** |
+
+#### What's New in `v1.4.1`
+- **In-App Default File Associations (`ext/commahash-native/src/system.rs`, `DefaultAppsDialog.tsx`, `TitleBarHeader.tsx`, `CommandPalette.tsx`):**
+  - Open **CommaHash Menu → Default File Associations…** or press `Ctrl+K` → **Set CommaHash as Default App…** to choose which formats (`.md`, `.markdown`, `.mdx`, `.mdown`, `.mkd`, `.csv`, `.tsv`, and optional `.txt`) open in CommaHash by default.
+  - **Windows:** Zero-`unsafe`, in-process per-user HKCU registration via `winreg` (`< 1 ms`, zero UAC prompts, zero console flashes), registering `CommaHash.Markdown` / `CommaHash.CSV` ProgIDs, `OpenWithProgids`, `Applications\CommaHash.exe`, and `RegisteredApplications` — supporting both installed and single-file portable (`COMMAHASH_PORTABLE_EXE`) builds, plus a 1-click **Windows Default Apps…** deep link (`ms-settings:defaultapps?registeredAppUser=CommaHash`) for extensions previously locked by Windows `UserChoice`.
+  - **Linux & macOS:** Writes `~/.local/share/applications/dev.commahash.desktop.desktop` + `xdg-mime default` on Linux, and registers `CommaHash.app` with LaunchServices (`lsregister`) on macOS.
+  - Includes a clean **Remove** action to unregister CommaHash cleanly and guards dev/test hosts from ever touching real OS associations.
+- **Zero-Wait Cold-Launch Direct-File Fast Path (`src/store.ts`, `App.tsx`, `TitleBarHeader.tsx`, `CsvTableView.tsx`):**
+  - Reads OS launch file arguments (`SystemNative.launchFileArgs()`) at millisecond 0 and starts `initializeWorkspace()` at the top of `Root()` so disk I/O overlaps with Win32 window creation.
+  - Double-clicking a CSV or Markdown file skips waiting on `Storage`, `Welcome.md`, and vault directory scanning — opening and painting the target document in the very first `batch()`, then populating the parent folder asynchronously in the background.
+  - Large Markdown/MDX documents (`> 48 KB`) automatically open in CommaHash's virtualized Reading View (`< 15 ms` paint instead of blocking RichEditor mount), with 1-click switching to Live or Source anytime.
+  - Reduced initial CSV sliding window (`260 → 96` rows, `2.7×` fewer initial QuickJS strings) and deferred the native OS application menu build until `workspaceReady()`.
+- **Faster Fat-LTO CI & Windows-First Releases (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
+  - Preserved full Fat LTO (`lto = "fat"`, `codegen-units = 1`) for compact release binaries while parallelizing CI `Test` + `Package`, unifying warm lowercase Cargo caches between `main` and `v*` tags, cross-compiling macOS `x64` on Apple Silicon (`macos-14`), and publishing Windows release artifacts first while macOS, Linux, and `SHA256SUMS.txt` attach progressively.
+
+---
+
 ## [v1.4.0] — 2026-12-11
 
 ### Zero-Copy 1 GB/s Native CSV, Native Markdown Export/PNG/Vault Engines & Startup/UI Overhaul

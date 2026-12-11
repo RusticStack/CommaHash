@@ -1,3 +1,4 @@
+import { SystemNative } from "commahash-native";
 import { expect, test } from "nsh/test";
 import path from "path";
 import { generateDocxBytes } from "../features/export/docxExporter";
@@ -298,4 +299,11 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(prepared).not.toBeNull();
   expect(prepared!.width).toBeGreaterThan(0);
   expect(prepared!.height).toBeGreaterThan(0);
+
+  const defaultApps = await SystemNative.getDefaultAppsStatus();
+  expect(defaultApps.formats.length).toBe(8);
+  expect(defaultApps.formats.some((f) => f.ext === ".md")).toBe(true);
+  expect(defaultApps.formats.some((f) => f.ext === ".csv")).toBe(true);
+  expect(defaultApps.isDevRuntime).toBe(true);
+  expect(Array.isArray(SystemNative.launchFileArgs())).toBe(true);
 });
