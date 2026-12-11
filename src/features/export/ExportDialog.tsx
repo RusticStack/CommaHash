@@ -47,12 +47,6 @@ import { generatePdfBytes } from "./pdfExporter";
 
 /** Modal Export Dialog for exporting the active Markdown, MDX, or CSV document to PDF or DOCX. */
 export function ExportDialog() {
-  const format = signal<"pdf" | "docx">("pdf");
-  const destPath = signal("");
-  const exporting = signal(false);
-  const lastExportedPath = signal<string | null>(null);
-  const error = signal<string | null>(null);
-
   const computeDefaultPath = (fmt: "pdf" | "docx") => {
     const id = activeTabId();
     const base = id ? getBaseNameWithoutExt(tabTitle(id)) : "document";
@@ -60,6 +54,13 @@ export function ExportDialog() {
     const dir = p ? path.dirname(p) : vaultRoot() ?? safeHomeDir();
     return path.join(dir, `${base}.${fmt}`);
   };
+
+  const initialFmt = exportDefaultFormat();
+  const format = signal<"pdf" | "docx">(initialFmt);
+  const destPath = signal(computeDefaultPath(initialFmt));
+  const exporting = signal(false);
+  const lastExportedPath = signal<string | null>(null);
+  const error = signal<string | null>(null);
 
   effect(() => {
     if (exportDialogOpen()) {

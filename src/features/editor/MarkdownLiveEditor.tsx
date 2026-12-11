@@ -637,17 +637,21 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         </If>
       </View>
 
-      <InsertImageDialog
-        open={imageDialogOpen()}
-        onOpenChange={imageDialogOpen.set}
-        onInsert={(img) => insertImageAtCaret(img.src, img.alt, img.width)}
-      />
+      <If when={imageDialogOpen()}>
+        <InsertImageDialog
+          open={imageDialogOpen()}
+          onOpenChange={imageDialogOpen.set}
+          onInsert={(img) => insertImageAtCaret(img.src, img.alt, img.width)}
+        />
+      </If>
 
-      <InsertLinkDialog
-        open={linkDialogOpen()}
-        onOpenChange={linkDialogOpen.set}
-        onInsert={applyLink}
-      />
+      <If when={linkDialogOpen()}>
+        <InsertLinkDialog
+          open={linkDialogOpen()}
+          onOpenChange={linkDialogOpen.set}
+          onInsert={applyLink}
+        />
+      </If>
     </View>
   );
 }

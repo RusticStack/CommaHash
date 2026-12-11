@@ -12,14 +12,19 @@ import { isSupportedDocument } from "./src/lib/files";
 import {
   activeTabId,
   closeTab,
+  commandPaletteOpen,
+  exportDialogOpen,
   fileDragOver,
   galleryOpen,
   handleDroppedUris,
   initializeWorkspace,
+  newFileDialogOpen,
   openCommandPalette,
   openExportDialog,
   openFileFromDisk,
+  openFolderDialogOpen,
   pickAndOpenFiles,
+  renameTargetPath,
   saveActiveTab,
   setFileDragOver,
   setGalleryOpen,
@@ -104,39 +109,40 @@ function CommaHashShell() {
       {/* Single integrated title bar with tabs + minimal controls */}
       <TitleBarHeader />
 
-      <If
-        when={!galleryOpen()}
-        else={
-          <View class="flex-1 min-h-0 px-2 pb-1">
-            <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background">
-              <UiGallery onClose={() => setGalleryOpen(false)} />
-            </View>
-          </View>
-        }
+      {/* Keep workspace mounted via display:none while Gallery is open so closing Gallery never remounts editors */}
+      <View
+        style={{ display: galleryOpen() ? "none" : "flex" }}
+        class="flex-1 min-h-0 flex-col"
       >
-        <View class="flex-1 min-h-0">
-          <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
-            <ResizablePanel
-              size={sidebarWidth()}
-              minSize={196}
-              maxSize={380}
-              fixed
-              visible={sidebarOpen()}
-              onResize={setSidebarWidth}
-              class="min-h-0"
-            >
-              <VaultSidebar />
-            </ResizablePanel>
+        <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
+          <ResizablePanel
+            size={sidebarWidth()}
+            minSize={196}
+            maxSize={380}
+            fixed
+            visible={sidebarOpen()}
+            onResize={setSidebarWidth}
+            class="min-h-0"
+          >
+            <VaultSidebar />
+          </ResizablePanel>
 
-            <ResizablePanel minSize={420} class="flex-1 min-w-0 min-h-0">
-              {/* Elevated Arc/Linear rounded floating document canvas */}
-              <View class={`flex-1 min-w-0 min-h-0 pb-1 ${sidebarOpen() ? "pr-2 pl-0.5" : "px-2"}`}>
-                <View class="flex-1 min-w-0 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background shadow-xs">
-                  <DocumentWorkspace />
-                </View>
+          <ResizablePanel minSize={420} class="flex-1 min-w-0 min-h-0">
+            {/* Elevated Arc/Linear rounded floating document canvas */}
+            <View class={`flex-1 min-w-0 min-h-0 pb-1 ${sidebarOpen() ? "pr-2 pl-0.5" : "px-2"}`}>
+              <View class="flex-1 min-w-0 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background shadow-xs">
+                <DocumentWorkspace />
               </View>
-            </ResizablePanel>
-          </ResizablePanelGroup>
+            </View>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </View>
+
+      <If when={galleryOpen()}>
+        <View class="flex-1 min-h-0 px-2 pb-1">
+          <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background">
+            <UiGallery onClose={() => setGalleryOpen(false)} />
+          </View>
         </View>
       </If>
 
@@ -153,12 +159,22 @@ function CommaHashShell() {
         </View>
       </If>
 
-      {/* Modals, Command Palette & Toasts */}
-      <CommandPalette />
-      <OpenFolderDialog />
-      <NewFileDialog />
-      <RenameFileDialog />
-      <ExportDialog />
+      {/* Lazy-mounted Modals, Command Palette & Toasts (zero closed-dialog nodes on startup) */}
+      <If when={commandPaletteOpen()}>
+        <CommandPalette />
+      </If>
+      <If when={openFolderDialogOpen()}>
+        <OpenFolderDialog />
+      </If>
+      <If when={newFileDialogOpen()}>
+        <NewFileDialog />
+      </If>
+      <If when={Boolean(renameTargetPath())}>
+        <RenameFileDialog />
+      </If>
+      <If when={exportDialogOpen()}>
+        <ExportDialog />
+      </If>
       <ToastViewport />
     </View>
   );

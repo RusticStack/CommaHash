@@ -1,7 +1,7 @@
 import { Buffer } from "buffer";
+import { ExportNative } from "commahash-native";
 import fs from "fs/promises";
 import path from "path";
-import { inflateSync } from "zlib";
 import { fileUriToPath } from "../../lib/files";
 
 export interface LoadedRasterImage {
@@ -137,258 +137,31 @@ export async function loadRasterImageForExport(
   }
 }
 
-function extractPngChunks(png: Uint8Array): {
-  width: number;
-  height: number;
-  bitDepth: number;
-  colorType: number;
-  interlace: number;
-  idat: Uint8Array;
-  palette: Uint8Array | null;
-} | null {
-  if (png.length < 33) return null;
-  const width = readU32BE(png, 16);
-  const height = readU32BE(png, 20);
-  const bitDepth = png[24];
-  const colorType = png[25];
-  const interlace = png[28];
-  if (bitDepth !== 8 || interlace !== 0 || width <= 0 || height <= 0) return null;
-
-  const idatChunks: Uint8Array[] = [];
-  let palette: Uint8Array | null = null;
-  let offset = 8;
-  while (offset + 12 <= png.length) {
-    const length = readU32BE(png, offset);
-    const t0 = png[offset + 4];
-    const t1 = png[offset + 5];
-    const t2 = png[offset + 6];
-    const t3 = png[offset + 7];
-    const start = offset + 8;
-    // "IDAT" = 73, 68, 65, 84
-    if (t0 === 73 && t1 === 68 && t2 === 65 && t3 === 84) {
-      idatChunks.push(png.subarray(start, start + length));
-    } else if (t0 === 80 && t1 === 76 && t2 === 84 && t3 === 69) {
-      // "PLTE"
-      palette = png.subarray(start, start + length);
-    } else if (t0 === 73 && t1 === 69 && t2 === 78 && t3 === 68) {
-      // "IEND"
-      break;
-    }
-    offset = start + length + 4;
-  }
-
-  let totalIdat = 0;
-  for (let i = 0; i < idatChunks.length; i++) totalIdat += idatChunks[i].length;
-  const idat = new Uint8Array(totalIdat);
-  let pos = 0;
-  for (let i = 0; i < idatChunks.length; i++) {
-    idat.set(idatChunks[i], pos);
-    pos += idatChunks[i].length;
-  }
-
-  return { width, height, bitDepth, colorType, interlace, idat, palette };
-}
-
-function unfilterPngRow(
-  filter: number,
-  inflated: Uint8Array,
-  srcPos: number,
-  curr: Uint8Array,
-  prev: Uint8Array,
-  stride: number,
-  bpp: number,
-): void {
-  if (filter === 0) {
-    curr.set(inflated.subarray(srcPos, srcPos + stride), 0);
-    return;
-  }
-  if (filter === 1) {
-    for (let x = 0; x < bpp; x++) curr[x] = inflated[srcPos + x];
-    for (let x = bpp; x < stride; x++) {
-      curr[x] = (inflated[srcPos + x] + curr[x - bpp]) & 0xff;
-    }
-    return;
-  }
-  if (filter === 2) {
-    for (let x = 0; x < stride; x++) {
-      curr[x] = (inflated[srcPos + x] + prev[x]) & 0xff;
-    }
-    return;
-  }
-  if (filter === 3) {
-    for (let x = 0; x < bpp; x++) {
-      curr[x] = (inflated[srcPos + x] + (prev[x] >> 1)) & 0xff;
-    }
-    for (let x = bpp; x < stride; x++) {
-      curr[x] = (inflated[srcPos + x] + ((curr[x - bpp] + prev[x]) >> 1)) & 0xff;
-    }
-    return;
-  }
-  if (filter === 4) {
-    for (let x = 0; x < bpp; x++) {
-      curr[x] = (inflated[srcPos + x] + prev[x]) & 0xff;
-    }
-    for (let x = bpp; x < stride; x++) {
-      const a = curr[x - bpp];
-      const b = prev[x];
-      const c = prev[x - bpp];
-      const p = a + b - c;
-      let pa = p - a;
-      if (pa < 0) pa = -pa;
-      let pb = p - b;
-      if (pb < 0) pb = -pb;
-      let pc = p - c;
-      if (pc < 0) pc = -pc;
-      const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      curr[x] = (inflated[srcPos + x] + pr) & 0xff;
-    }
-    return;
-  }
-  curr.set(inflated.subarray(srcPos, srcPos + stride), 0);
-}
-
-function unpackPngRow(
-  colorType: number,
-  curr: Uint8Array,
-  width: number,
-  y: number,
-  rgb: Uint8Array,
-  alpha: Uint8Array | undefined,
-  palette: Uint8Array | null,
-): void {
-  const rowPixel = y * width;
-  let rgbOut = rowPixel * 3;
-  if (colorType === 2) {
-    rgb.set(curr, rgbOut);
-    return;
-  }
-  if (colorType === 6) {
-    for (let x = 0, src = 0; x < width; x++, src += 4, rgbOut += 3) {
-      rgb[rgbOut] = curr[src];
-      rgb[rgbOut + 1] = curr[src + 1];
-      rgb[rgbOut + 2] = curr[src + 2];
-      if (alpha) alpha[rowPixel + x] = curr[src + 3];
-    }
-    return;
-  }
-  if (colorType === 0) {
-    for (let x = 0; x < width; x++, rgbOut += 3) {
-      const g = curr[x];
-      rgb[rgbOut] = g;
-      rgb[rgbOut + 1] = g;
-      rgb[rgbOut + 2] = g;
-    }
-    return;
-  }
-  if (colorType === 4) {
-    for (let x = 0, src = 0; x < width; x++, src += 2, rgbOut += 3) {
-      const g = curr[src];
-      rgb[rgbOut] = g;
-      rgb[rgbOut + 1] = g;
-      rgb[rgbOut + 2] = g;
-      if (alpha) alpha[rowPixel + x] = curr[src + 1];
-    }
-    return;
-  }
-  if (colorType === 3 && palette) {
-    for (let x = 0; x < width; x++, rgbOut += 3) {
-      const idx = curr[x] * 3;
-      rgb[rgbOut] = palette[idx] ?? 0;
-      rgb[rgbOut + 1] = palette[idx + 1] ?? 0;
-      rgb[rgbOut + 2] = palette[idx + 2] ?? 0;
-    }
-  }
-}
-
-/** Decodes a standard 8-bit non-interlaced PNG (RGB, RGBA, Gray, Gray+Alpha, or Palette) for PDF embedding. */
-export function decodePngForPdf(png: Uint8Array): DecodedPngRgb | null {
-  try {
-    const info = extractPngChunks(png);
-    if (!info) return null;
-    const { width, height, colorType, idat, palette } = info;
-
-    const raw = inflateSync(idat);
-    const inflated = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-
-    const bpp =
-      colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
-    if (bpp === 0) return null;
-
-    const stride = width * bpp;
-    let prev = new Uint8Array(stride);
-    let curr = new Uint8Array(stride);
-    const rgb = new Uint8Array(width * height * 3);
-    const hasAlpha = colorType === 6 || colorType === 4;
-    const alpha = hasAlpha ? new Uint8Array(width * height) : undefined;
-
-    let srcPos = 0;
-    for (let y = 0; y < height; y++) {
-      const filter = inflated[srcPos++];
-      unfilterPngRow(filter, inflated, srcPos, curr, prev, stride, bpp);
-      srcPos += stride;
-      unpackPngRow(colorType, curr, width, y, rgb, alpha, palette);
-      const tmp = prev;
-      prev = curr;
-      curr = tmp;
-    }
-
-    return { width, height, rgb, alpha };
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Prepares a PNG for PDF 1.4 embedding without blocking the QuickJS event loop:
- * - Non-alpha RGB/Grayscale PNGs pass their compressed IDAT directly with PDF Predictor 15 (0ms).
- * - Alpha/Palette PNGs decode in small row slices yielding between batches so large images stay responsive.
+ * Prepares a PNG for PDF 1.4 embedding natively in Rust (`ExportNative.preparePngForPdf`):
+ * - Non-alpha RGB/Grayscale PNGs pass their compressed IDAT directly with PDF Predictor 15 (0 ms).
+ * - Alpha/Palette PNGs inflate and Paeth/Sub/Up/Average-unfilter at native Rust speed.
  */
 export async function preparePngForPdfAsync(png: Uint8Array): Promise<PdfPngPayload | null> {
   try {
-    const info = extractPngChunks(png);
-    if (!info) return null;
-    const { width, height, colorType, idat, palette } = info;
-
-    if (colorType === 2 || colorType === 0) {
+    const prepared = ExportNative.preparePngForPdf(png);
+    if (!prepared) return null;
+    if (prepared.mode === "passthrough") {
       return {
         mode: "passthrough",
-        width,
-        height,
-        colors: colorType === 2 ? 3 : 1,
-        idat,
+        width: prepared.width,
+        height: prepared.height,
+        colors: prepared.colors === 3 ? 3 : 1,
+        idat: prepared.idat,
       };
     }
-
-    const raw = inflateSync(idat);
-    const inflated = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-
-    const bpp = colorType === 6 ? 4 : colorType === 4 ? 2 : colorType === 3 ? 1 : 0;
-    if (bpp === 0) return null;
-
-    const stride = width * bpp;
-    let prev = new Uint8Array(stride);
-    let curr = new Uint8Array(stride);
-    const rgb = new Uint8Array(width * height * 3);
-    const hasAlpha = colorType === 6 || colorType === 4;
-    const alpha = hasAlpha ? new Uint8Array(width * height) : undefined;
-
-    // Yield periodically so even 4K RGBA PNGs stay well under QuickJS's 2000ms call budget.
-    const rowsPerSlice = Math.max(8, Math.floor(96000 / Math.max(1, stride)));
-    let srcPos = 0;
-    for (let y = 0; y < height; y++) {
-      const filter = inflated[srcPos++];
-      unfilterPngRow(filter, inflated, srcPos, curr, prev, stride, bpp);
-      srcPos += stride;
-      unpackPngRow(colorType, curr, width, y, rgb, alpha, palette);
-      const tmp = prev;
-      prev = curr;
-      curr = tmp;
-      if ((y + 1) % rowsPerSlice === 0 && y + 1 < height) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
-    }
-
-    return { mode: "decoded", width, height, rgb, alpha };
+    return {
+      mode: "decoded",
+      width: prepared.width,
+      height: prepared.height,
+      rgb: prepared.rgb,
+      alpha: prepared.alpha ?? undefined,
+    };
   } catch {
     return null;
   }

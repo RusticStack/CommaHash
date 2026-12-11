@@ -22,6 +22,7 @@ import {
   vaultLoading,
   vaultNodes,
   vaultRoot,
+  workspaceReady,
 } from "../../store";
 import {
   animateLayoutChange,
@@ -204,7 +205,7 @@ export function VaultSidebar() {
         )}
       </If>
 
-      <If when={!vaultLoading() && !vaultError()}>
+      <If when={workspaceReady() && !vaultLoading() && !vaultError()}>
         <Tree
           items={treeItems()}
           expanded={expandedFolders()}

@@ -6,13 +6,22 @@
 mod csv;
 mod export;
 mod markdown;
+mod vault;
 
 use nsh_core::prelude::*;
 
 pub use csv::{CsvNative, CsvSheet, NativeCsvColumnMeta, NativeCsvDocument};
+pub use export::{
+    ExportNative, NativeDocxHyperlink, NativeDocxImageInput, NativeDocxXmlOutput, NativeImageRef,
+    NativePdfImageInput, NativePreparedPng,
+};
 pub use markdown::{
     MarkdownNative, NativeDocumentStats, NativeExportBlock, NativeExtractedFrontmatter,
     NativeFrontmatterProp, NativeHeading, NativeInlineRun, NativeListItem, NativeReadingChunk,
+};
+pub use vault::{
+    NativeSubdirEntry, NativeVaultAsset, NativeVaultFile, NativeVaultNode, NativeVaultScanResult,
+    VaultNative,
 };
 
 /// Native module entrypoint exported to CommaHash TSX as `commahash-native`.
@@ -21,7 +30,9 @@ fn native(registry: &mut Registry) {
     registry
         .class::<CsvSheet>()
         .module::<CsvNative>()
-        .module::<MarkdownNative>();
+        .module::<MarkdownNative>()
+        .module::<ExportNative>()
+        .module::<VaultNative>();
 }
 
 #[cfg(test)]
@@ -100,13 +111,15 @@ mod bench_tests {
         let csv50k = make_csv(50_000, 8);
         let csv100k = make_csv(100_000, 8);
         let csv1500x12 = make_csv(1_500, 12);
+        let md75k = make_markdown(120);
         let md232k = make_markdown(380);
 
         println!(
-            "SIZES | csv25k={:.2}MB csv50k={:.2}MB csv100k={:.2}MB md232k={}KB",
+            "SIZES | csv25k={:.2}MB csv50k={:.2}MB csv100k={:.2}MB md75k={}KB md232k={}KB",
             csv25k.len() as f64 / 1_048_576.0,
             csv50k.len() as f64 / 1_048_576.0,
             csv100k.len() as f64 / 1_048_576.0,
+            md75k.len() / 1024,
             md232k.len() / 1024
         );
 
@@ -219,5 +232,121 @@ mod bench_tests {
         run_bench("md232k toggle_task_in_markdown", || {
             assert!(!MarkdownNative::toggle_task_in_markdown(md232k.clone(), 50, true).is_empty());
         });
+
+        run_bench("md75k render_markdown_docx_xml", || {
+            let out = ExportNative::render_markdown_docx_xml(
+                md75k.clone(),
+                25.0,
+                true,
+                true,
+                true,
+                Vec::new(),
+                4,
+            );
+            assert!(out.document_xml.contains("<w:document"));
+        });
+        run_bench("md232k render_markdown_docx_xml", || {
+            let out = ExportNative::render_markdown_docx_xml(
+                md232k.clone(),
+                25.0,
+                true,
+                true,
+                true,
+                Vec::new(),
+                4,
+            );
+            assert!(out.document_xml.contains("<w:document"));
+        });
+        run_bench("md75k render_markdown_pdf_streams", || {
+            let pages = ExportNative::render_markdown_pdf_streams(
+                md75k.clone(),
+                "Benchmark".to_owned(),
+                25.0,
+                true,
+                true,
+                true,
+                Vec::new(),
+            );
+            assert!(!pages.is_empty());
+        });
+        run_bench("md232k render_markdown_pdf_streams", || {
+            let pages = ExportNative::render_markdown_pdf_streams(
+                md232k.clone(),
+                "Benchmark".to_owned(),
+                25.0,
+                true,
+                true,
+                true,
+                Vec::new(),
+            );
+            assert!(!pages.is_empty());
+        });
+
+        // Synthesize a 1200x800 RGBA PNG (color type 6, Paeth filter 4) to benchmark native PNG decode.
+        let rgba_png = make_synthetic_rgba_png(1200, 800);
+        run_bench("png 1200x800 RGBA prepare_png_for_pdf", || {
+            let decoded = ExportNative::prepare_png_for_pdf(rgba_png.clone())
+                .expect("synthetic RGBA PNG must decode");
+            assert_eq!(decoded.mode, "decoded");
+            assert_eq!(decoded.rgb.len(), 1200 * 800 * 3);
+            assert_eq!(decoded.alpha.as_ref().map(Vec::len), Some(1200 * 800));
+        });
+
+        // Create a temporary 400-file nested vault to benchmark native directory scanning.
+        let bench_vault = std::env::temp_dir().join("commahash-bench-vault-400");
+        let _ = std::fs::remove_dir_all(&bench_vault);
+        for d in 0..20 {
+            let sub = bench_vault.join(format!("Folder-{d:02}"));
+            std::fs::create_dir_all(&sub).expect("create bench dir");
+            for f in 0..20 {
+                let ext = if f % 5 == 0 { "csv" } else { "md" };
+                std::fs::write(sub.join(format!("doc-{d:02}-{f:02}.{ext}")), "# Note\n")
+                    .expect("write bench file");
+            }
+        }
+        run_bench("vault 400-file nested scan_vault_sync", || {
+            let res = vault::scan_vault_sync_internal(bench_vault.to_string_lossy().into_owned());
+            assert_eq!(res.all_files.len(), 400);
+        });
+        let _ = std::fs::remove_dir_all(&bench_vault);
+    }
+
+    fn make_synthetic_rgba_png(width: u32, height: u32) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let stride = (width as usize) * 4;
+        let mut raw = Vec::with_capacity((height as usize) * (1 + stride));
+        for y in 0..height as usize {
+            raw.push(4); // Paeth filter
+            for x in 0..width as usize {
+                raw.push(((x + y) & 0xff) as u8);
+                raw.push(((x * 3) & 0xff) as u8);
+                raw.push(((y * 5) & 0xff) as u8);
+                raw.push(if (x + y) % 7 == 0 { 180 } else { 255 });
+            }
+        }
+
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&raw).expect("zlib compress");
+        let idat_data = encoder.finish().expect("zlib finish");
+
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            // Placeholder CRC (not verified by our parser)
+            out.extend_from_slice(&0u32.to_be_bytes());
+        }
+
+        let mut png = Vec::with_capacity(idat_data.len() + 64);
+        png.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &idat_data);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
     }
 }

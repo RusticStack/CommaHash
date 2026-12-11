@@ -361,14 +361,15 @@ struct ParsedArena {
 }
 
 fn parse_into_arena(
-    raw_text: &str,
+    mut arena: String,
     explicit_delim: Option<u8>,
     file_path: Option<&str>,
 ) -> ParsedArena {
-    let text = strip_utf8_bom(raw_text);
-    let delimiter = explicit_delim.unwrap_or_else(|| detect_delimiter_byte(text, file_path));
+    let bom_offset = if arena.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let delimiter =
+        explicit_delim.unwrap_or_else(|| detect_delimiter_byte(&arena[bom_offset..], file_path));
 
-    if text.bytes().all(|b| b <= b' ') {
+    if arena[bom_offset..].bytes().all(|b| b <= b' ') {
         return ParsedArena {
             arena: String::new(),
             delimiter,
@@ -379,124 +380,167 @@ fn parse_into_arena(
         };
     }
 
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut arena = String::with_capacity(len);
-    let mut raw_spans: Vec<CellSpan> = Vec::with_capacity((len / 16).max(16));
-    let mut record_starts: Vec<usize> = Vec::with_capacity((len / 64).max(8));
+    // Zero-copy arena parsing: unquoted cells and simple quoted cells borrow slices directly
+    // from `arena` without copying; only cells needing `""` -> `"` or `\r\n` -> `\n` unescaping
+    // are accumulated in `unescaped` and appended once after scanning finishes.
+    let base_len = arena.len() as u32;
+    let mut unescaped = String::new();
+    let mut raw_spans: Vec<CellSpan> = Vec::with_capacity((arena.len() / 12).max(16));
+    let mut record_starts: Vec<usize> = Vec::with_capacity((arena.len() / 64).max(8));
     let mut max_cols = 1usize;
-    let mut pos = 0usize;
 
-    while pos <= len {
-        if pos == len {
-            // Trailing newline creates a final empty record only if previous char was a newline
-            if len > 0 && bytes[len - 1] == b'\n' {
-                record_starts.push(raw_spans.len());
-                raw_spans.push(CellSpan::EMPTY);
-            }
-            break;
-        }
+    {
+        let text: &str = &arena;
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut pos = bom_offset;
 
-        let rec_start = raw_spans.len();
-        record_starts.push(rec_start);
-
-        loop {
-            if pos >= len {
-                raw_spans.push(CellSpan::EMPTY);
+        while pos <= len {
+            if pos == len {
+                if len > bom_offset && bytes[len - 1] == b'\n' {
+                    record_starts.push(raw_spans.len());
+                    raw_spans.push(CellSpan::EMPTY);
+                }
                 break;
             }
-            if bytes[pos] == b'"' {
-                pos += 1;
-                let cell_start = arena.len() as u32;
-                let mut seg_start = pos;
-                let mut closed = false;
-                while pos < len {
-                    let b = bytes[pos];
-                    if b == b'"' {
-                        if seg_start < pos {
-                            arena.push_str(&text[seg_start..pos]);
-                        }
-                        if pos + 1 < len && bytes[pos + 1] == b'"' {
-                            arena.push('"');
+
+            let rec_start = raw_spans.len();
+            record_starts.push(rec_start);
+
+            loop {
+                if pos >= len {
+                    raw_spans.push(CellSpan::EMPTY);
+                    break;
+                }
+                if bytes[pos] == b'"' {
+                    pos += 1;
+                    let inner_start = pos;
+                    let mut seg_start = pos;
+                    let mut needs_unescape = false;
+                    let mut u_cell_start = 0u32;
+                    let mut closed = false;
+                    let mut inner_end = pos;
+
+                    while pos < len {
+                        let b = bytes[pos];
+                        if b == b'"' {
+                            if pos + 1 < len && bytes[pos + 1] == b'"' {
+                                if !needs_unescape {
+                                    needs_unescape = true;
+                                    u_cell_start = base_len + unescaped.len() as u32;
+                                }
+                                if seg_start < pos {
+                                    unescaped.push_str(&text[seg_start..pos]);
+                                }
+                                unescaped.push('"');
+                                pos += 2;
+                                seg_start = pos;
+                            } else {
+                                if needs_unescape && seg_start < pos {
+                                    unescaped.push_str(&text[seg_start..pos]);
+                                }
+                                inner_end = pos;
+                                pos += 1;
+                                closed = true;
+                                break;
+                            }
+                        } else if b == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n' {
+                            if !needs_unescape {
+                                needs_unescape = true;
+                                u_cell_start = base_len + unescaped.len() as u32;
+                            }
+                            if seg_start < pos {
+                                unescaped.push_str(&text[seg_start..pos]);
+                            }
+                            unescaped.push('\n');
                             pos += 2;
                             seg_start = pos;
                         } else {
                             pos += 1;
-                            closed = true;
-                            break;
                         }
-                    } else if b == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n' {
-                        if seg_start < pos {
-                            arena.push_str(&text[seg_start..pos]);
+                    }
+
+                    if !closed {
+                        inner_end = len;
+                        if needs_unescape && seg_start < len {
+                            unescaped.push_str(&text[seg_start..len]);
                         }
-                        arena.push('\n');
-                        pos += 2;
-                        seg_start = pos;
-                    } else {
+                    }
+
+                    // Consume any trailing unquoted characters before delimiter/newline
+                    let extra_start = pos;
+                    while pos < len
+                        && bytes[pos] != delimiter
+                        && bytes[pos] != b'\n'
+                        && bytes[pos] != b'\r'
+                    {
                         pos += 1;
                     }
-                }
-                if !closed && seg_start < len {
-                    arena.push_str(&text[seg_start..len]);
-                }
 
-                // Consume any trailing unquoted characters before delimiter/newline
-                let extra_start = pos;
-                while pos < len
-                    && bytes[pos] != delimiter
-                    && bytes[pos] != b'\n'
-                    && bytes[pos] != b'\r'
-                {
-                    pos += 1;
-                }
-                if extra_start < pos {
-                    arena.push_str(&text[extra_start..pos]);
-                }
-                let cell_len = (arena.len() as u32) - cell_start;
-                raw_spans.push(CellSpan {
-                    start: cell_start,
-                    len: cell_len,
-                });
-            } else {
-                let start = pos;
-                while pos < len
-                    && bytes[pos] != delimiter
-                    && bytes[pos] != b'\n'
-                    && bytes[pos] != b'\r'
-                {
-                    pos += 1;
-                }
-                if start == pos {
-                    raw_spans.push(CellSpan::EMPTY);
+                    if extra_start < pos {
+                        if !needs_unescape {
+                            needs_unescape = true;
+                            u_cell_start = base_len + unescaped.len() as u32;
+                            unescaped.push_str(&text[inner_start..inner_end]);
+                        }
+                        unescaped.push_str(&text[extra_start..pos]);
+                    }
+
+                    if needs_unescape {
+                        let cell_len = (base_len + unescaped.len() as u32) - u_cell_start;
+                        raw_spans.push(CellSpan {
+                            start: u_cell_start,
+                            len: cell_len,
+                        });
+                    } else if inner_start == inner_end {
+                        raw_spans.push(CellSpan::EMPTY);
+                    } else {
+                        raw_spans.push(CellSpan {
+                            start: inner_start as u32,
+                            len: (inner_end - inner_start) as u32,
+                        });
+                    }
                 } else {
-                    let arena_start = arena.len() as u32;
-                    arena.push_str(&text[start..pos]);
-                    raw_spans.push(CellSpan {
-                        start: arena_start,
-                        len: (pos - start) as u32,
-                    });
+                    let start = pos;
+                    let rel_end = bytes[pos..]
+                        .iter()
+                        .position(|&b| b == delimiter || b == b'\n' || b == b'\r')
+                        .unwrap_or(len - pos);
+                    pos += rel_end;
+                    if rel_end == 0 {
+                        raw_spans.push(CellSpan::EMPTY);
+                    } else {
+                        raw_spans.push(CellSpan {
+                            start: start as u32,
+                            len: rel_end as u32,
+                        });
+                    }
                 }
-            }
 
-            if pos < len && bytes[pos] == delimiter {
-                pos += 1;
-                continue;
-            }
-            if pos < len && bytes[pos] == b'\r' {
-                pos += 1;
-                if pos < len && bytes[pos] == b'\n' {
+                if pos < len && bytes[pos] == delimiter {
+                    pos += 1;
+                    continue;
+                }
+                if pos < len && bytes[pos] == b'\r' {
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'\n' {
+                        pos += 1;
+                    }
+                } else if pos < len && bytes[pos] == b'\n' {
                     pos += 1;
                 }
-            } else if pos < len && bytes[pos] == b'\n' {
-                pos += 1;
+                break;
             }
-            break;
-        }
 
-        let rec_cols = raw_spans.len() - rec_start;
-        if rec_cols > max_cols {
-            max_cols = rec_cols;
+            let rec_cols = raw_spans.len() - rec_start;
+            if rec_cols > max_cols {
+                max_cols = rec_cols;
+            }
         }
+    }
+
+    if !unescaped.is_empty() {
+        arena.push_str(&unescaped);
     }
 
     // Pop trailing empty records (`[""]`)
@@ -562,9 +606,10 @@ fn parse_into_arena(
 
     let (spans, row_count) = if uniform && data_records > 0 {
         let first_data = record_starts[1];
-        let mut flat = Vec::with_capacity(data_records * max_cols);
-        flat.extend_from_slice(&raw_spans[first_data..]);
-        (flat, data_records)
+        let keep = raw_spans.len() - first_data;
+        raw_spans.copy_within(first_data.., 0);
+        raw_spans.truncate(keep);
+        (raw_spans, data_records)
     } else {
         let mut flat = Vec::with_capacity(data_records * max_cols);
         let mut rows_kept = 0usize;
@@ -858,6 +903,8 @@ impl CsvSheet {
 
         // Step 1: Compute filtered indices (with incremental prefix narrowing while typing)
         if norm_q.is_empty() {
+            // Reclaim search haystack memory immediately when filter clears
+            self.haystack = None;
             self.cached_query.clear();
             self.cached_filter_rows.clear();
             self.view_rows.clear();
@@ -993,7 +1040,7 @@ impl CsvSheet {
         file_path: Option<String>,
     ) -> Self {
         let parsed = parse_into_arena(
-            &raw_text,
+            raw_text,
             parse_explicit_delimiter(explicit_delimiter.as_deref()),
             file_path.as_deref(),
         );
@@ -1031,6 +1078,13 @@ impl CsvSheet {
         let raw_text = std::fs::read_to_string(&file_path)
             .map_err(|err| format!("Failed to read CSV file `{file_path}`: {err}"))?;
         Ok(Self::new(raw_text, None, Some(file_path)))
+    }
+
+    /// Reads and parses a CSV/TSV file asynchronously on a background OS thread (0 ms UI stall on large CSVs).
+    pub async fn from_file_async(file_path: String) -> Result<Self, String> {
+        blocking(move || Self::from_file(file_path))
+            .await
+            .map_err(|err| format!("Background CSV load failed: {err}"))?
     }
 
     /// Active delimiter string (`","`, `"\t"`, or `";"`).
@@ -1346,7 +1400,7 @@ impl CsvNative {
         file_path: Option<String>,
     ) -> NativeCsvDocument {
         let parsed = parse_into_arena(
-            &raw_text,
+            raw_text,
             parse_explicit_delimiter(explicit_delimiter.as_deref()),
             file_path.as_deref(),
         );

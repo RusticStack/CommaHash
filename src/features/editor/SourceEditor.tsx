@@ -5,6 +5,7 @@ import { saveImageAsset } from "../../lib/vaultFs";
 import {
   refreshVault,
   tabContent,
+  tabIds,
   tabKind,
   tabPath,
   tabTitle,
@@ -38,25 +39,37 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
   const imageDialogOpen = signal(false);
   const linkDialogOpen = signal(false);
 
+  const initialId = props.active && props.tabId ? props.tabId : null;
+  const cachedValue = signal(initialId ? tabContent(initialId) : "");
+  const cachedLanguage = signal<"csv" | "markdown">(
+    initialId && tabKind(initialId) === "csv" ? "csv" : "markdown",
+  );
+  let cachedTabId: string | null = initialId;
+
   keymap.bind("mod+f", () => {
     if (props.active) showSearch.set(true);
   });
 
-  // Reset search bar cleanly when switching away or changing tabs
+  // Sync Editor buffer ONLY while active (preserving buffer on hide eliminates 1,900+ ops on Ctrl+E round-trips)
   effect(() => {
-    const _id = props.tabId;
-    if (!props.active) {
+    const id = props.tabId;
+    if (props.active && id) {
+      cachedTabId = id;
+      cachedValue.set(tabContent(id));
+      cachedLanguage.set(tabKind(id) === "csv" ? "csv" : "markdown");
+    } else {
       showSearch.set(false);
       searchQuery.set("");
+      if (cachedTabId && !tabIds().includes(cachedTabId)) {
+        cachedTabId = null;
+        cachedValue.set("");
+      }
     }
-    void _id;
   });
 
   const currentKind = () => (props.tabId ? tabKind(props.tabId) : "markdown");
   const currentTitle = () => (props.tabId ? tabTitle(props.tabId) : "");
   const currentPath = () => (props.tabId ? tabPath(props.tabId) : null);
-  const currentValue = () => (props.active && props.tabId ? tabContent(props.tabId) : "");
-  const language = () => (currentKind() === "csv" ? "csv" : "markdown");
 
   const insertSnippet = (snippet: string) => {
     editorRef?.insert(snippet);
@@ -209,8 +222,8 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
       {/* Virtualized Code / Source Editor */}
       <Editor
         ref={(r) => (editorRef = r)}
-        value={currentValue()}
-        language={language()}
+        value={cachedValue()}
+        language={cachedLanguage()}
         softWrap={softWrap()}
         lineNumbers
         folding
@@ -242,20 +255,24 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
         class="flex-1 min-h-0"
       />
 
-      <InsertImageDialog
-        open={imageDialogOpen()}
-        onOpenChange={imageDialogOpen.set}
-        onInsert={(img) => {
-          const alt = img.width ? `${img.alt}|${img.width}` : img.alt;
-          insertSnippet(`![${alt}](${img.src})`);
-        }}
-      />
+      <If when={imageDialogOpen()}>
+        <InsertImageDialog
+          open={imageDialogOpen()}
+          onOpenChange={imageDialogOpen.set}
+          onInsert={(img) => {
+            const alt = img.width ? `${img.alt}|${img.width}` : img.alt;
+            insertSnippet(`![${alt}](${img.src})`);
+          }}
+        />
+      </If>
 
-      <InsertLinkDialog
-        open={linkDialogOpen()}
-        onOpenChange={linkDialogOpen.set}
-        onInsert={(link) => insertSnippet(`[${link.label ?? link.href}](${link.href})`)}
-      />
+      <If when={linkDialogOpen()}>
+        <InsertLinkDialog
+          open={linkDialogOpen()}
+          onOpenChange={linkDialogOpen.set}
+          onInsert={(link) => insertSnippet(`[${link.label ?? link.href}](${link.href})`)}
+        />
+      </If>
     </View>
   );
 }

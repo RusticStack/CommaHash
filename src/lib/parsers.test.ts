@@ -1,8 +1,10 @@
 import { expect, test } from "nsh/test";
 import path from "path";
 import { generateDocxBytes } from "../features/export/docxExporter";
+import { preparePngForPdfAsync } from "../features/export/imageBytes";
 import { generatePdfBytes } from "../features/export/pdfExporter";
 import {
+  CsvSheet,
   filterAndSortCsvIndices,
   filterAndSortCsvRows,
   parseCsv,
@@ -19,6 +21,7 @@ import {
   splitMarkdownIntoReadingChunks,
   toggleTaskInMarkdown,
 } from "./obsidian";
+import { scanVaultDirectory } from "./vaultFs";
 
 test("CSV parser handles quotes, numeric detection, sorting, filtering, and round-trip serialization", () => {
   const raw = 'Name,Amount,Note\n"Alpha, Inc.",1200,"Line 1\nLine 2"\nBeta,450,Simple\nGamma,2800,"Quoted ""ok"""\n';
@@ -268,4 +271,31 @@ test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markd
   expect(chunks[0].taskOffset).toBe(0);
   expect(chunks[1].hasFrontmatter).toBe(false);
   expect(chunks[1].taskOffset).toBe(1);
+});
+
+test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work end-to-end", async () => {
+  const sampleVault = path.resolve("sample-vault");
+  const scan = await scanVaultDirectory(sampleVault);
+  expect(scan.allFiles.length).toBeGreaterThanOrEqual(4);
+  expect(scan.nodes[0].isDirectory).toBe(true);
+  expect(scan.noteIndex.has("welcome")).toBe(true);
+  expect(scan.assetIndex.has("architecture-overview.png")).toBe(true);
+
+  const csvPath = path.join(sampleVault, "Quarterly Metrics.csv");
+  const sheet = await CsvSheet.fromFileAsync(csvPath);
+  try {
+    expect(sheet.rowCount).toBe(22);
+    expect(sheet.colCount).toBe(8);
+    expect(sheet.queryView("Europe", 3, false)).toBe(6);
+    expect(sheet.queryView("", -1, true)).toBe(22);
+  } finally {
+    sheet.dispose();
+  }
+
+  const fs = await import("fs/promises");
+  const pngBytes = await fs.readFile(path.join(sampleVault, "assets", "architecture-overview.png"));
+  const prepared = await preparePngForPdfAsync(pngBytes);
+  expect(prepared).not.toBeNull();
+  expect(prepared!.width).toBeGreaterThan(0);
+  expect(prepared!.height).toBeGreaterThan(0);
 });

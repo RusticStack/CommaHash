@@ -150,6 +150,7 @@ const _selectedTreeId = signal<string | null>(null);
 const _vaultFilter = signal("");
 const _vaultLoading = signal(false);
 const _vaultError = signal<string | null>(null);
+const _workspaceReady = signal(false);
 
 const tabRuntimes = new Map<string, TabRuntime>();
 const _tabIds = signal<string[]>([]);
@@ -352,6 +353,7 @@ export const selectedTreeId = () => _selectedTreeId();
 export const vaultFilter = () => _vaultFilter();
 export const vaultLoading = () => _vaultLoading();
 export const vaultError = () => _vaultError();
+export const workspaceReady = () => _workspaceReady();
 
 export const tabIds = () => _tabIds();
 export const activeTabId = () => _activeTabId();
@@ -456,7 +458,7 @@ async function persistRecent(entries: RecentFileEntry[]): Promise<void> {
   }
 }
 
-function recordRecentFile(filePath: string, kind: DocumentKind): void {
+function buildNextRecent(filePath: string, kind: DocumentKind): RecentFileEntry[] {
   const entry: RecentFileEntry = {
     path: filePath,
     name: getFileName(filePath),
@@ -464,7 +466,11 @@ function recordRecentFile(filePath: string, kind: DocumentKind): void {
     openedAt: Date.now(),
   };
   const lower = filePath.toLowerCase();
-  const next = [entry, ..._recentFiles().filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
+  return [entry, ..._recentFiles().filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
+}
+
+function recordRecentFile(filePath: string, kind: DocumentKind): void {
+  const next = buildNextRecent(filePath, kind);
   _recentFiles.set(next);
   void persistRecent(next);
 }
@@ -525,8 +531,9 @@ export async function openVaultFolder(
   options?: { autoOpenFirst?: boolean },
 ): Promise<void> {
   const normalized = path.resolve(folderPath);
-  _vaultLoading.set(true);
-  _vaultError.set(null);
+  // Delay showing the scanning spinner by 120 ms so fast native Rust scans never flash a throwaway Spinner commit.
+  const spinnerTimer = setTimeout(() => _vaultLoading.set(true), 120);
+  if (_vaultError() !== null) _vaultError.set(null);
 
   try {
     const st = await fs.stat(normalized);
@@ -534,6 +541,55 @@ export async function openVaultFolder(
       throw new Error("The selected path is not a folder.");
     }
     const scan = await scanVaultDirectory(normalized);
+
+    // Pre-load the welcome document before committing so vault tree + first tab land in ONE atomic batch().
+    let initialRt: TabRuntime | null = null;
+    let nextRecent: RecentFileEntry[] | null = null;
+    if (options?.autoOpenFirst && _tabIds().length === 0 && scan.allFiles.length > 0) {
+      const welcome =
+        scan.allFiles.find((f) => f.name.toLowerCase() === "welcome.md") ??
+        scan.allFiles.find((f) => f.kind === "markdown") ??
+        scan.allFiles[0];
+      if (welcome) {
+        try {
+          const docPath = path.resolve(welcome.path);
+          const docKind = classifyDocument(docPath) ?? "markdown";
+          if (docKind === "csv") {
+            const sheet = await CsvSheet.fromFileAsync(docPath);
+            initialRt = createTabRuntime({
+              id: docPath,
+              path: docPath,
+              title: getFileName(docPath),
+              kind: docKind,
+              content: "",
+              savedContent: "",
+              viewMode: "table",
+              lastSavedAt: Date.now(),
+              csvSheet: sheet,
+              csvContentMaterialized: false,
+            });
+          } else {
+            const content = await fs.readFile(docPath, "utf8");
+            initialRt = createTabRuntime({
+              id: docPath,
+              path: docPath,
+              title: getFileName(docPath),
+              kind: docKind,
+              content,
+              savedContent: content,
+              viewMode: "live",
+              lastSavedAt: Date.now(),
+            });
+          }
+          tabRuntimes.set(initialRt.id, initialRt);
+          nextRecent = buildNextRecent(docPath, docKind);
+        } catch {
+          initialRt = null;
+        }
+      }
+    }
+
+    clearTimeout(spinnerTimer);
     batch(() => {
       _vaultRoot.set(scan.rootPath);
       _vaultNodes.set(scan.nodes);
@@ -541,22 +597,25 @@ export async function openVaultFolder(
       _vaultAssetIndex.set(scan.assetIndex);
       _vaultAllFiles.set(scan.allFiles);
       _expandedFolders.set(scan.nodes.filter((n) => n.isDirectory).map((n) => n.id));
-      _vaultLoading.set(false);
+      if (_vaultLoading()) _vaultLoading.set(false);
+      if (initialRt) {
+        _tabIds.set([initialRt.id]);
+        _activeTabId.set(initialRt.id);
+        _selectedTreeId.set(initialRt.path());
+        _galleryOpen.set(false);
+        if (nextRecent) _recentFiles.set(nextRecent);
+      }
+      _workspaceReady.set(true);
     });
     void Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath).catch(() => {});
-
-    if (options?.autoOpenFirst && _tabIds().length === 0 && scan.allFiles.length > 0) {
-      const welcome =
-        scan.allFiles.find((f) => f.name.toLowerCase() === "welcome.md") ??
-        scan.allFiles.find((f) => f.kind === "markdown") ??
-        scan.allFiles[0];
-      if (welcome) {
-        await openFileFromDisk(welcome.path);
-      }
-    }
+    if (nextRecent) void persistRecent(nextRecent);
   } catch (err) {
-    _vaultLoading.set(false);
-    _vaultError.set(err instanceof Error ? err.message : String(err));
+    clearTimeout(spinnerTimer);
+    batch(() => {
+      if (_vaultLoading()) _vaultLoading.set(false);
+      _vaultError.set(err instanceof Error ? err.message : String(err));
+      _workspaceReady.set(true);
+    });
     showToast("Could not open folder", {
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
@@ -614,8 +673,8 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
   try {
     let rt: TabRuntime;
     if (kind === "csv") {
-      // Load CSV straight into Rust's flat UTF-8 arena without allocating the multi-MB string in QuickJS
-      const sheet = CsvSheet.fromFile(normalized);
+      // Load & parse CSV off the UI thread straight into Rust's zero-copy flat UTF-8 arena
+      const sheet = await CsvSheet.fromFileAsync(normalized);
       rt = createTabRuntime({
         id: normalized,
         path: normalized,
@@ -642,13 +701,15 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
       });
     }
     tabRuntimes.set(rt.id, rt);
+    const nextRecent = buildNextRecent(normalized, kind);
     batch(() => {
       _tabIds.update((list) => [...list, rt.id]);
       _activeTabId.set(rt.id);
       _selectedTreeId.set(normalized);
       _galleryOpen.set(false);
+      _recentFiles.set(nextRecent);
     });
-    recordRecentFile(normalized, kind);
+    void persistRecent(nextRecent);
     return snapshotTab(rt);
   } catch (err) {
     showToast("Could not open file", {

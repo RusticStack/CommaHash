@@ -251,7 +251,8 @@ export function NewFileDialog() {
 /** Rename File dialog triggered from the vault context menu. */
 export function RenameFileDialog() {
   const target = () => renameTargetPath();
-  const nameDraft = signal("");
+  const initialTarget = target();
+  const nameDraft = signal(initialTarget ? path.basename(initialTarget) : "");
   const tried = signal(false);
 
   effect(() => {

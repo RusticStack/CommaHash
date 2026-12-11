@@ -1,13 +1,12 @@
+import { VaultNative } from "commahash-native";
 import fs from "fs/promises";
 import { platform } from "nsh";
 import os from "os";
 import path from "path";
 import process from "process";
 import {
-  classifyDocument,
   extFromImageMime,
   getBaseNameWithoutExt,
-  isImageFile,
   isSupportedDocument,
   relativeMarkdownPath,
   type DocumentKind,
@@ -33,112 +32,61 @@ export interface VaultScanResult {
   allFiles: { path: string; name: string; relativePath: string; kind: DocumentKind }[];
 }
 
-const IGNORED_DIRS = new Set([
-  ".git",
-  ".nsh",
-  "node_modules",
-  "target",
-  ".obsidian",
-  ".vscode",
-  "dist",
-  "build",
-]);
-
-const NAME_COLLATOR =
-  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
-    ? new Intl.Collator(undefined, { sensitivity: "base" })
-    : null;
-
-function compareNames(a: string, b: string): number {
-  return NAME_COLLATOR ? NAME_COLLATOR.compare(a, b) : a.toLowerCase().localeCompare(b.toLowerCase());
-}
-
-/** Scans a vault folder recursively in parallel for supported Markdown/MDX/CSV documents and image assets. */
+/** Scans a vault folder recursively off the UI thread in native Rust for Markdown/MDX/CSV documents and image assets. */
 export async function scanVaultDirectory(rootPath: string): Promise<VaultScanResult> {
+  const native = await VaultNative.scanDirectory(rootPath);
   const noteIndex = new Map<string, string>();
   const assetIndex = new Map<string, string>();
-  const allFiles: VaultScanResult["allFiles"] = [];
 
-  async function walk(dirPath: string, relPrefix: string, depth: number): Promise<VaultNode[]> {
-    if (depth > 8) return [];
-    let entries;
-    try {
-      entries = await fs.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      return [];
-    }
+  const flatNodes = native.nodes;
+  const built = new Array<VaultNode>(flatNodes.length);
+  const roots: VaultNode[] = [];
 
-    const subDirTasks: Promise<VaultNode | null>[] = [];
-    const files: VaultNode[] = [];
-
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      const name = entry.name;
-      if (name.charCodeAt(0) === 46 && name !== ".md") continue;
-      const fullPath = path.join(dirPath, name);
-      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
-
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(name)) continue;
-        subDirTasks.push(
-          walk(fullPath, relPath, depth + 1).then((children) =>
-            children.length > 0
-              ? {
-                  id: fullPath,
-                  name,
-                  path: fullPath,
-                  isDirectory: true,
-                  children,
-                }
-              : null,
-          ),
-        );
-      } else if (isImageFile(fullPath)) {
-        assetIndex.set(name.toLowerCase(), fullPath);
-        assetIndex.set(relPath.toLowerCase(), fullPath);
-      } else if (isSupportedDocument(fullPath)) {
-        const kind = classifyDocument(fullPath)!;
-        const baseNoExt = getBaseNameWithoutExt(fullPath).toLowerCase();
-        noteIndex.set(name.toLowerCase(), fullPath);
-        if (!noteIndex.has(baseNoExt)) {
-          noteIndex.set(baseNoExt, fullPath);
-        }
-        noteIndex.set(relPath.toLowerCase(), fullPath);
-        allFiles.push({ path: fullPath, name, relativePath: relPath, kind });
-        files.push({
-          id: fullPath,
-          name,
-          path: fullPath,
+  for (let i = 0; i < flatNodes.length; i++) {
+    const n = flatNodes[i];
+    const node: VaultNode = n.isDirectory
+      ? { id: n.id, name: n.name, path: n.path, isDirectory: true, children: [] }
+      : {
+          id: n.id,
+          name: n.name,
+          path: n.path,
           isDirectory: false,
-          kind,
-        });
-      }
+          kind: (n.kind as DocumentKind | null) ?? "markdown",
+        };
+    built[i] = node;
+    if (n.parentIdx < 0) {
+      roots.push(node);
+    } else {
+      built[n.parentIdx].children!.push(node);
     }
-
-    const resolvedDirs = subDirTasks.length > 0 ? await Promise.all(subDirTasks) : [];
-    const dirs: VaultNode[] = [];
-    for (let i = 0; i < resolvedDirs.length; i++) {
-      const d = resolvedDirs[i];
-      if (d) dirs.push(d);
-    }
-
-    dirs.sort((a, b) => compareNames(a.name, b.name));
-    files.sort((a, b) => compareNames(a.name, b.name));
-    return dirs.length === 0 ? files : files.length === 0 ? dirs : [...dirs, ...files];
   }
 
-  const nodes = await walk(rootPath, "", 0);
-  return { rootPath, nodes, noteIndex, assetIndex, allFiles };
+  const allFiles: VaultScanResult["allFiles"] = new Array(native.allFiles.length);
+  for (let i = 0; i < native.allFiles.length; i++) {
+    const f = native.allFiles[i];
+    const kind = f.kind as DocumentKind;
+    allFiles[i] = { path: f.path, name: f.name, relativePath: f.relativePath, kind };
+    const baseNoExt = getBaseNameWithoutExt(f.path).toLowerCase();
+    noteIndex.set(f.name.toLowerCase(), f.path);
+    if (!noteIndex.has(baseNoExt)) {
+      noteIndex.set(baseNoExt, f.path);
+    }
+    noteIndex.set(f.relativePath.toLowerCase(), f.path);
+  }
+
+  for (let i = 0; i < native.assets.length; i++) {
+    const a = native.assets[i];
+    assetIndex.set(a.name.toLowerCase(), a.path);
+    assetIndex.set(a.relativePath.toLowerCase(), a.path);
+  }
+
+  return { rootPath: native.rootPath, nodes: roots, noteIndex, assetIndex, allFiles };
 }
 
-/** Lists immediate subdirectories of a directory for the in-app Folder Browser dialog. */
+/** Lists immediate subdirectories of a directory on a background OS thread for the Folder Browser dialog. */
 export async function listSubdirectories(dirPath: string): Promise<{ name: string; path: string }[]> {
   try {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isDirectory() && e.name.charCodeAt(0) !== 46 && !IGNORED_DIRS.has(e.name))
-      .map((e) => ({ name: e.name, path: path.join(dirPath, e.name) }))
-      .sort((a, b) => compareNames(a.name, b.name));
+    return await VaultNative.listSubdirectories(dirPath);
   } catch {
     return [];
   }

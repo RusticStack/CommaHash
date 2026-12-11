@@ -1015,7 +1015,19 @@ fn empty_block(kind: &str) -> NativeExportBlock {
     }
 }
 
-fn parse_markdown_blocks_internal(
+pub(crate) fn callout_tone(raw_type: &str) -> &'static str {
+    match raw_type.trim().to_ascii_lowercase().as_str() {
+        "abstract" | "summary" | "tldr" | "tip" | "hint" | "important" => "tip",
+        "success" | "check" | "done" => "success",
+        "question" | "help" | "faq" | "warning" | "caution" | "attention" => "warning",
+        "failure" | "fail" | "missing" | "danger" | "error" | "bug" => "danger",
+        "example" => "example",
+        "quote" | "cite" => "quote",
+        _ => "info",
+    }
+}
+
+pub(crate) fn parse_markdown_blocks_internal(
     source: &str,
     include_frontmatter: bool,
     parse_inline: bool,

@@ -2,6 +2,46 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.4.0] — 2026-12-11
+
+### Zero-Copy 1 GB/s Native CSV, Native Markdown Export/PNG/Vault Engines & Startup/UI Overhaul
+
+Pushes CommaHash's zero-`unsafe` Rust engine (`ext/commahash-native`) and NSH UI shell into a new tier: zero-copy CSV arena parsing crossing **1.0 GB/s**, background OS-thread CSV & vault loading (`0 ms` UI stalls), native Rust Markdown DOCX/PDF/PNG export pipelines, warm-cached `Ctrl+E` Source toggles, lazy modal mounting, and single-batch startup — zero removed features, identical UI and UX, and a further **38 KB smaller** JS bundle (`313.5 KB` dev / `174.3 KB` prod).
+
+#### Benchmark Comparison (`v1.2.0` → `v1.3.0` → `v1.4.0`)
+
+| Workload / Metric | `v1.2.0` | `v1.3.0` | **`v1.4.0`** | **Gain vs `v1.2.0` / `v1.3.0`** |
+| --- | ---: | ---: | ---: | ---: |
+| **Windows Exe:** warm launch to window | 299 ms | 367 ms | **`222 ms`** | **1.65× faster vs v1.3** |
+| **Windows Exe:** private RAM / boot CPU | 91.6 MB WS | 117.2 MB / 375 ms | **`83.4 MB / 281 ms`** | **−28.9% RAM / −25% CPU** |
+| **Windows Exe:** idle CPU (3 s settled) | 0.000% | 0.000% | **`0.000%` (`0 ms`)** | **Zero idle wakeups** |
+| **UI Trace:** Frame 1 initial commit | 13.4 ms | 670 ops / 130 nodes | **`416 ops / 76 nodes` (`10.1 ms`)** | **−38% ops / −41.5% nodes** |
+| **UI Trace:** `Ctrl+E` Live ↔ Source round-trip | ~22 ms | 64.1 ms (2,841 mounts) | **`18.9 ms` (`7 ops`/dir)** | **3.4× faster vs v1.3** |
+| **UI Trace:** UI Gallery close | full remount | 49.8 ms (872 ops) | **`7.1 ms` (`163 ops`)** | **7.0× faster / 5.3× fewer ops** |
+| **UI Trace:** CSV → A4 Preview (22×8) | ~16 ms | 16.2 ms (+404 nodes) | **`9.2 ms` (`+220 nodes`)** | **1.75× faster / −45.5% nodes** |
+| **Bundle Size:** JS (`nsh build` / production) | 380.4 KB | 351.2 KB | **`313.5 KB` (`174.3 KB` prod)** | **−17.6% vs v1.2** |
+| **CSV 10k rows:** arena parse (`--release`) | ~38 ms | 2.47 ms | **`1.10 ms`** | **35× vs v1.2 / 2.25× vs v1.3** |
+| **CSV 25k rows (2.65 MB):** arena parse | 115 ms | 6.17 ms | **`2.69 ms`** | **43× vs v1.2 / 2.3× vs v1.3** |
+| **CSV 50k rows (5.34 MB):** arena parse | 186 ms | 11.20 ms | **`5.65 ms`** | **33× vs v1.2 / 2.0× vs v1.3** |
+| **CSV 100k rows (10.71 MB):** arena parse | ~380 ms | 22.92 ms | **`10.66 ms` (`1.005 GB/s`)** | **36× vs v1.2 / 2.15× vs v1.3** |
+| **CSV 10k rows:** numeric sort (`cold` / `cached`) | 14 ms | 2.45 / 0.72 ms | **`0.76 / 0.28 ms`** | **18×–50× vs v1.2** |
+| **CSV 10k rows:** text sort (`Customer asc`) | ~60 ms | 0.50 ms | **`0.31 ms`** | **192× vs v1.2** |
+| **CSV 50k rows:** 6-keystroke filter / `windowRows(0, 260)` | 137 ms / — | 9.64 / 0.44 ms | **`7.60 / 0.21 ms`** | **18× vs v1.2 / 0 off-screen allocs** |
+| **CSV 1,500×12:** PDF streams / DOCX XML | 111 / 94 ms | 6.53 / 4.61 ms | **`3.21 / 3.29 ms`** | **35× / 29× vs v1.2** |
+| **Markdown 75 KB:** DOCX XML / PDF streams | 13 / 30 ms | ~13 / ~30 ms (JS) | **`0.91 / 2.73 ms`** | **14.3× / 11.0× faster** |
+| **Markdown 232 KB:** DOCX XML / PDF streams | ~45 / ~95 ms | ~45 / ~95 ms (JS) | **`3.13 / 6.38 ms`** | **~14×–15× faster** |
+| **Live App Export (`Welcome.md` + PNG):** PDF / DOCX | ~22 / ~92 ms | 21.8 / 92.0 ms | **`7.8 / 2.0 ms`** | **2.8× / 45× faster live** |
+| **PNG 1200×800 RGBA:** decode & Paeth unfilter | JS loops | JS loops | **`15.66 ms` (Rust)** | **Native `flate2` + `as_chunks`** |
+| **Vault Scan (400 nested files, 20 dirs):** | 8.0 ms (JS) | 8.0 ms (JS) | **`1.23 ms` (off-thread)** | **6.5× faster / 0 ms UI stall** |
+
+#### What's New in `v1.4.0`
+- **Zero-copy 1 GB/s CSV arena, async off-thread file loading & automatic haystack reclamation (`ext/commahash-native/src/csv.rs`, `src/store.ts`):** Unquoted and simple quoted cells now borrow slices directly inside the owned UTF-8 input string without copying, uniform-width rows reuse `raw_spans` in-place via `copy_within` (eliminating a second multi-MB allocation), and unquoted scanning uses LLVM-vectorized byte scanning (`10.66 ms` for 10.71 MB / 100k rows). Added `CsvSheet.fromFileAsync` via `blocking(...)` so opening large CSVs never stalls the UI thread, and automatically drops the lowercase search haystack when the filter clears.
+- **Native Rust Markdown DOCX/PDF export & PNG decoder (`ext/commahash-native/src/export.rs`, `docxExporter.ts`, `pdfExporter.ts`, `imageBytes.ts`):** Added `ExportNative` (`extractMarkdownImageRefs`, `renderMarkdownDocxXml`, `renderMarkdownPdfStreams`, `preparePngForPdf`) powered by `flate2` + bounds-check-free `as_chunks` Paeth/Sub/Up/Average PNG unfiltering and zero-copy Predictor 15 passthrough. Eliminated ~1,040 lines of JS export/PNG code and zero QuickJS block-AST marshaling during export.
+- **Native off-thread Vault scanner (`ext/commahash-native/src/vault.rs`, `src/lib/vaultFs.ts`):** Added `VaultNative.scanDirectory` and `VaultNative.listSubdirectories` running recursive `std::fs::read_dir` walks on a background OS thread (`1.23 ms` for 400 nested files).
+- **Zero-wipe `Ctrl+E` Source Editor, lazy modal mounting, persistent workspace behind Gallery, flat CSV A4 cells & single-batch startup (`App.tsx`, `SourceEditor.tsx`, `MarkdownLiveEditor.tsx`, `A4Preview.tsx`, `VaultSidebar.tsx`, `DocumentWorkspace.tsx`, `store.ts`):** Fixed `SourceEditor` wiping `<Editor value="">` on hide (cutting `Ctrl+E` round-trips 3.4×), gated all 7 closed modals behind `<If>`, preserved the main workspace via `display: "none"` while viewing the UI Gallery (7.0× faster close), removed redundant per-cell `<View>` wrappers in CSV A4 Preview (−45.5% nodes), and coalesced initial vault scan + welcome tab open into one atomic `batch()` with a 120 ms deferred spinner threshold.
+
+---
+
 ## [v1.3.0] — 2026-12-10
 
 ### Native Rust Engine (`ext/commahash-native`)

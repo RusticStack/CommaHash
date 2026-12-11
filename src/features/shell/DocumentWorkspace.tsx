@@ -12,6 +12,7 @@ import {
   tabDirty,
   tabKind,
   tabViewMode,
+  workspaceReady,
   type DocumentViewMode,
 } from "../../store";
 import {
@@ -174,54 +175,59 @@ export function DocumentWorkspace() {
       <If
         when={activeTabId()}
         else={
-          <View class="flex-1 items-center justify-center bg-background p-10">
-            <EmptyState
-              icon="commaHash"
-              title="Welcome to CommaHash"
-              description="Open a Markdown note, MDX document, or CSV sheet from the sidebar — or press Ctrl+P to jump anywhere."
-              action={
-                <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    icon="filePlus"
-                    label="New document"
-                    onPress={() => setNewFileDialogOpen(true)}
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon="folderOpen"
-                    label="Open folder"
-                    onPress={() => setOpenFolderDialogOpen(true)}
-                  />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon="fileText"
-                    label="Open file"
-                    onPress={() => void pickAndOpenFiles()}
-                  />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon="command"
-                    label={keymap.label("mod+p")}
-                    onPress={() => openCommandPalette("all")}
-                  />
-                </>
-              }
-            />
-            <View class="mt-3">
-              <Button
-                variant="ghost"
-                size="xs"
-                label="Quick untitled note"
-                icon="edit"
-                onPress={() => void createNewDocument()}
+          <If
+            when={workspaceReady()}
+            else={<View class="flex-1 bg-background" />}
+          >
+            <View class="flex-1 items-center justify-center bg-background p-10">
+              <EmptyState
+                icon="commaHash"
+                title="Welcome to CommaHash"
+                description="Open a Markdown note, MDX document, or CSV sheet from the sidebar — or press Ctrl+P to jump anywhere."
+                action={
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon="filePlus"
+                      label="New document"
+                      onPress={() => setNewFileDialogOpen(true)}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon="folderOpen"
+                      label="Open folder"
+                      onPress={() => setOpenFolderDialogOpen(true)}
+                    />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon="fileText"
+                      label="Open file"
+                      onPress={() => void pickAndOpenFiles()}
+                    />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon="command"
+                      label={keymap.label("mod+p")}
+                      onPress={() => openCommandPalette("all")}
+                    />
+                  </>
+                }
               />
+              <View class="mt-3">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  label="Quick untitled note"
+                  icon="edit"
+                  onPress={() => void createNewDocument()}
+                />
+              </View>
             </View>
-          </View>
+          </If>
         }
       >
         {() => (

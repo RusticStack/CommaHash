@@ -279,11 +279,9 @@ export function A4Preview(props: { tabId: string }) {
                   <View class="flex-row bg-card/85 border-b border-border/50">
                     <Each of={pageHeaders()} key={(_, c) => `h-${c}`}>
                       {(hdr) => (
-                        <View class="flex-1 min-w-0 px-2.5 py-2">
-                          <Text class="truncate text-xs font-medium text-muted-foreground">
-                            {hdr()}
-                          </Text>
-                        </View>
+                        <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs font-medium text-muted-foreground">
+                          {hdr()}
+                        </Text>
                       )}
                     </Each>
                   </View>
@@ -293,11 +291,9 @@ export function A4Preview(props: { tabId: string }) {
                       <View class="flex-row border-b border-border/35 last:border-b-0 bg-paper">
                         <Each of={row()} key={(_, c) => `c-${c}`}>
                           {(cell) => (
-                            <View class="flex-1 min-w-0 px-2.5 py-2">
-                              <Text class="truncate text-xs tabular-nums text-paper-foreground">
-                                {cell()}
-                              </Text>
-                            </View>
+                            <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs tabular-nums text-paper-foreground">
+                              {cell()}
+                            </Text>
                           )}
                         </Each>
                       </View>
