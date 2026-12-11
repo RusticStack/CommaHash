@@ -125,12 +125,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
             nsh_arch: arm64
             rust_target: ""
             target_dir: target/runner
-          - os: macos-14
+          - os: macos-15
             arch: x64
             nsh_arch: x86_64
             rust_target: x86_64-apple-darwin
