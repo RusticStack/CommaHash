@@ -610,6 +610,15 @@ export async function initializeWorkspace(): Promise<void> {
   ]);
 
   if (launchFiles.length > 0) {
+    let releaseLaunch: () => void = () => {};
+    const launchDone = new Promise<void>((resolve) => {
+      releaseLaunch = resolve;
+    });
+    for (const filePath of launchFiles) launchCommits.set(path.resolve(filePath).toLowerCase(), launchDone);
+    const finishLaunch = () => {
+      for (const filePath of launchFiles) launchCommits.delete(path.resolve(filePath).toLowerCase());
+      releaseLaunch();
+    };
     // Priority #0: load double-clicked document(s) immediately off-thread in parallel with Storage
     const loadedResults = await Promise.allSettled(
       launchFiles.map((filePath) => loadTabRuntimeFromDisk(filePath)),
@@ -663,11 +672,13 @@ export async function initializeWorkspace(): Promise<void> {
         _workspaceReady.set(true);
       });
 
+      finishLaunch();
       void persistRecent(nextRecent);
       // Populate sidebar tree asynchronously in the background after document is already interactive
       void openVaultFolder(primaryDir, { autoOpenFirst: false });
       return;
     }
+    finishLaunch();
   }
 
   const [savedTheme, savedAuto, savedRecent, storedVault] = await prefsPromise;
@@ -806,9 +817,14 @@ export function setVaultFilter(q: string): void {
 
 /* ── Document Tab Actions ── */
 
+/** Cold-launch documents still being committed; later `openFiles` / second-instance events wait on these instead of opening duplicate tabs. */
+const launchCommits = new Map<string, Promise<void>>();
+
 export async function openFileFromDisk(filePath: string): Promise<DocumentTab | null> {
   const normalized = path.resolve(filePath);
   const lower = normalized.toLowerCase();
+  const pendingLaunch = launchCommits.get(lower);
+  if (pendingLaunch) await pendingLaunch;
   const ids = _tabIds();
   for (let i = 0; i < ids.length; i++) {
     const rt = tabRuntimes.get(ids[i]);

@@ -3,7 +3,7 @@ import {
   type NativeDefaultAppsStatus,
   type NativeFileFormatStatus,
 } from "commahash-native";
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, effect, Image, signal, Text, View } from "nsh";
 import { defaultAppsDialogOpen, setDefaultAppsDialogOpen } from "../../store";
 import {
   Badge,
@@ -15,6 +15,28 @@ import {
   Spinner,
   Surface,
 } from "../../ui";
+
+const FORMAT_PREVIEW_URIS: Record<"markdown" | "csv", string> = {
+  markdown: `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+      '<path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="#f4f8ff" stroke="#b9ccef" stroke-width="1"/>' +
+      '<path d="M14 2v4a1 1 0 0 0 1 1h4z" fill="#dbe9ff"/>' +
+      '<path d="M8.5 7.5h5M8.5 10.5h7" stroke="#5b95f9" stroke-width="1.35" stroke-linecap="round"/>' +
+      '<rect x="2" y="13.5" width="16.5" height="7" rx="2" fill="#1e5fe0"/>' +
+      '<text x="10.25" y="18.7" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="5.6" font-weight="700" fill="#ffffff">MD</text>' +
+      "</svg>",
+  )}`,
+  csv: `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+      '<path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="#f3fbf6" stroke="#b6dec5" stroke-width="1"/>' +
+      '<path d="M14 2v4a1 1 0 0 0 1 1h4z" fill="#d7f3e2"/>' +
+      '<rect x="7" y="7" width="9" height="5" rx="1" fill="#e2f5e9" stroke="#21a366" stroke-width="0.9"/>' +
+      '<path d="M7 9.5h9M10 7v5M13 7v5" stroke="#21a366" stroke-width="0.8"/>' +
+      '<rect x="2" y="13.5" width="16.5" height="7" rx="2" fill="#18844c"/>' +
+      '<text x="10.25" y="18.7" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="5.4" font-weight="700" fill="#ffffff">CSV</text>' +
+      "</svg>",
+  )}`,
+};
 
 /**
  * Calm, native modal dialog for setting CommaHash as the default OS application
@@ -244,9 +266,16 @@ export function DefaultAppsDialog() {
             </View>
 
             <Surface variant="soft" class="p-3.5 gap-2">
-              <View class="flex-row items-center gap-1.5 pb-0.5">
-                <Icon name="fileText" size="xs" tone="muted-foreground" />
-                <Text class="text-xs font-medium text-foreground">Markdown &amp; Obsidian</Text>
+              <View class="flex-row items-center justify-between gap-2 pb-0.5">
+                <View class="flex-row items-center gap-2">
+                  <Image
+                    src={FORMAT_PREVIEW_URIS.markdown}
+                    accessibilityElementsHidden
+                    style={{ width: 20, height: 20 }}
+                  />
+                  <Text class="text-xs font-medium text-foreground">Markdown &amp; Obsidian</Text>
+                </View>
+                <Text class="text-[11px] text-muted-foreground">Blue MD icon</Text>
               </View>
               <View class="gap-1.5">
                 <Each of={markdownFormats()} key={(f) => f.ext}>
@@ -256,9 +285,16 @@ export function DefaultAppsDialog() {
             </Surface>
 
             <Surface variant="soft" class="p-3.5 gap-2">
-              <View class="flex-row items-center gap-1.5 pb-0.5">
-                <Icon name="table" size="xs" tone="muted-foreground" />
-                <Text class="text-xs font-medium text-foreground">Tables &amp; Data</Text>
+              <View class="flex-row items-center justify-between gap-2 pb-0.5">
+                <View class="flex-row items-center gap-2">
+                  <Image
+                    src={FORMAT_PREVIEW_URIS.csv}
+                    accessibilityElementsHidden
+                    style={{ width: 20, height: 20 }}
+                  />
+                  <Text class="text-xs font-medium text-foreground">Tables &amp; Data</Text>
+                </View>
+                <Text class="text-[11px] text-muted-foreground">Green CSV icon</Text>
               </View>
               <View class="gap-1.5">
                 <Each of={csvFormats()} key={(f) => f.ext}>

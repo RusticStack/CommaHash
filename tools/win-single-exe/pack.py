@@ -95,7 +95,13 @@ def parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:
     return (parts[0], parts[1], parts[2], parts[3])
 
 
-def build_resource_obj(icon_path: str | None, version_str: str, tmp_dir: str) -> str | None:
+def build_resource_obj(
+    icon_path: str | None,
+    version_str: str,
+    tmp_dir: str,
+    markdown_icon_path: str | None = None,
+    csv_icon_path: str | None = None,
+) -> str | None:
     rc_exe = find_rc_exe()
     if not rc_exe:
         print("warn: rc.exe not found; skipping embedded icon/VERSIONINFO resource")
@@ -107,6 +113,14 @@ def build_resource_obj(icon_path: str | None, version_str: str, tmp_dir: str) ->
         ico_copy = os.path.join(tmp_dir, "app.ico")
         shutil.copyfile(icon_path, ico_copy)
         lines.append('1 ICON "app.ico"')
+    if markdown_icon_path and os.path.isfile(markdown_icon_path):
+        md_copy = os.path.join(tmp_dir, "icon-markdown.ico")
+        shutil.copyfile(markdown_icon_path, md_copy)
+        lines.append('2 ICON "icon-markdown.ico"')
+    if csv_icon_path and os.path.isfile(csv_icon_path):
+        csv_copy = os.path.join(tmp_dir, "icon-csv.ico")
+        shutil.copyfile(csv_icon_path, csv_copy)
+        lines.append('3 ICON "icon-csv.ico"')
 
     lines.extend(
         [
@@ -151,14 +165,20 @@ def main() -> int:
     parser.add_argument("--app-dir", required=True, help="Path to NSH packaged CommaHash directory")
     parser.add_argument("--out", required=True, help="Destination path for standalone .exe")
     parser.add_argument("--icon", default=None, help="Optional path to .ico file")
+    parser.add_argument("--markdown-icon", default=None, help="Optional path to Markdown .ico file")
+    parser.add_argument("--csv-icon", default=None, help="Optional path to CSV .ico file")
     parser.add_argument("--version", default="1.0.0", help="App version string")
     parser.add_argument("--no-compress", action="store_true", help="Store payload uncompressed")
     args = parser.parse_args()
 
     app_dir = os.path.abspath(args.app_dir)
     out_path = os.path.abspath(args.out)
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     icon_path = args.icon or os.path.join(app_dir, "nsh", "icon.ico")
-    launcher_rs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.rs")
+    markdown_icon_path = args.markdown_icon or os.path.join(repo_root, "assets", "icon-markdown.ico")
+    csv_icon_path = args.csv_icon or os.path.join(repo_root, "assets", "icon-csv.ico")
+    launcher_rs = os.path.join(script_dir, "launcher.rs")
 
     if not os.path.isdir(app_dir):
         print(f"error: app directory not found: {app_dir}", file=sys.stderr)
@@ -187,7 +207,13 @@ def main() -> int:
     )
 
     with tempfile.TemporaryDirectory(prefix="commahash-win-exe-") as tmp_dir:
-        res_file = build_resource_obj(icon_path, args.version, tmp_dir)
+        res_file = build_resource_obj(
+            icon_path,
+            args.version,
+            tmp_dir,
+            markdown_icon_path=markdown_icon_path,
+            csv_icon_path=csv_icon_path,
+        )
         stub_exe = os.path.join(tmp_dir, "stub.exe")
 
         cmd = [

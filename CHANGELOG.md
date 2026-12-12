@@ -2,6 +2,21 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.5.1] — 2026-12-11
+
+### Distinct Explorer File-Type Icons (Blue Markdown & Excel-Green CSV)
+
+Adds dedicated, high-contrast per-format file icons so Markdown and CSV documents are unmistakably distinct at every zoom size (`16×16` through `256×256`) in Windows Explorer:
+
+- **Markdown & Obsidian Icon (`assets/icon-markdown.ico`, `.png`):** Cool-white document sheet with CommaHash Royal Blue `#` glyph, prose lines, and a crisp Royal Blue `MD` ribbon badge (`CommaHash.Markdown`).
+- **CSV / TSV Icon (`assets/icon-csv.ico`, `.png`):** Matching document sheet with an Excel-style emerald green 3×4 data grid and Excel-green `CSV` ribbon badge (`CommaHash.CSV`).
+- **Windows File Association & Packaging Integration (`ext/commahash-native/src/system.rs`, `tools/win-single-exe/pack.py`, `src/features/shell/DefaultAppsDialog.tsx`):**
+  - Embeds both multi-size `.ico` archives safely in `commahash-native` and writes them to `%LOCALAPPDATA%\CommaHash\icons\` when registering defaults, assigning distinct `DefaultIcon` keys to `CommaHash.Markdown` and `CommaHash.CSV` while keeping CommaHash's main squircle app icon for `Applications\CommaHash.exe`.
+  - Embeds all three icon resources (`1` app, `2` Markdown, `3` CSV) in the single-file portable `CommaHash.exe` PE resource table and displays miniature Blue `MD` and Green `CSV` previews inside **Default File Associations**.
+- **Cold-Launch Duplicate-Tab Guard (`src/store.ts`):** Synchronizes concurrent `openFiles` / second-instance events with cold-launch document commits so double-clicked or multi-argument launches never open duplicate tabs.
+
+---
+
 ## [v1.5.0] — 2026-12-11
 
 ### Native Multi-Core PDF/DOCX Writers, Zero-Haystack Parallel CSV & Cached `MarkdownDoc` Arena

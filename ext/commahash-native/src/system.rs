@@ -2,8 +2,9 @@
 //!
 //! Uses only safe Rust (`unsafe_code = "forbid"`):
 //! - **Windows:** Per-user `HKCU\Software\Classes` + `HKCU\Software\CommaHash\Capabilities` +
-//!   `HKCU\Software\RegisteredApplications` via `reg.exe` (with `CREATE_NO_WINDOW` so zero
-//!   console flashes) and official `ms-settings:defaultapps?registeredAppUser=CommaHash` deep link.
+//!   `HKCU\Software\RegisteredApplications` in-process via `winreg` (with distinct embedded
+//!   Markdown Blue and CSV Excel-Green `.ico` format icons written to `%LOCALAPPDATA%\CommaHash\icons`)
+//!   and official `ms-settings:defaultapps?registeredAppUser=CommaHash` deep link.
 //! - **Linux:** `~/.local/share/applications/dev.commahash.desktop.desktop` + `xdg-mime default`.
 //! - **macOS:** LaunchServices registration (`lsregister`) + LaunchServices preference inspection.
 
@@ -207,7 +208,7 @@ fn collect_launch_file_args() -> Vec<String> {
 #[cfg(target_os = "windows")]
 mod os_impl {
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_NONE};
@@ -219,6 +220,59 @@ mod os_impl {
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ICON_MARKDOWN_ICO: &[u8] = include_bytes!("../../../assets/icon-markdown.ico");
+    const ICON_CSV_ICO: &[u8] = include_bytes!("../../../assets/icon-csv.ico");
+
+    fn format_icons_dir() -> Option<PathBuf> {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return Some(PathBuf::from(local).join("CommaHash").join("icons"));
+        }
+        let profile = std::env::var("USERPROFILE").ok()?;
+        if profile.trim().is_empty() {
+            return None;
+        }
+        Some(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("CommaHash")
+                .join("icons"),
+        )
+    }
+
+    fn write_icon_if_changed(path: &Path, bytes: &[u8]) -> bool {
+        if let Ok(existing) = std::fs::read(path)
+            && existing == bytes
+        {
+            return true;
+        }
+        std::fs::write(path, bytes).is_ok()
+    }
+
+    fn install_format_icons() -> Option<(PathBuf, PathBuf)> {
+        let dir = format_icons_dir()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let md_path = dir.join("markdown.ico");
+        let csv_path = dir.join("csv.ico");
+        if write_icon_if_changed(&md_path, ICON_MARKDOWN_ICO)
+            && write_icon_if_changed(&csv_path, ICON_CSV_ICO)
+        {
+            Some((md_path, csv_path))
+        } else {
+            None
+        }
+    }
+
+    fn remove_format_icons() {
+        let Some(dir) = format_icons_dir() else {
+            return;
+        };
+        let _ = std::fs::remove_file(dir.join("markdown.ico"));
+        let _ = std::fs::remove_file(dir.join("csv.ico"));
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     fn win_prog_id(group: &str) -> &'static str {
         if group == "csv" {
@@ -407,23 +461,38 @@ mod os_impl {
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let open_cmd = format!("\"{exe_str}\" \"%1\"");
-        let default_icon = format!("\"{exe_str}\",0");
+        let app_icon = format!("\"{exe_str}\",0");
+        let (md_icon, csv_icon) = match install_format_icons() {
+            Some((md_path, csv_path)) => (
+                format!("\"{}\",0", md_path.to_string_lossy()),
+                format!("\"{}\",0", csv_path.to_string_lossy()),
+            ),
+            None => (app_icon.clone(), app_icon.clone()),
+        };
 
-        // 1. Register ProgIDs for Markdown & CSV
-        for (prog_id, desc) in [
-            ("CommaHash.Markdown", "Markdown Document (CommaHash)"),
-            ("CommaHash.CSV", "CSV / TSV Table (CommaHash)"),
+        // 1. Register ProgIDs with distinct per-format icons (Royal Blue MD vs Excel Green CSV)
+        for (prog_id, desc, icon_loc) in [
+            (
+                "CommaHash.Markdown",
+                "Markdown Document (CommaHash)",
+                md_icon.as_str(),
+            ),
+            (
+                "CommaHash.CSV",
+                "CSV / TSV Table (CommaHash)",
+                csv_icon.as_str(),
+            ),
         ] {
             let base = format!(r"Software\Classes\{prog_id}");
             hkcu_set_str(&hkcu, &base, "", desc);
-            hkcu_set_str(&hkcu, &format!(r"{base}\DefaultIcon"), "", &default_icon);
+            hkcu_set_str(&hkcu, &format!(r"{base}\DefaultIcon"), "", icon_loc);
             hkcu_set_str(&hkcu, &format!(r"{base}\shell\open\command"), "", &open_cmd);
         }
 
-        // 2. Register Applications\CommaHash.exe for Windows "Open with"
+        // 2. Register Applications\CommaHash.exe for Windows "Open with" (uses main app icon)
         let app_sub = r"Software\Classes\Applications\CommaHash.exe";
         hkcu_set_str(&hkcu, app_sub, "FriendlyAppName", "CommaHash");
-        hkcu_set_str(&hkcu, &format!(r"{app_sub}\DefaultIcon"), "", &default_icon);
+        hkcu_set_str(&hkcu, &format!(r"{app_sub}\DefaultIcon"), "", &app_icon);
         hkcu_set_str(
             &hkcu,
             &format!(r"{app_sub}\shell\open\command"),
@@ -545,6 +614,7 @@ mod os_impl {
             let _ = key.delete_value("CommaHash");
         }
 
+        remove_format_icons();
         notify_windows_shell();
 
         NativeRegisterResult {
@@ -973,5 +1043,32 @@ mod tests {
         assert!(status.is_dev_runtime);
         let res = os_impl::set_defaults(&[".md".to_owned()]);
         assert!(!res.ok);
+    }
+
+    #[test]
+    fn embedded_format_icons_are_valid_multi_size_ico_archives() {
+        const MD_ICO: &[u8] = include_bytes!("../../../assets/icon-markdown.ico");
+        const CSV_ICO: &[u8] = include_bytes!("../../../assets/icon-csv.ico");
+
+        for (label, bytes) in [("markdown", MD_ICO), ("csv", CSV_ICO)] {
+            assert!(
+                bytes.len() > 22,
+                "{label} icon must contain a valid ICO header"
+            );
+            assert_eq!(
+                &bytes[0..4],
+                &[0, 0, 1, 0],
+                "{label} icon must start with ICO signature"
+            );
+            let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+            assert!(
+                count >= 6,
+                "{label} icon should embed multi-resolution sizes (16..256px), got {count}"
+            );
+        }
+        assert_ne!(
+            MD_ICO, CSV_ICO,
+            "Markdown and CSV Explorer icons must be visually distinct"
+        );
     }
 }
