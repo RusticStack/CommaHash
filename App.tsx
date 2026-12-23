@@ -5,6 +5,8 @@ import { ExportDialog } from "./src/features/export/ExportDialog";
 import { CommandPalette } from "./src/features/shell/CommandPalette";
 import { DefaultAppsDialog } from "./src/features/shell/DefaultAppsDialog";
 import { DocumentWorkspace } from "./src/features/shell/DocumentWorkspace";
+import { SettingsDialog } from "./src/features/shell/SettingsDialog";
+import { SidePanel } from "./src/features/shell/SidePanel";
 import { StatusBar } from "./src/features/shell/StatusBar";
 import { TitleBarHeader, useApplicationMenu } from "./src/features/shell/TitleBarHeader";
 import { NewFileDialog, OpenFolderDialog, RenameFileDialog } from "./src/features/vault/VaultDialogs";
@@ -12,6 +14,7 @@ import { VaultSidebar } from "./src/features/vault/VaultSidebar";
 import { isSupportedDocument } from "./src/lib/files";
 import {
   activeTabId,
+  closeSplit,
   closeTab,
   commandPaletteOpen,
   defaultAppsDialogOpen,
@@ -20,9 +23,11 @@ import {
   galleryOpen,
   handleDroppedUris,
   initializeWorkspace,
+  isSplit,
   newFileDialogOpen,
   openCommandPalette,
   openExportDialog,
+  openBeside,
   openFilesFromDisk,
   openFolderDialogOpen,
   pickAndOpenFiles,
@@ -33,16 +38,21 @@ import {
   setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
+  setSettingsDialogOpen,
+  setSidebarView,
   setSidebarWidth,
+  settingsDialogOpen,
   settleAllEdits,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   sidebarOpen,
   sidebarWidth,
+  sidePanel,
   syncTabsWithDisk,
   tabDirty,
   tabTitle,
   toggleSidebar,
+  toggleSidePanel,
   toggleTabViewMode,
 } from "./src/store";
 import {
@@ -52,6 +62,8 @@ import {
   ToastViewport,
   UiGallery,
 } from "./src/ui";
+
+const SIDE_PANEL_WIDTH = 260;
 
 function CommaHashShell() {
   useApplicationMenu();
@@ -78,6 +90,10 @@ function CommaHashShell() {
     const id = activeTabId();
     if (id) toggleTabViewMode(id, "a4");
   });
+  bindShortcut("mod+shift+f", () => setSidebarView("search"));
+  bindShortcut("mod+shift+l", () => toggleSidePanel("outline"));
+  bindShortcut("mod+\\", () => (isSplit() ? closeSplit() : openBeside()));
+  bindShortcut("mod+,", () => setSettingsDialogOpen(true));
   bindShortcut("mod+shift+e", () => {
     if (activeTabId()) openExportDialog("pdf");
   });
@@ -122,11 +138,26 @@ function CommaHashShell() {
 
           <ResizablePanel minSize={420} class="flex-1 min-w-0 min-h-0">
             {/* Elevated Arc/Linear rounded floating document canvas */}
-            <View class={`flex-1 min-w-0 min-h-0 pb-1 ${sidebarOpen() ? "pr-2 pl-0.5" : "px-2"}`}>
+            <View
+              class={`flex-1 min-w-0 min-h-0 pb-1 ${sidebarOpen() ? "pl-0.5" : "pl-2"} ${sidePanel() ? "pr-0.5" : "pr-2"}`}
+            >
               <View class="flex-1 min-w-0 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background shadow-xs">
                 <DocumentWorkspace />
               </View>
             </View>
+          </ResizablePanel>
+
+          <ResizablePanel
+            size={SIDE_PANEL_WIDTH}
+            minSize={200}
+            maxSize={420}
+            fixed
+            visible={sidePanel() !== null}
+            class="min-h-0"
+          >
+            <If when={sidePanel() !== null}>
+              <SidePanel />
+            </If>
           </ResizablePanel>
         </ResizablePanelGroup>
       </View>
@@ -146,7 +177,7 @@ function CommaHashShell() {
         <View class="pointer-events-none absolute inset-3 items-center justify-center rounded-(--radius-lg) border-2 border-dashed border-primary/70 bg-accent/25">
           <View class="rounded-(--radius-lg) border border-border/65 bg-popover px-5 py-3 shadow-xl">
             <Text class="text-sm font-medium text-popover-foreground">
-              Drop folder, Markdown, MDX, CSV, or image
+              Drop a folder, document, table or image
             </Text>
           </View>
         </View>
@@ -167,6 +198,9 @@ function CommaHashShell() {
       </If>
       <If when={exportDialogOpen()}>
         <ExportDialog />
+      </If>
+      <If when={settingsDialogOpen()}>
+        <SettingsDialog />
       </If>
       <If when={defaultAppsDialogOpen()}>
         <DefaultAppsDialog />

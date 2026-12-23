@@ -1,6 +1,6 @@
 # CommaHash
 
-A calm, native desktop application built with **Native Shell (NSH)** (TSX + signals) for **Windows** (Win32 + Direct2D), **macOS** (AppKit), and **Linux** (GTK 4) for reading, authoring, and exporting **Markdown** (`.md`, `.mdx`, `.markdown`, Obsidian conventions) and **CSV / TSV** tables in one unified visual language.
+A calm, native desktop application built with **Native Shell (NSH)** (TSX + signals) for **Windows** (Win32 + Direct2D), **macOS** (AppKit), and **Linux** (GTK 4) for writing and editing **Markdown** (`.md`, `.mdx`, Obsidian conventions), **Word documents** (`.docx`), **Excel workbooks** (`.xlsx`) and **CSV / TSV** tables in one app.
 
 ## Features
 
@@ -16,6 +16,17 @@ A calm, native desktop application built with **Native Shell (NSH)** (TSX + sign
   - **Source Mode** (`Editor`): Virtualized syntax-highlighted raw editor with line numbers, code folding, soft wrap, and inline Find & Replace.
   - **Find in every view** (`Ctrl+F`): Live, Reading, and Source mark all matches and go through them; Reading opens a folded callout that holds one.
   - **Image Support**: Paste images directly from the clipboard (`Ctrl+V` or Insert menu), drag-and-drop image files onto the editor, or insert via file picker / URL — saved automatically into `<vault>/assets/`.
+
+- **Word Documents** (`.docx`)
+  - Pages as they print, edited in place: styles, fonts, colors, lists, tables, pictures, links, headers and page setup.
+  - What the app does not edit (comments, tracked changes, footnotes, fields, shapes) stays in the file. A save asks before it would lose anything. `.doc` and password-protected files are not supported.
+
+- **Excel Workbooks** (`.xlsx`)
+  - Formulas that recalculate, with suggestions and help for their arguments; number formats, borders, merged cells, frozen panes, several sheets, and column, bar, line, area, pie and scatter charts.
+  - Pivot tables, sparklines, data validation and conditional formats are kept but not edited. Macros are not run, and `.xls` and password-protected files are not supported.
+
+- **Workspaces**
+  - Several folders at once, saved workspaces, documents side by side, search through every folder, an outline and backlinks, and the last documents opened again at startup.
 
 - **Interactive CSV / TSV Data Table**
   - Modern rounded virtualized 2D `DataTable` with clean horizontal hairlines, soft row hover, toggleable Cozy/Compact row density, and contextual-only cell editor strip.
@@ -55,6 +66,8 @@ src/
     editor/                     # MarkdownLiveEditor, SourceEditor, FrontmatterBar, ImageDialogs
     preview/                    # MarkdownDocumentView (Obsidian/MDX), A4Preview
     table/                      # CsvTableView
+    word/                       # WordEditor: .docx on its pages
+    sheet/                      # SheetEditor: .xlsx cells, formulas, charts
     export/                     # zipBuilder, imageBytes, docxExporter, pdfExporter, ExportDialog
 ```
 
@@ -100,8 +113,8 @@ python tools/win-single-exe/pack.py --app-dir .nsh/out/CommaHash --out dist/Comm
 
 ## CI & V1 Releases
 
-- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs `nsh check`, `nsh build`, headless `nsh test`, native platform tests (`--target windows`, `--target macos`, `--target linux`), independent DOCX/PDF export validation (`tools/validate-exports.py`), and cross-platform packaging verification on every push and PR.
-- **Releases ([.github/workflows/release.yml](.github/workflows/release.yml))**: Triggered on version tags (`v*`, e.g. `git tag v1.0.0 && git push origin v1.0.0`) or manual workflow dispatch. Verifies all tests across Windows, macOS, and Linux, then builds and publishes:
+- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs `nsh check`, `nsh build`, headless `nsh test`, native platform tests (`--target windows`, `--target linux`), independent DOCX/PDF export validation (`tools/validate-exports.py`), and cross-platform packaging verification on every push and PR.
+- **Releases ([.github/workflows/release.yml](.github/workflows/release.yml))**: Triggered on version tags (`v*`, e.g. `git tag v1.0.0 && git push origin v1.0.0`) or manual workflow dispatch. Builds and publishes for Windows and Linux, and for macOS when the repository variable `BUILD_MACOS` is `true`:
   - **Windows (x64):** single-file portable `.exe`, Inno Setup `-setup.exe` installer, and portable `.zip`
   - **macOS (Apple Silicon `arm64` & Intel `x64`):** `.dmg` disk image and `.zip` app archive
   - **Linux (x64):** `.AppImage`, `.deb`, `.rpm`, and `.tar.gz`

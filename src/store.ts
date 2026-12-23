@@ -1,15 +1,15 @@
 import { MarkdownDoc, SystemNative, TextNative, type NativeTextFormat } from "commahash-native";
 import fs from "fs/promises";
-import { batch, Clipboard, Picker, platform, setColorScheme, signal, Storage, type Signal } from "nsh";
+import { batch, Clipboard, computed, effect, Picker, platform, setColorScheme, signal, Storage, untracked, type Signal } from "nsh";
 import path from "path";
-import { CsvSheet } from "./lib/csv";
+import { CsvSheet, parseCsv } from "./lib/csv";
 import {
   classifyDocument,
+  documentKindLabel,
   fileUriToPath,
   getFileName,
   isImageFile,
   isInsideFolder,
-  relativeMarkdownPath,
   isSupportedDocument,
   sanitizeFileName,
   type DocumentKind,
@@ -30,11 +30,18 @@ import {
   type VaultNode,
   type VaultScanResult,
 } from "./lib/vaultFs";
+import { findMatches } from "./lib/find";
+import { isOfficeKind, type OfficeDocument, type OfficeKind } from "./lib/office";
+import { OpenSheet } from "./features/sheet/openSheet";
+import { OpenWord } from "./features/word/openWord";
+import { loadSettings, settings } from "./settings";
 import { animateLayoutChange, chooseAction, confirmAction, showToast } from "./ui";
 
 export type MarkdownViewMode = "live" | "reading" | "source" | "a4";
 export type CsvViewMode = "table" | "source" | "a4";
-export type DocumentViewMode = MarkdownViewMode | CsvViewMode;
+/** Word and Excel files have one view each. */
+export type OfficeViewMode = "page" | "sheet";
+export type DocumentViewMode = MarkdownViewMode | CsvViewMode | OfficeViewMode;
 export type ThemePreference = "system" | "light" | "dark";
 export type A4MarginPreset = "narrow" | "standard" | "wide";
 
@@ -56,6 +63,17 @@ export interface DocumentTab {
   externalRevision: number;
   undoStack: string[];
   redoStack: string[];
+}
+
+/** What the sidebar shows. */
+export type SidebarView = "files" | "search";
+/** What the panel beside the document shows. */
+export type SidePanel = "outline" | "links";
+
+/** Folders the user opens together, under a name. */
+export interface SavedWorkspace {
+  name: string;
+  folders: string[];
 }
 
 export interface RecentFileEntry {
@@ -81,7 +99,9 @@ type UndoEntry =
   | { kind: "csv-cell"; row: number; col: number; prev: string; next: string }
   | { kind: "csv-add-row"; rowIndex: number; row: string[] }
   | { kind: "csv-del-row"; rowIndex: number; row: string[]; blankAbove: number }
-  | { kind: "csv-add-col"; colIndex: number; header: string };
+  | { kind: "csv-add-col"; colIndex: number; header: string }
+  | { kind: "csv-del-col"; colIndex: number; header: string; cells: string[] }
+  | { kind: "csv-rename-col"; colIndex: number; prev: string; next: string };
 
 function computeTextPatch(prev: string, next: string): TextPatch {
   const prevLen = prev.length;
@@ -155,6 +175,10 @@ interface TabRuntime {
   mdVersion: Signal<number>;
   /** False when a large Markdown tab opened via MarkdownDoc.fromFileAsync in Reading View. */
   mdContentMaterialized: boolean;
+  /** An open Word or Excel file: the tab has no text then. */
+  office: OfficeDocument | null;
+  /** What the user agreed to leave out of the file when it is saved. */
+  acceptedLosses: string;
   /** Cached debounced Markdown stats for StatusBar (eliminates per-keystroke full-doc word scan). */
   docStats: Signal<DocumentStats | null>;
   statsTimer: ReturnType<typeof setTimeout> | null;
@@ -178,17 +202,17 @@ const STORAGE_RECENT_KEY = "commahash.recentFiles";
 const STORAGE_THEME_KEY = "commahash.theme";
 const STORAGE_AUTOSAVE_KEY = "commahash.autosave";
 const STORAGE_SIDEBAR_WIDTH_KEY = "commahash.sidebarWidth";
+const STORAGE_SESSION_KEY = "commahash.session";
+const STORAGE_WORKSPACES_KEY = "commahash.workspaces";
 
 export const SIDEBAR_MIN_WIDTH = 196;
 export const SIDEBAR_MAX_WIDTH = 380;
 
 /* ── Private Reactive Signals ── */
 
-const _vaultRoot = signal<string | null>(null);
-const _vaultNodes = signal<VaultNode[]>([]);
-const _vaultNoteIndex = signal<Map<string, string>>(new Map());
-const _vaultAssetIndex = signal<Map<string, string>>(new Map());
-const _vaultAllFiles = signal<VaultScanResult["allFiles"]>([]);
+/** The open folders with what is in them, in the order the sidebar shows them. */
+const _folders = signal<VaultScanResult[]>([]);
+const _savedWorkspaces = signal<SavedWorkspace[]>([]);
 const _expandedFolders = signal<string[]>([]);
 const _selectedTreeId = signal<string | null>(null);
 const _vaultFilter = signal("");
@@ -199,6 +223,10 @@ const _workspaceReady = signal(false);
 const tabRuntimes = new Map<string, TabRuntime>();
 const _tabIds = signal<string[]>([]);
 const _activeTabId = signal<string | null>(null);
+/** The document beside the active one, while the window is split. */
+const _besideTabId = signal<string | null>(null);
+/** The active document is in the right pane. */
+const _activeOnRight = signal(false);
 const _recentFiles = signal<RecentFileEntry[]>([]);
 
 const _sidebarOpen = signal(true);
@@ -211,19 +239,21 @@ const _a4ShowHeader = signal(true);
 const _a4ShowFooter = signal(true);
 const _a4IncludeFrontmatter = signal(true);
 const _a4Zoom = signal(1);
-const _a4PrintPaper = signal(true);
 
 const _commandPaletteOpen = signal(false);
 const _commandPaletteMode = signal<"all" | "files">("all");
 const _openFolderDialogOpen = signal(false);
 const _newFileDialogOpen = signal(false);
-/** The folder in the vault the new file goes in, `""` for the vault itself. */
-const _newFileFolder = signal("");
+/** The folder the new file goes in; null for the workspace's. */
+const _newFileFolder = signal<string | null>(null);
 const _renameTargetPath = signal<string | null>(null);
 const _exportDialogOpen = signal(false);
 const _exportDefaultFormat = signal<"pdf" | "docx">("pdf");
 const _defaultAppsDialogOpen = signal(false);
+const _settingsDialogOpen = signal(false);
 const _galleryOpen = signal(false);
+const _sidebarView = signal<SidebarView>("files");
+const _sidePanel = signal<SidePanel | null>(null);
 const _fileDragOver = signal(false);
 
 const _saveStatus = signal<"idle" | "saving" | "saved" | "error">("idle");
@@ -247,10 +277,11 @@ function createTabRuntime(init: {
   mdDoc?: MarkdownDoc | null;
   mdContentMaterialized?: boolean;
   initialStats?: DocumentStats | null;
+  office?: OfficeDocument | null;
   format?: NativeTextFormat | null;
   diskStamp?: DiskStamp | null;
 }): TabRuntime {
-  return {
+  const rt: TabRuntime = {
     id: `tab-${++nextTabId}`,
     path: signal(init.path),
     identity: init.identity,
@@ -274,6 +305,8 @@ function createTabRuntime(init: {
     mdDoc: init.mdDoc ?? null,
     mdVersion: signal(0),
     mdContentMaterialized: init.mdContentMaterialized ?? true,
+    office: init.office ?? null,
+    acceptedLosses: "",
     docStats: signal<DocumentStats | null>(init.initialStats ?? null),
     statsTimer: null,
     flushEditor: null,
@@ -285,6 +318,24 @@ function createTabRuntime(init: {
     closing: null,
     previousMode: null,
   };
+  followOffice(rt);
+  return rt;
+}
+
+/** Counts what the user does in a Word or Excel file as edits of its tab. */
+function followOffice(rt: TabRuntime): void {
+  rt.office?.onChange(() => {
+    markTabDirty(rt.id);
+    scheduleAutosave(rt.id);
+  });
+}
+
+function openOffice(kind: OfficeKind, filePath: string): Promise<OfficeDocument> {
+  return kind === "docx" ? OpenWord.open(filePath) : OpenSheet.open(filePath);
+}
+
+function blankOffice(kind: OfficeKind): Promise<OfficeDocument> {
+  return kind === "docx" ? OpenWord.blank() : OpenSheet.blank();
 }
 
 function getRuntime(tabId: string | null | undefined): TabRuntime | null {
@@ -296,6 +347,7 @@ function undoCost(entry: UndoEntry): number {
   if (entry.kind === "text") return entry.patch.removed.length + entry.patch.inserted.length;
   if (entry.kind === "csv-cell") return entry.prev.length + entry.next.length;
   if (entry.kind === "group") return entry.entries.reduce((sum, inner) => sum + undoCost(inner), 0);
+  if (entry.kind === "csv-del-col") return entry.cells.reduce((sum, cell) => sum + cell.length + 8, 64);
   return 64;
 }
 
@@ -327,7 +379,7 @@ function computeStatsForRuntime(rt: TabRuntime): DocumentStats {
 }
 
 function scheduleStatsRefresh(rt: TabRuntime, immediate = false): void {
-  if (rt.kind() === "csv") return;
+  if (rt.kind() === "csv" || rt.office) return;
   if (rt.statsTimer) {
     clearTimeout(rt.statsTimer);
     rt.statsTimer = null;
@@ -352,7 +404,7 @@ function cancelAutosave(tabId: string): void {
 
 /** Whether autosave takes care of the tab: its document has a file, or a vault to put one in. */
 function savesItself(rt: TabRuntime): boolean {
-  return _autosaveEnabled() && (rt.path() !== null || _vaultRoot() !== null);
+  return _autosaveEnabled() && (rt.path() !== null || _folders().length > 0);
 }
 
 function scheduleAutosave(tabId: string): void {
@@ -439,11 +491,77 @@ function snapshotTab(rt: TabRuntime): DocumentTab {
 
 /* ── Fine-Grained Read-Only Accessors (tracked narrowly where called) ── */
 
-export const vaultRoot = () => _vaultRoot();
-export const vaultNodes = () => _vaultNodes();
-export const vaultNoteIndex = () => _vaultNoteIndex();
-export const vaultAssetIndex = () => _vaultAssetIndex();
-export const vaultAllFiles = () => _vaultAllFiles();
+/** The open folders' paths. */
+export const workspaceFolders = (): string[] => _folders().map((folder) => folder.rootPath);
+export const savedWorkspaces = () => _savedWorkspaces();
+
+function folderOf(filePath: string | null | undefined): VaultScanResult | null {
+  if (!filePath) return null;
+  return _folders().find((folder) => isInsideFolder(folder.rootPath, filePath)) ?? null;
+}
+
+/** The open folder a document belongs to: the one it is in, else the first. */
+export const vaultRoot = (docPath?: string | null): string | null =>
+  (folderOf(docPath) ?? _folders()[0])?.rootPath ?? null;
+
+/** Several folders with one name are told apart by the folder they are in. */
+function folderLabel(folder: VaultScanResult, all: VaultScanResult[]): string {
+  const name = path.basename(folder.rootPath) || folder.rootPath;
+  const twin = all.some((other) => other !== folder && path.basename(other.rootPath) === name);
+  return twin ? `${name} (${path.basename(path.dirname(folder.rootPath))})` : name;
+}
+
+/** The sidebar's tree: one folder's content, or every folder as a node of its own. */
+export const vaultNodes = computed<VaultNode[]>(() => {
+  const folders = _folders();
+  if (folders.length === 1) return folders[0].nodes;
+  return folders.map((folder) => ({
+    id: folder.rootPath,
+    name: folderLabel(folder, folders),
+    path: folder.rootPath,
+    isDirectory: true,
+    children: folder.nodes,
+  }));
+});
+
+export const vaultAllFiles = computed<VaultScanResult["allFiles"]>(() => {
+  const folders = _folders();
+  if (folders.length === 1) return folders[0].allFiles;
+  return folders.flatMap((folder) => {
+    const label = folderLabel(folder, folders);
+    return folder.allFiles.map((f) => ({ ...f, relativePath: `${label}/${f.relativePath}` }));
+  });
+});
+
+/** Names to paths: those of the document's own folder come before the same names in the others. */
+function mergedIndex(pick: (folder: VaultScanResult) => Map<string, string>): (docPath?: string | null) => Map<string, string> {
+  let madeFor: VaultScanResult[] = [];
+  let made = new Map<string, Map<string, string>>();
+  return (docPath) => {
+    const folders = _folders();
+    if (folders.length === 0) return new Map();
+    if (folders.length === 1) return pick(folders[0]);
+    if (madeFor !== folders) {
+      madeFor = folders;
+      made = new Map();
+    }
+    const own = folderOf(docPath) ?? folders[0];
+    let index = made.get(own.rootPath);
+    if (!index) {
+      index = new Map();
+      for (const folder of [...folders.filter((f) => f !== own).reverse(), own]) {
+        for (const [name, filePath] of pick(folder)) index.set(name, filePath);
+      }
+      made.set(own.rootPath, index);
+    }
+    return index;
+  };
+}
+
+/** Every note by its name and path, as a link in the document at `docPath` finds it. */
+export const vaultNoteIndex = mergedIndex((folder) => folder.noteIndex);
+/** Every image by its name and path, as an embed in the document at `docPath` finds it. */
+export const vaultAssetIndex = mergedIndex((folder) => folder.assetIndex);
 export const expandedFolders = () => _expandedFolders();
 export const selectedTreeId = () => _selectedTreeId();
 export const vaultFilter = () => _vaultFilter();
@@ -453,6 +571,10 @@ export const workspaceReady = () => _workspaceReady();
 
 export const tabIds = () => _tabIds();
 export const activeTabId = () => _activeTabId();
+/** The document in a pane, null for a pane that does not show. */
+export const paneTabId = (side: "left" | "right"): string | null =>
+  (side === "right") === _activeOnRight() ? _activeTabId() : _besideTabId();
+export const isSplit = () => _besideTabId() !== null;
 
 export const tabTitle = (id: string): string => getRuntime(id)?.title() ?? "";
 export const tabPath = (id: string): string | null => getRuntime(id)?.path() ?? null;
@@ -467,6 +589,12 @@ export const tabContent = (id: string): string => {
     return rt.mdDoc.source();
   }
   return rt.content();
+};
+/** The Word or Excel file of a tab; another one after `tabExternalRevision` moves. */
+export const tabOffice = (id: string): OfficeDocument | null => {
+  const rt = getRuntime(id);
+  rt?.externalRevision();
+  return rt?.office ?? null;
 };
 export const tabExternalRevision = (id: string): number => getRuntime(id)?.externalRevision() ?? 0;
 export const tabUndoDepth = (id: string): number => getRuntime(id)?.undoDepth() ?? 0;
@@ -515,7 +643,7 @@ export const tabMarkdownDoc = (id: string): MarkdownDoc => {
 /** O(1) cached raw YAML frontmatter header slice via native Rust MarkdownDoc. */
 export const tabRawFrontmatterYaml = (id: string): string | null => {
   const rt = getRuntime(id);
-  if (!rt || rt.kind() === "csv") return null;
+  if (!rt || rt.kind() === "csv" || rt.office) return null;
   return tabMarkdownDoc(id).rawFrontmatterYaml();
 };
 
@@ -566,7 +694,6 @@ export const a4ShowHeader = () => _a4ShowHeader();
 export const a4ShowFooter = () => _a4ShowFooter();
 export const a4IncludeFrontmatter = () => _a4IncludeFrontmatter();
 export const a4Zoom = () => _a4Zoom();
-export const a4PrintPaper = () => _a4PrintPaper();
 
 export const commandPaletteOpen = () => _commandPaletteOpen();
 export const commandPaletteMode = () => _commandPaletteMode();
@@ -577,7 +704,10 @@ export const renameTargetPath = () => _renameTargetPath();
 export const exportDialogOpen = () => _exportDialogOpen();
 export const exportDefaultFormat = () => _exportDefaultFormat();
 export const defaultAppsDialogOpen = () => _defaultAppsDialogOpen();
+export const settingsDialogOpen = () => _settingsDialogOpen();
 export const galleryOpen = () => _galleryOpen();
+export const sidebarView = () => _sidebarView();
+export const sidePanel = () => _sidePanel();
 /** Whether something covers the documents and has the keyboard. */
 export const dialogOpen = () =>
   _commandPaletteOpen() ||
@@ -586,6 +716,7 @@ export const dialogOpen = () =>
   _renameTargetPath() !== null ||
   _exportDialogOpen() ||
   _defaultAppsDialogOpen() ||
+  _settingsDialogOpen() ||
   _galleryOpen();
 export const fileDragOver = () => _fileDragOver();
 
@@ -653,25 +784,31 @@ async function fileIdentity(filePath: string): Promise<string> {
 interface LoadedDocument {
   csvSheet: CsvSheet | null;
   mdDoc: MarkdownDoc | null;
+  office: OfficeDocument | null;
   /** Empty while the text stays in Rust: a table, or a large note in Reading View. */
   content: string;
   materialized: boolean;
-  format: NativeTextFormat;
+  format: NativeTextFormat | null;
   diskStamp: DiskStamp | null;
 }
 
 /** Reads a document off the UI thread; the stamp is taken first, so a later change is never missed. */
 async function readDocument(filePath: string, kind: DocumentKind): Promise<LoadedDocument> {
   const diskStamp = await readDiskStamp(filePath);
+  if (isOfficeKind(kind)) {
+    const office = await openOffice(kind, filePath);
+    return { csvSheet: null, mdDoc: null, office, content: "", materialized: true, format: null, diskStamp };
+  }
   if (kind === "csv") {
     const csvSheet = await CsvSheet.fromFileAsync(filePath);
-    return { csvSheet, mdDoc: null, content: "", materialized: false, format: csvSheet.format(), diskStamp };
+    return { csvSheet, mdDoc: null, office: null, content: "", materialized: false, format: csvSheet.format(), diskStamp };
   }
   const mdDoc = await MarkdownDoc.fromFileAsync(filePath);
   const materialized = mdDoc.len <= LARGE_MARKDOWN_READING_THRESHOLD;
   return {
     csvSheet: null,
     mdDoc,
+    office: null,
     content: materialized ? mdDoc.source() : "",
     materialized,
     format: mdDoc.format(),
@@ -679,8 +816,15 @@ async function readDocument(filePath: string, kind: DocumentKind): Promise<Loade
   };
 }
 
+/** The views a document of that kind has. */
+export function viewModesOf(kind: DocumentKind): DocumentViewMode[] {
+  if (kind === "docx") return ["page"];
+  if (kind === "xlsx") return ["sheet"];
+  return kind === "csv" ? ["table", "source", "a4"] : ["live", "reading", "source", "a4"];
+}
+
 function defaultViewMode(kind: DocumentKind, large = false): DocumentViewMode {
-  if (kind === "csv") return "table";
+  if (kind === "csv" || isOfficeKind(kind)) return viewModesOf(kind)[0];
   return large ? "reading" : "live";
 }
 
@@ -700,6 +844,7 @@ async function loadTabRuntimeFromDisk(filePath: string, identity: string): Promi
     csvContentMaterialized: kind !== "csv",
     mdDoc: loaded.mdDoc,
     mdContentMaterialized: loaded.materialized,
+    office: loaded.office,
     initialStats: loaded.mdDoc?.stats() ?? null,
     format: loaded.format,
     diskStamp: loaded.diskStamp,
@@ -721,12 +866,16 @@ async function reloadTab(rt: TabRuntime): Promise<void> {
   if (!tabRuntimes.has(rt.id) || rt.revision !== revision) {
     loaded.csvSheet?.dispose();
     loaded.mdDoc?.dispose();
+    loaded.office?.dispose();
     return;
   }
   cancelAutosave(rt.id);
+  const before = rt.office;
   batch(() => {
     disposeCsvSheet(rt);
     disposeMarkdownDoc(rt);
+    rt.office = loaded.office;
+    followOffice(rt);
     rt.csvSheet = loaded.csvSheet;
     rt.mdDoc = loaded.mdDoc;
     rt.format = loaded.format;
@@ -746,6 +895,8 @@ async function reloadTab(rt: TabRuntime): Promise<void> {
     if (mode === "source" || mode === "live") materializeContent(rt);
     rt.externalRevision.update((r) => r + 1);
   });
+  // Its view is gone now.
+  before?.dispose();
   scheduleStatsRefresh(rt, true);
 }
 
@@ -768,18 +919,22 @@ interface StoredPreferences {
   recent: string | null;
   vault: string | null;
   sidebarWidth: string | null;
+  session: string | null;
+  workspaces: string | null;
 }
 
 async function readPreferences(): Promise<StoredPreferences> {
   const read = (key: string) => Storage.getItem(key).catch(() => null);
-  const [theme, autosave, recent, vault, storedWidth] = await Promise.all([
+  const [theme, autosave, recent, vault, storedWidth, session, workspaces] = await Promise.all([
     read(STORAGE_THEME_KEY),
     read(STORAGE_AUTOSAVE_KEY),
     read(STORAGE_RECENT_KEY),
     read(STORAGE_VAULT_KEY),
     read(STORAGE_SIDEBAR_WIDTH_KEY),
+    read(STORAGE_SESSION_KEY),
+    read(STORAGE_WORKSPACES_KEY),
   ]);
-  return { theme, autosave, recent, vault, sidebarWidth: storedWidth };
+  return { theme, autosave, recent, vault, sidebarWidth: storedWidth, session, workspaces };
 }
 
 function applyPreferences(stored: StoredPreferences): void {
@@ -800,7 +955,85 @@ function applyPreferences(stored: StoredPreferences): void {
         // Ignore malformed cache
       }
     }
+    _savedWorkspaces.set(readWorkspaces(stored.workspaces));
   });
+}
+
+/* ── The Last Session ── */
+
+interface SessionTab {
+  path: string;
+  mode: DocumentViewMode;
+}
+
+/** The folders and documents of the last time. */
+interface Session {
+  folders: string[];
+  tabs: SessionTab[];
+  active: string | null;
+  beside: string | null;
+}
+
+/** Older versions stored one folder, under a key of its own. */
+function readSession(stored: string | null, onlyFolder: string | null): Session {
+  const fallback: Session = { folders: onlyFolder ? [onlyFolder] : [], tabs: [], active: null, beside: null };
+  if (!stored) return fallback;
+  try {
+    const { folders, tabs, active, beside } = JSON.parse(stored) as Partial<Session>;
+    return {
+      folders: Array.isArray(folders) ? folders.filter((f) => typeof f === "string") : fallback.folders,
+      tabs: Array.isArray(tabs) ? tabs.filter((t) => typeof t?.path === "string") : [],
+      active: typeof active === "string" ? active : null,
+      beside: typeof beside === "string" ? beside : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+/** False in a window that a file was opened with: it leaves the stored session as it was. */
+let keepsSession = false;
+let sessionTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function storeSession(): Promise<void> {
+  if (sessionTimer) clearTimeout(sessionTimer);
+  sessionTimer = null;
+  if (!keepsSession) return;
+  const session: Session = {
+    folders: workspaceFolders(),
+    tabs: _tabIds().flatMap((id) => {
+      const rt = getRuntime(id);
+      const filePath = rt?.path();
+      return rt && filePath ? [{ path: filePath, mode: rt.viewMode() }] : [];
+    }),
+    active: getRuntime(_activeTabId())?.path() ?? null,
+    beside: getRuntime(_besideTabId())?.path() ?? null,
+  };
+  await Storage.setItem(STORAGE_SESSION_KEY, JSON.stringify(session)).catch(() => {});
+}
+
+function sessionChanged(): void {
+  if (!keepsSession) return;
+  if (sessionTimer) clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(() => void storeSession(), 400);
+}
+
+/** Opens the documents of the last time. Those that are gone stay away without a word. */
+async function restoreTabs(session: Session): Promise<void> {
+  const restored = new Map<string, TabRuntime>();
+  for (const { path: filePath, mode } of session.tabs) {
+    if (!(await fs.exists(filePath))) continue;
+    const rt = await openDocument(filePath, { quiet: true });
+    if (!rt) continue;
+    if (viewModesOf(rt.kind()).includes(mode)) setTabViewMode(rt.id, mode);
+    restored.set(filePath, rt);
+  }
+  // The user may have opened something meanwhile.
+  if (_activeTabId() !== null) return;
+  const last = (session.active && restored.get(session.active)) || [...restored.values()].pop();
+  if (last) activateTab(last);
+  const beside = session.beside ? restored.get(session.beside) : null;
+  if (beside && beside !== last) _besideTabId.set(beside.id);
 }
 
 let initialized = false;
@@ -824,107 +1057,206 @@ export async function initializeWorkspace(): Promise<void> {
   initialized = true;
 
   const stored = readPreferences();
-  preferencesReady = stored.then(applyPreferences);
+  preferencesReady = Promise.all([stored, loadSettings()]).then(([preferences]) => applyPreferences(preferences));
   await openFilesFromDisk(SystemNative.launchFileArgs());
   await preferencesReady;
 
-  const { vault } = await stored;
-  const storedVault = vault && (await isFolder(vault)) ? vault : null;
+  const { session, vault } = await stored;
+  const last = readSession(session, vault);
+  const folders: string[] = [];
+  for (const folder of last.folders) if (await isFolder(folder)) folders.push(folder);
+
   const launched = getRuntime(_activeTabId())?.path();
   if (launched) {
-    // A file opened from the file manager shows beside its neighbors; the user's vault stays their vault.
-    const inVault = storedVault !== null && isInsideFolder(storedVault, launched);
-    await openVaultFolder(inVault ? storedVault : path.dirname(launched), { remember: false });
+    // A file opened from the file manager shows beside its neighbors; the user's workspace stays as it was.
+    const known = folders.some((folder) => isInsideFolder(folder, launched));
+    await openWorkspace(known ? folders : [path.dirname(launched)]);
     return;
   }
-  await openVaultFolder(storedVault ?? (await resolveInitialVaultPath()), { autoOpenFirst: true });
+
+  keepsSession = true;
+  const tabs = settings().reopenTabs ? last.tabs : [];
+  await Promise.all([
+    openWorkspace(folders.length > 0 ? folders : [await resolveInitialVaultPath()], { autoOpenFirst: tabs.length === 0 }),
+    restoreTabs({ ...last, tabs }),
+  ]);
 }
 
-/* ── Vault Actions ── */
+/* ── Workspace Folders ── */
 
-let vaultRequests = 0;
+let workspaceRequests = 0;
 
-export async function openVaultFolder(
-  folderPath: string,
-  options?: { autoOpenFirst?: boolean; remember?: boolean },
-): Promise<void> {
-  const request = ++vaultRequests;
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function scanFolder(folderPath: string): Promise<VaultScanResult> {
   const normalized = path.resolve(folderPath);
+  if (!(await isFolder(normalized))) throw new Error(`“${normalized}” is not a folder.`);
+  return scanVaultDirectory(normalized);
+}
+
+/** The first note to show in a workspace nobody opened anything in yet. */
+function firstNote(folders: VaultScanResult[]): string | null {
+  const files = folders.flatMap((folder) => folder.allFiles);
+  const welcome =
+    files.find((f) => f.name.toLowerCase() === "welcome.md") ?? files.find((f) => f.kind === "markdown") ?? files[0];
+  return welcome?.path ?? null;
+}
+
+/** Shows folders in place of those that are open. */
+async function openWorkspace(folderPaths: string[], options?: { autoOpenFirst?: boolean }): Promise<boolean> {
+  const request = ++workspaceRequests;
   // Delay showing the scanning spinner by 120 ms so fast native Rust scans never flash a throwaway Spinner commit.
   const spinnerTimer = setTimeout(() => {
-    if (request === vaultRequests) _vaultLoading.set(true);
+    if (request === workspaceRequests) _vaultLoading.set(true);
   }, 120);
 
   try {
-    if (!(await isFolder(normalized))) {
-      throw new Error("The selected path is not a folder.");
-    }
-    const scan = await scanVaultDirectory(normalized);
+    const scans = await Promise.all(folderPaths.map(scanFolder));
     // Not only at the end: the first note opens after this, and the spinner must not come up over the tree then.
     clearTimeout(spinnerTimer);
-    if (request !== vaultRequests) return;
+    if (request !== workspaceRequests) return false;
 
     batch(() => {
       _vaultError.set(null);
-      _vaultRoot.set(scan.rootPath);
-      commitVaultScan(scan);
-      _expandedFolders.set(scan.nodes.filter((n) => n.isDirectory).map((n) => n.id));
+      _folders.set(scans);
+      _expandedFolders.set(
+        scans.length > 1
+          ? scans.map((scan) => scan.rootPath)
+          : scans.flatMap((scan) => scan.nodes.filter((n) => n.isDirectory).map((n) => n.id)),
+      );
       _vaultLoading.set(false);
       _selectedTreeId.set(treeIdOf(getRuntime(_activeTabId())?.path() ?? null));
     });
-    if (options?.remember !== false) {
-      void Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath).catch(() => {});
-    }
+    sessionChanged();
 
     if (options?.autoOpenFirst && _tabIds().length === 0 && opening.size === 0) {
-      const welcome =
-        scan.allFiles.find((f) => f.name.toLowerCase() === "welcome.md") ??
-        scan.allFiles.find((f) => f.kind === "markdown") ??
-        scan.allFiles[0];
-      if (welcome) await openFileFromDisk(welcome.path);
+      const first = firstNote(scans);
+      if (first) await openFileFromDisk(first);
     }
+    return true;
   } catch (err) {
-    if (request !== vaultRequests) return;
-    const description = err instanceof Error ? err.message : String(err);
+    if (request !== workspaceRequests) return false;
+    const description = messageOf(err);
     batch(() => {
       _vaultLoading.set(false);
-      // The folder that is open stays open when another one cannot be.
-      if (_vaultRoot() === null) _vaultError.set(description);
+      // The folders that are open stay open when another one cannot be.
+      if (_folders().length === 0) _vaultError.set(description);
     });
     showToast("Could not open folder", { description, tone: "danger" });
+    return false;
   } finally {
     clearTimeout(spinnerTimer);
     _workspaceReady.set(true);
   }
 }
 
-/** What the shown scan found (`VaultScanResult.signature`). */
-let vaultSignature = "";
+/** Opens a folder in place of those that are open. */
+export async function openVaultFolder(folderPath: string, options?: { autoOpenFirst?: boolean }): Promise<void> {
+  // From here on this window is the user's workspace, whatever file it was started with.
+  keepsSession = true;
+  await openWorkspace([folderPath], options);
+}
 
-function commitVaultScan(scan: VaultScanResult): void {
-  vaultSignature = scan.signature;
-  _vaultNodes.set(scan.nodes);
-  _vaultNoteIndex.set(scan.noteIndex);
-  _vaultAssetIndex.set(scan.assetIndex);
-  _vaultAllFiles.set(scan.allFiles);
+/** Opens a folder beside those that are open. */
+export async function addWorkspaceFolder(folderPath: string): Promise<void> {
+  keepsSession = true;
+  const open = _folders();
+  if (open.length === 0) {
+    await openWorkspace([folderPath], { autoOpenFirst: true });
+    return;
+  }
+  try {
+    const added = await scanFolder(folderPath);
+    const holder = _folders().find(
+      (folder) => samePath(folder.rootPath, added.rootPath) || isInsideFolder(folder.rootPath, added.rootPath),
+    );
+    if (holder) {
+      showToast("That folder is already open", { description: holder.rootPath, tone: "info" });
+      return;
+    }
+    batch(() => {
+      // A folder that holds an open one takes its place.
+      _folders.update((folders) => [...folders.filter((f) => !isInsideFolder(added.rootPath, f.rootPath)), added]);
+      _expandedFolders.update((ids) => [...new Set([...ids, ..._folders().map((folder) => folder.rootPath)])]);
+    });
+    sessionChanged();
+  } catch (err) {
+    showToast("Could not add folder", { description: messageOf(err), tone: "danger" });
+  }
+}
+
+/** Takes a folder out of the workspace. The folder on disk and the open documents stay. */
+export function removeWorkspaceFolder(rootPath: string): void {
+  _folders.update((folders) => folders.filter((folder) => folder.rootPath !== rootPath));
+  sessionChanged();
 }
 
 export async function refreshVault(): Promise<void> {
-  const root = _vaultRoot();
-  if (!root) return;
+  await Promise.all(
+    _folders().map(async (folder) => {
+      try {
+        const scan = await scanVaultDirectory(folder.rootPath);
+        // Most checks find nothing new: the tree is left alone then.
+        if (scan.signature === folder.signature) return;
+        _folders.update((folders) => folders.map((f) => (f.rootPath === folder.rootPath ? scan : f)));
+      } catch {
+        // The folder may come back: a drive that was unplugged.
+      }
+    }),
+  );
+}
+
+/* ── Saved Workspaces ── */
+
+function readWorkspaces(stored: string | null): SavedWorkspace[] {
   try {
-    const scan = await scanVaultDirectory(root);
-    // Most checks find nothing new: the tree is left alone then.
-    if (_vaultRoot() === root && scan.signature !== vaultSignature) batch(() => commitVaultScan(scan));
+    const saved = JSON.parse(stored ?? "[]") as SavedWorkspace[];
+    return Array.isArray(saved) ? saved.filter((w) => typeof w?.name === "string" && Array.isArray(w.folders)) : [];
   } catch {
-    // Non-fatal
+    return [];
   }
+}
+
+function setSavedWorkspaces(next: SavedWorkspace[]): void {
+  _savedWorkspaces.set(next);
+  void Storage.setItem(STORAGE_WORKSPACES_KEY, JSON.stringify(next)).catch(() => {});
+}
+
+/** Keeps the open folders under a name; an older workspace of that name gives way. */
+export function saveWorkspaceAs(name: string): void {
+  const title = name.trim();
+  const folders = workspaceFolders();
+  if (!title || folders.length === 0) return;
+  setSavedWorkspaces([
+    ..._savedWorkspaces().filter((w) => w.name.toLowerCase() !== title.toLowerCase()),
+    { name: title, folders },
+  ]);
+  showToast(`Saved workspace “${title}”`, { tone: "success", timeout: 2200 });
+}
+
+export async function openSavedWorkspace(name: string): Promise<void> {
+  const saved = _savedWorkspaces().find((w) => w.name === name);
+  if (!saved) return;
+  keepsSession = true;
+  const present: string[] = [];
+  for (const folder of saved.folders) if (await isFolder(folder)) present.push(folder);
+  if (present.length === 0) {
+    showToast(`The folders of “${name}” are gone`, { tone: "warning" });
+    return;
+  }
+  await openWorkspace(present, { autoOpenFirst: true });
+}
+
+export function forgetWorkspace(name: string): void {
+  setSavedWorkspaces(_savedWorkspaces().filter((w) => w.name !== name));
 }
 
 /** The tree's own spelling of a path, so its row shows as selected. */
 function treeIdOf(filePath: string | null): string | null {
   if (filePath === null) return null;
-  return _vaultAllFiles().find((f) => samePath(f.path, filePath))?.path ?? filePath;
+  return vaultAllFiles().find((f) => samePath(f.path, filePath))?.path ?? filePath;
 }
 
 export function setExpandedFolders(ids: string[]): void {
@@ -955,28 +1287,132 @@ function findTab(matches: (rt: TabRuntime) => boolean): TabRuntime | null {
 function addTab(rt: TabRuntime): void {
   tabRuntimes.set(rt.id, rt);
   _tabIds.update((list) => [...list, rt.id]);
+  sessionChanged();
 }
 
 function activateTab(rt: TabRuntime): void {
   const currentId = _activeTabId();
   if (currentId && currentId !== rt.id) flushTabEditorOnly(currentId);
   batch(() => {
+    if (rt.id === _besideTabId()) {
+      // It shows in the other pane already: that pane becomes the active one.
+      _besideTabId.set(currentId);
+      _activeOnRight.update((right) => !right);
+    }
     _activeTabId.set(rt.id);
     _selectedTreeId.set(treeIdOf(rt.path()));
     _galleryOpen.set(false);
     _workspaceReady.set(true);
   });
+  sessionChanged();
 }
 
-async function loadDocument(filePath: string, identity: string): Promise<TabRuntime | null> {
+/* ── Going to a Place in a Document ── */
+
+/** A place in a document its view is to show. */
+export interface Reveal {
+  tabId: string;
+  /** The line in the source, from 1. */
+  line: number;
+  /** The text to show there. */
+  text: string;
+  /** How many times the source has that text before it. */
+  before: number;
+  /** Marks the text and opens the find bar with it; a heading or link is only scrolled to. */
+  find: boolean;
+}
+
+const _reveal = signal<Reveal | null>(null);
+
+/** Runs `show` with the place the tab is asked to go to, once its view is `showing`. */
+export function onReveal(tabId: string, showing: () => boolean, show: (place: Reveal) => void): void {
+  effect(() => {
+    const place = _reveal();
+    if (place?.tabId !== tabId || !showing()) return;
+    untracked(() => {
+      _reveal.set(null);
+      show(place);
+    });
+  });
+}
+
+/** Shows a place of an open document. */
+export function revealInTab(tabId: string, line: number, text: string, find = false): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  flushTabEditorOnly(tabId);
+  const source = rt.kind() === "csv" ? "" : (rt.office?.searchText() ?? tabMarkdownDoc(tabId).source());
+  let before = 0;
+  for (const passed of source.split("\n", line - 1)) before += findMatches(passed, text).length;
+  _reveal.set({ tabId, line, text, before, find });
+  selectTab(tabId);
+}
+
+/** Opens a document at a place in it. */
+export async function openFileAt(filePath: string, line: number, text: string, find = false): Promise<void> {
+  const tab = await openFileFromDisk(filePath);
+  if (tab) revealInTab(tab.id, line, text, find);
+}
+
+/* ── Split View ── */
+
+/** Opens a document to the right of the active one. */
+export async function openFileBeside(filePath: string): Promise<void> {
+  const rt = await openDocument(filePath);
+  if (!rt) return;
+  if (_activeTabId() === null) activateTab(rt);
+  else openBeside(rt.id);
+}
+
+
+/** Shows a document to the right of the active one: the given one, else the tab after it. */
+export function openBeside(tabId?: string): void {
+  const active = getRuntime(_activeTabId());
+  const ids = _tabIds();
+  const next = ids[(ids.indexOf(active?.id ?? "") + 1) % ids.length];
+  const other = getRuntime(tabId && tabId !== active?.id ? tabId : next);
+  if (!active || !other || other === active) {
+    showToast("Open a second document to see two side by side", { tone: "info" });
+    return;
+  }
+  flushTabEditorOnly(active.id);
+  animateLayoutChange();
+  batch(() => {
+    _besideTabId.set(active.id);
+    _activeOnRight.set(true);
+    _activeTabId.set(other.id);
+    _selectedTreeId.set(treeIdOf(other.path()));
+  });
+  sessionChanged();
+}
+
+/** Goes back to one document: the active one. */
+export function closeSplit(): void {
+  if (_besideTabId() === null) return;
+  flushTabEditorOnly(_besideTabId()!);
+  animateLayoutChange();
+  batch(() => {
+    _besideTabId.set(null);
+    _activeOnRight.set(false);
+  });
+  sessionChanged();
+}
+
+/** Makes a pane the active one, as a press in it does. */
+export function focusPane(side: "left" | "right"): void {
+  const id = paneTabId(side);
+  if (id && id !== _activeTabId()) selectTab(id);
+}
+
+async function loadDocument(filePath: string, identity: string, quiet: boolean): Promise<TabRuntime | null> {
   try {
     const rt = await loadTabRuntimeFromDisk(filePath, identity);
     await preferencesReady;
     batch(() => {
       addTab(rt);
-      recordRecentFile(filePath, rt.kind());
+      if (!quiet) recordRecentFile(filePath, rt.kind());
     });
-    if (rt.viewMode() === "reading") {
+    if (rt.viewMode() === "reading" && !quiet) {
       showToast("Opened large note in fast Reading View", {
         description: "Switch to Live or Source anytime from the top bar.",
         tone: "info",
@@ -986,6 +1422,7 @@ async function loadDocument(filePath: string, identity: string): Promise<TabRunt
     return rt;
   } catch (err) {
     if (!(await fs.exists(filePath))) forgetRecentFile(filePath);
+    if (quiet) return null;
     showToast(`Could not open “${getFileName(filePath)}”`, {
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
@@ -995,7 +1432,7 @@ async function loadDocument(filePath: string, identity: string): Promise<TabRunt
 }
 
 /** The tab of a file: the one that is open, or a new one. A file is never open twice. */
-async function openDocument(filePath: string): Promise<TabRuntime | null> {
+async function openDocument(filePath: string, { quiet = false } = {}): Promise<TabRuntime | null> {
   const resolved = path.resolve(filePath);
   const shown = findTab((rt) => samePath(rt.path(), resolved));
   if (shown) return shown;
@@ -1006,7 +1443,7 @@ async function openDocument(filePath: string): Promise<TabRuntime | null> {
   const pending = opening.get(identity);
   if (pending) return pending;
 
-  const loading = loadDocument(resolved, identity);
+  const loading = loadDocument(resolved, identity, quiet);
   opening.set(identity, loading);
   try {
     return await loading;
@@ -1040,7 +1477,7 @@ export async function pickAndOpenFiles(): Promise<void> {
   pickingFiles = true;
   try {
     const active = getRuntime(_activeTabId())?.path();
-    const start = active ? path.dirname(active) : _vaultRoot() ?? safeHomeDir();
+    const start = active ? path.dirname(active) : vaultRoot() ?? safeHomeDir();
     const picked = await pickNativeFiles(start);
     if (picked) await openFilesFromDisk(picked);
     else await openPickedCopies();
@@ -1074,7 +1511,7 @@ async function openPickedCopies(): Promise<void> {
 }
 
 /** Opens a document that has no file yet. It counts as changed once the user edits it. */
-function openNewTab(title: string, kind: DocumentKind, content: string): DocumentTab {
+function openNewTab(title: string, kind: DocumentKind, content: string, office: OfficeDocument | null = null): DocumentTab {
   const rt = createTabRuntime({
     path: null,
     identity: null,
@@ -1084,6 +1521,7 @@ function openNewTab(title: string, kind: DocumentKind, content: string): Documen
     savedContent: content,
     viewMode: defaultViewMode(kind),
     lastSavedAt: null,
+    office,
   });
   openRequests++;
   batch(() => {
@@ -1093,7 +1531,49 @@ function openNewTab(title: string, kind: DocumentKind, content: string): Documen
   return snapshotTab(rt);
 }
 
-const EXTENSION_OF_KIND: Record<DocumentKind, string> = { markdown: ".md", mdx: ".mdx", csv: ".csv" };
+const EXTENSION_OF_KIND: Record<DocumentKind, string> = {
+  markdown: ".md",
+  mdx: ".mdx",
+  csv: ".csv",
+  docx: ".docx",
+  xlsx: ".xlsx",
+};
+
+/** A new document without a file. */
+async function openUntitled(title: string, kind: DocumentKind, heading: string): Promise<DocumentTab> {
+  if (isOfficeKind(kind)) return openNewTab(title, kind, "", await blankOffice(kind));
+  return openNewTab(title, kind, newDocumentContent(kind, heading));
+}
+
+/** Opens a workbook with what a CSV tab has, for formulas, formats and charts. The CSV file stays as it is. */
+export async function openCsvAsWorkbook(tabId: string): Promise<void> {
+  const rt = getRuntime(tabId);
+  if (rt?.kind() !== "csv") return;
+  try {
+    const { headers, rows } = parseCsv(flushTabContent(tabId), undefined, rt.path());
+    const { name } = path.parse(rt.title());
+    openNewTab(`${name}.xlsx`, "xlsx", "", await OpenSheet.fromRows([headers, ...rows], name));
+  } catch (err) {
+    showToast("Could not make a workbook of this table", {
+      description: err instanceof Error ? err.message : String(err),
+      tone: "danger",
+    });
+  }
+}
+
+/** A new document as a file. */
+async function writeNewFile(filePath: string, kind: DocumentKind): Promise<void> {
+  if (!isOfficeKind(kind)) {
+    await fs.writeFile(filePath, newDocumentContent(kind, path.parse(filePath).name));
+    return;
+  }
+  const blank = await blankOffice(kind);
+  try {
+    await blank.save(filePath);
+  } finally {
+    blank.dispose();
+  }
+}
 
 function newDocumentContent(kind: DocumentKind, title: string): string {
   if (kind === "csv") return "Name,Category,Value,Status\nItem A,Core,120,Active\nItem B,Growth,85,Planned\n";
@@ -1117,12 +1597,16 @@ async function freeFilePath(folder: string, name: string): Promise<string> {
   return candidate;
 }
 
-/** Creates a file in the vault (folders in its name included), or an untitled tab without a name or a vault. */
+/**
+ * Creates a file in `folder` (folders in its name included), else in the folder of the workspace the active document
+ * belongs to. Without a name or a workspace it is an untitled tab.
+ */
 export async function createNewDocument(
   fileName?: string,
   kindOverride?: DocumentKind,
+  folder?: string | null,
 ): Promise<DocumentTab | null> {
-  const root = _vaultRoot();
+  const root = folder ?? vaultRoot(getRuntime(_activeTabId())?.path());
   const parts = (fileName ?? "")
     .split(/[\\/]/)
     .map(sanitizeFileName)
@@ -1135,14 +1619,14 @@ export async function createNewDocument(
 
   if (!typedName || !root) {
     if (typedName) {
-      return openNewTab(typedKind ? typedName : typedName + extension, kind, newDocumentContent(kind, typedName));
+      return openUntitled(typedKind ? typedName : typedName + extension, kind, typedName);
     }
     let n = 1;
     let title = "";
     do {
       title = `Untitled-${n++}${extension}`;
     } while (findTab((rt) => rt.title() === title) || (root && (await fs.exists(path.join(root, title)))));
-    return openNewTab(title, kind, newDocumentContent(kind, "Untitled Note"));
+    return openUntitled(title, kind, "Untitled Note");
   }
 
   const finalName = typedKind ? typedName : typedName + extension;
@@ -1153,7 +1637,7 @@ export async function createNewDocument(
       return await openFileFromDisk(targetPath);
     }
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
-    await fs.writeFile(targetPath, newDocumentContent(kind, path.parse(finalName).name));
+    await writeNewFile(targetPath, kind);
     await refreshVault();
     return await openFileFromDisk(targetPath);
   } catch (err) {
@@ -1225,15 +1709,24 @@ function removeTab(rt: TabRuntime): void {
   const next = ids.filter((id) => id !== rt.id);
   tabRuntimes.delete(rt.id);
   batch(() => {
+    const besideId = _besideTabId();
     if (_activeTabId() === rt.id) {
-      const neighbor = getRuntime(next[Math.min(index, next.length - 1)]);
+      // Closing one of two panes leaves the other.
+      const neighbor = getRuntime(besideId ?? next[Math.min(index, next.length - 1)]);
       _activeTabId.set(neighbor?.id ?? null);
       _selectedTreeId.set(treeIdOf(neighbor?.path() ?? null));
     }
+    if (besideId !== null && (besideId === rt.id || besideId === _activeTabId())) {
+      _besideTabId.set(null);
+      _activeOnRight.set(false);
+    }
     _tabIds.set(next);
   });
+  sessionChanged();
   disposeCsvSheet(rt);
   disposeMarkdownDoc(rt);
+  rt.office?.dispose();
+  rt.office = null;
 }
 
 let leaving: Promise<boolean> | null = null;
@@ -1249,6 +1742,7 @@ export function settleAllEdits(): Promise<boolean> {
       if (!savesItself(rt)) activateTab(rt);
       if (!(await settleEdits(rt))) return false;
     }
+    await storeSession();
     return true;
   })().finally(() => {
     leaving = null;
@@ -1259,7 +1753,7 @@ export function settleAllEdits(): Promise<boolean> {
 export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  if (rt.viewMode() === mode) return;
+  if (rt.viewMode() === mode || !viewModesOf(rt.kind()).includes(mode)) return;
   // CSV table <-> a4 reads straight from Rust CsvSheet; Markdown reading <-> a4 reads straight
   // from Rust MarkdownDoc. Only materialize full JS strings when entering Live or Source editors!
   if (mode === "source" || mode === "live") {
@@ -1272,6 +1766,7 @@ export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
     rt.viewMode.set(mode);
     rt.externalRevision.update((r) => r + 1);
   });
+  sessionChanged();
 }
 
 /** Goes to a view, or back from it to the one before. */
@@ -1419,11 +1914,29 @@ export function deleteCsvTabRow(tabId: string, sourceRow: number): void {
   if (row) commitCsvEdit(rt, [{ kind: "csv-del-row", rowIndex: sourceRow, row, blankAbove }]);
 }
 
-export function appendCsvTabColumn(tabId: string, title: string): void {
+export function insertCsvTabColumn(tabId: string, at: number, title: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const colIndex = tabCsvSheet(tabId).appendColumn(title);
+  const colIndex = tabCsvSheet(tabId).insertColumn(at, title);
   commitCsvEdit(rt, [{ kind: "csv-add-col", colIndex, header: title }]);
+}
+
+/** Deletes a column. False for a table's only one, which stays. */
+export function deleteCsvTabColumn(tabId: string, colIndex: number): boolean {
+  const rt = getRuntime(tabId);
+  if (!rt) return false;
+  const sheet = tabCsvSheet(tabId);
+  const header = sheet.headers()[colIndex] ?? "";
+  const cells = sheet.deleteColumn(colIndex);
+  if (!cells) return false;
+  commitCsvEdit(rt, [{ kind: "csv-del-col", colIndex, header, cells }]);
+  return true;
+}
+
+export function renameCsvTabColumn(tabId: string, colIndex: number, title: string): void {
+  const rt = getRuntime(tabId);
+  const prev = rt && tabCsvSheet(tabId).renameColumn(colIndex, title);
+  if (rt && typeof prev === "string") commitCsvEdit(rt, [{ kind: "csv-rename-col", colIndex, prev, next: title }]);
 }
 
 /** Takes an edit back or makes it again. False when the text is no longer the one it was made in. */
@@ -1451,9 +1964,11 @@ function replayEntry(rt: TabRuntime, entry: UndoEntry, direction: "undo" | "redo
   const sheet = tabCsvSheet(rt.id);
   if (entry.kind === "csv-cell") {
     sheet.updateCell(entry.row, entry.col, undoing ? entry.prev : entry.next);
-  } else if (entry.kind === "csv-add-col") {
-    if (undoing) sheet.popColumn();
-    else sheet.appendColumn(entry.header);
+  } else if (entry.kind === "csv-rename-col") {
+    sheet.renameColumn(entry.colIndex, undoing ? entry.prev : entry.next);
+  } else if (entry.kind === "csv-add-col" || entry.kind === "csv-del-col") {
+    if ((entry.kind === "csv-add-col") === undoing) sheet.deleteColumn(entry.colIndex);
+    else sheet.insertColumn(entry.colIndex, entry.header, entry.kind === "csv-del-col" ? entry.cells : null);
   } else if ((entry.kind === "csv-add-row") === undoing) {
     sheet.deleteRow(entry.rowIndex);
   } else {
@@ -1523,7 +2038,7 @@ export function saveTab(tabId: string, options: SaveOptions = {}): Promise<boole
 /** Where a document without a file is saved: in the vault, else where the user says. */
 async function chooseNewFilePath(rt: TabRuntime): Promise<string | null> {
   const name = sanitizeFileName(rt.title());
-  const root = _vaultRoot();
+  const root = vaultRoot();
   if (root) return freeFilePath(root, name);
   const picked = await pickNativeSaveFile(name, path.extname(name).slice(1), safeHomeDir());
   return picked === undefined ? freeFilePath(safeHomeDir(), name) : picked;
@@ -1534,7 +2049,7 @@ async function mayReplaceFile(rt: TabRuntime, filePath: string, background: bool
   const stamp = await readDiskStamp(filePath);
   if (!stamp || !rt.diskStamp || sameStamp(stamp, rt.diskStamp)) return true;
   if (background && sameStamp(stamp, rt.heldStamp)) return false;
-  if (rt.kind() !== "csv" && rt.mdContentMaterialized) {
+  if (rt.kind() !== "csv" && !rt.office && rt.mdContentMaterialized) {
     // Backup and sync programs touch files without changing them.
     const onDisk = await MarkdownDoc.fromFileAsync(filePath).catch(() => null);
     const same = onDisk?.source() === rt.savedContent();
@@ -1557,7 +2072,30 @@ async function mayReplaceFile(rt: TabRuntime, filePath: string, background: bool
   return false;
 }
 
+/** Asks before a save would leave out something the file has. Autosave does not ask: it leaves the file alone. */
+async function mayLeaveOut(rt: TabRuntime, filePath: string, background: boolean): Promise<boolean> {
+  const losses = rt.office?.losses(filePath) ?? [];
+  const key = losses.join("\n");
+  if (losses.length === 0 || key === rt.acceptedLosses) return true;
+  if (background) return false;
+  const answer = await chooseAction({
+    title: `Some of “${rt.title()}” would be lost`,
+    description: `${losses.join(" ")} The file keeps them if you don't save.`,
+    actions: [
+      { id: "save", label: "Save without them", role: "destructive" },
+      { id: "cancel", label: "Cancel", role: "cancel" },
+    ],
+  });
+  if (answer !== "save") return false;
+  rt.acceptedLosses = key;
+  return true;
+}
+
 async function writeDocument(rt: TabRuntime, filePath: string): Promise<string | null> {
+  if (rt.office) {
+    await rt.office.save(filePath);
+    return null;
+  }
   if (rt.kind() === "csv" && rt.csvSheet && (rt.csvSerializationPending || !rt.csvContentMaterialized)) {
     // Stream directly from Rust CsvSheet arena via BufWriter off-thread (0 JS string, no 8 MiB cap!)
     await rt.csvSheet.saveToFileAsync(filePath, rt.format);
@@ -1586,6 +2124,7 @@ async function writeTab(rt: TabRuntime, { quiet, background = false }: SaveOptio
         throw new Error("That file is open in another tab. Save under another name.");
       }
     }
+    if (!(await mayLeaveOut(rt, targetPath, background))) return false;
 
     _saveStatus.set("saving");
     const revision = rt.revision;
@@ -1638,9 +2177,9 @@ export async function saveActiveTab(): Promise<boolean> {
   return saveTab(id);
 }
 
-/** The vault's note of that name or path, with or without its extension. */
-function findNote(target: string): string | null {
-  const index = _vaultNoteIndex();
+/** The workspace's note of that name or path, with or without its extension, as the document at `docPath` links to it. */
+export function findNote(target: string, docPath?: string | null): string | null {
+  const index = vaultNoteIndex(docPath);
   const key = target.replace(/\\/g, "/").replace(/^(\.?\/)+/, "").toLowerCase();
   for (const ext of ["", ".md", ".mdx", ".csv"]) {
     const found = index.get(key + ext);
@@ -1650,18 +2189,19 @@ function findNote(target: string): string | null {
 }
 
 /** Resolves an Obsidian `[[Wikilink]]` target inside the vault and opens it (creating if missing). */
-export async function openWikilink(rawTarget: string): Promise<void> {
+export async function openWikilink(rawTarget: string, docPath?: string | null): Promise<void> {
   const cleanTarget = rawTarget.split("|")[0].split("#")[0].trim();
   if (!cleanTarget) return;
 
-  const found = findNote(cleanTarget);
+  const from = docPath ?? getRuntime(_activeTabId())?.path();
+  const found = findNote(cleanTarget, from);
 
   if (found) {
     await openFileFromDisk(found);
     return;
   }
 
-  const root = _vaultRoot();
+  const root = vaultRoot(from);
   if (!root) {
     showToast(`Unresolved link “${cleanTarget}”`, {
       description: "Open a vault folder to resolve or create linked notes.",
@@ -1670,7 +2210,7 @@ export async function openWikilink(rawTarget: string): Promise<void> {
     return;
   }
 
-  const created = await createNewDocument(cleanTarget, "markdown");
+  const created = await createNewDocument(cleanTarget, "markdown", root);
   if (created) {
     showToast(`Created linked note “${created.title}”`, { tone: "info", timeout: 2400 });
   }
@@ -1687,7 +2227,7 @@ export async function openNoteLink(docPath: string | null, href: string): Promis
   if (!target) return;
   const filePath = /^file:/i.test(href)
     ? fileUriToPath(href.split("#")[0])
-    : path.resolve(docPath ? path.dirname(docPath) : _vaultRoot() ?? ".", target);
+    : path.resolve(docPath ? path.dirname(docPath) : vaultRoot() ?? ".", target);
   for (const candidate of [filePath, `${filePath}.md`]) {
     if (!isSupportedDocument(candidate) || !(await fs.exists(candidate))) continue;
     await openFileFromDisk(candidate);
@@ -1697,7 +2237,7 @@ export async function openNoteLink(docPath: string | null, href: string): Promis
     await revealFile(filePath);
     return;
   }
-  const note = findNote(target);
+  const note = findNote(target, docPath);
   if (note) {
     await openFileFromDisk(note);
     return;
@@ -1716,6 +2256,10 @@ export async function renameVaultFile(oldPath: string, newBaseName: string): Pro
   const identity = await fileIdentity(oldPath);
   const rt = findTab((tab) => tab.identity === identity);
   try {
+    const [before, after] = [oldPath, targetPath].map((file) => classifyDocument(file) ?? "markdown");
+    if (before !== after && (isOfficeKind(before) || isOfficeKind(after))) {
+      throw new Error(`A ${documentKindLabel(isOfficeKind(before) ? before : after)} file is no other kind by its name alone.`);
+    }
     // Only the letter case may differ: that is the same file, not one in the way.
     if ((await fs.exists(targetPath)) && (await fileIdentity(targetPath)) !== identity) {
       throw new Error(`This folder already has a file named “${name}”.`);
@@ -1840,17 +2384,17 @@ export async function openDroppedFiles(
   const images: string[] = [];
   const documents: string[] = [];
   const unsupported: string[] = [];
-  let folder: string | null = null;
+  const folders: string[] = [];
   for (const uri of uris) {
     const filePath = fileUriToPath(uri);
-    if (await isFolder(filePath)) folder = filePath;
+    if (await isFolder(filePath)) folders.push(filePath);
     else if (isImageFile(filePath)) images.push(filePath);
     else if (isSupportedDocument(filePath)) documents.push(filePath);
     else unsupported.push(getFileName(filePath));
   }
   if (images.length > 0) await takeImages(images);
   await openFilesFromDisk(documents);
-  if (folder) await openVaultFolder(folder, { autoOpenFirst: true });
+  for (const folder of folders) await addWorkspaceFolder(folder);
   if (unsupported.length > 0) {
     showToast("CommaHash can't open this file type", { description: unsupported.join(", "), tone: "warning" });
   }
@@ -1925,9 +2469,6 @@ export function setA4IncludeFrontmatter(include: boolean): void {
 export function setA4Zoom(zoom: number): void {
   _a4Zoom.set(Math.max(0.65, Math.min(1.4, Number(zoom.toFixed(2)))));
 }
-export function setA4PrintPaper(printWhite: boolean): void {
-  _a4PrintPaper.set(printWhite);
-}
 
 export function openCommandPalette(mode: "all" | "files" = "all"): void {
   batch(() => {
@@ -1943,10 +2484,8 @@ export function setOpenFolderDialogOpen(open: boolean): void {
   _openFolderDialogOpen.set(open);
 }
 export function setNewFileDialogOpen(open: boolean, folderPath?: string): void {
-  const root = _vaultRoot();
   batch(() => {
-    const inVault = open && folderPath && root && isInsideFolder(root, folderPath);
-    _newFileFolder.set(inVault ? relativeMarkdownPath(root, folderPath) : "");
+    _newFileFolder.set((open && folderPath) || null);
     _newFileDialogOpen.set(open);
   });
 }
@@ -1957,7 +2496,7 @@ export function openExportDialog(format: "pdf" | "docx" = "pdf"): void {
   const id = _activeTabId();
   if (id) flushTabEditorOnly(id);
   batch(() => {
-    _exportDefaultFormat.set(format);
+    _exportDefaultFormat.set(id && isOfficeKind(getRuntime(id)!.kind()) ? "pdf" : format);
     _exportDialogOpen.set(true);
   });
 }
@@ -1966,6 +2505,21 @@ export function closeExportDialog(): void {
 }
 export function setDefaultAppsDialogOpen(open: boolean): void {
   _defaultAppsDialogOpen.set(open);
+}
+export function setSettingsDialogOpen(open: boolean): void {
+  _settingsDialogOpen.set(open);
+}
+/** Shows files or the search in the sidebar, which opens for it. */
+export function setSidebarView(view: SidebarView): void {
+  batch(() => {
+    _sidebarView.set(view);
+    _sidebarOpen.set(true);
+  });
+}
+/** Opens a panel beside the document; the one that shows closes. */
+export function toggleSidePanel(panel: SidePanel): void {
+  animateLayoutChange();
+  _sidePanel.update((shown) => (shown === panel ? null : panel));
 }
 export function setGalleryOpen(open: boolean): void {
   _galleryOpen.set(open);

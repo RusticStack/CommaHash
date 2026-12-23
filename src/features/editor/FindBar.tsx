@@ -1,6 +1,7 @@
-import { cleanup, effect, keymap, Text, View, type InputRef, type JSX } from "nsh";
+import { cleanup, effect, keymap, signal, Text, View, type InputRef, type JSX } from "nsh";
 import { dialogOpen } from "../../store";
-import { IconButton, Input } from "../../ui";
+import { Button, IconButton, Input } from "../../ui";
+import type { SessionFind } from "./sessionFind";
 
 /** Runs `find` on Ctrl+F while `showing()`: a view of a tab stays mounted while another one covers it. */
 export function bindFindKey(showing: () => boolean, find: () => void): void {
@@ -76,5 +77,54 @@ export function FindBar(props: {
       </Text>
       <IconButton icon="x" size="xs" accessibilityLabel="Close find bar" onPress={props.onClose} />
     </View>
+  );
+}
+
+/** What a `FindBar` has for replacing. */
+export function ReplaceControls(props: {
+  disabled: boolean;
+  onReplace: (text: string) => void;
+  onReplaceAll: (text: string) => void;
+}) {
+  const text = signal("");
+  return (
+    <>
+      <Input
+        variant="soft"
+        value={text()}
+        onChange={text.set}
+        placeholder="Replace with…"
+        accessibilityLabel="Replace text"
+        size="xs"
+        class="w-44"
+      />
+      <Button variant="secondary" size="xs" label="Replace" disabled={props.disabled} onPress={() => props.onReplace(text())} />
+      <Button variant="secondary" size="xs" label="All" disabled={props.disabled} onPress={() => props.onReplaceAll(text())} />
+    </>
+  );
+}
+
+/** The bar for a rich editor's `createSessionFind`. */
+export function SessionFindBar(props: { find: SessionFind; placeholder: string }) {
+  return (
+    <If when={props.find.isOpen()}>
+      <FindBar
+        ref={(input) => props.find.takeInput(input)}
+        query={props.find.query()}
+        onQueryChange={(query) => props.find.setQuery(query)}
+        placeholder={props.placeholder}
+        count={props.find.count()}
+        current={props.find.current()}
+        onNext={() => props.find.step(1)}
+        onPrevious={() => props.find.step(-1)}
+        onClose={() => props.find.close()}
+      >
+        <ReplaceControls
+          disabled={props.find.count() === 0}
+          onReplace={(text) => props.find.replace(text)}
+          onReplaceAll={(text) => props.find.replaceAll(text)}
+        />
+      </FindBar>
+    </If>
   );
 }

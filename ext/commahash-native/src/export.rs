@@ -521,39 +521,11 @@ fn callout_pdf_colors(tone: &str) -> (PdfColor, PdfColor) {
     }
 }
 
-fn helv_width_unit(byte: u8) -> f64 {
-    match byte {
-        b'i' | b'l' | b'I' | b'1' | b'.' | b',' | b':' | b';' | b'!' | b'|' | b'\'' | b'`'
-        | b' ' => 0.28,
-        b'f' | b'j' | b'r' | b't' | b'(' | b')' | b'-' | b'[' | b']' => 0.35,
-        b'm' | b'w' | b'M' | b'W' | b'@' | b'#' | b'%' | b'&' => 0.82,
-        b'A'..=b'Z' => 0.66,
-        _ => 0.54,
-    }
-}
-
 fn measure_width(text: &str, font: PdfFont, size: f64) -> f64 {
-    if text.is_empty() {
-        return 0.0;
-    }
     if matches!(font, PdfFont::F4 | PdfFont::F5) {
         return text.chars().count() as f64 * size * 0.6;
     }
-    let scale = if matches!(font, PdfFont::F2) {
-        size * 1.05
-    } else {
-        size
-    };
-    let mut units = 0.0f64;
-    for ch in text.chars() {
-        let u = if ch.is_ascii() {
-            helv_width_unit(ch as u8)
-        } else {
-            0.54
-        };
-        units += u;
-    }
-    units * scale
+    crate::workbook::helvetica_width(text, matches!(font, PdfFont::F2), size)
 }
 
 fn wrap_text(text: &str, max_width: f64, font: PdfFont, size: f64) -> Vec<String> {
@@ -628,18 +600,21 @@ fn push_pdf_text(out: &mut String, input: &str) {
             '(' => out.push_str("\\("),
             ')' => out.push_str("\\)"),
             ' '..='~' => out.push(ch),
-            '\u{2018}' | '\u{2019}' => out.push('\''),
-            '\u{201C}' | '\u{201D}' => out.push('"'),
-            '\u{2014}' => out.push_str(" -- "),
-            '\u{2013}' => out.push('-'),
-            '\u{2026}' => out.push_str("..."),
-            '\u{2022}' => out.push('*'),
-            '\u{00B7}' => out.push_str(" | "),
+            '\t' | '\u{2009}' | '\u{202F}' => out.push(' '),
             '\u{2611}' => out.push_str("[x]"),
             '\u{2610}' => out.push_str("[ ]"),
             '\u{2713}' => out.push('v'),
-            '\u{00A0}'..='\u{00FF}' => out.push(ch),
-            _ => out.push('?'),
+            '\u{2190}' => out.push_str("<-"),
+            '\u{2192}' => out.push_str("->"),
+            '\u{2212}' => out.push('-'),
+            '\u{2264}' => out.push_str("<="),
+            '\u{2265}' => out.push_str(">="),
+            _ => match crate::textio::windows_1252_code(ch) {
+                Some(code) => {
+                    let _ = write!(out, "\\{code:03o}");
+                }
+                None => out.push('?'),
+            },
         }
     }
 }
@@ -1845,7 +1820,7 @@ fn render_markdown_pdf_streams_from_blocks(
                         Some(true) => "[x] ".to_owned(),
                         Some(false) => "[ ] ".to_owned(),
                         None if block.ordered => format!("{}. ", idx + 1),
-                        None => "* ".to_owned(),
+                        None => "\u{2022} ".to_owned(),
                     };
                     let text = concat_runs_text(&item.runs);
                     let lines =
@@ -1979,16 +1954,16 @@ pub fn render_markdown_pdf_streams_internal(
 /* ── Native Rust Image Loader, ZIP/DOCX Binary Writer & Parallel PDF 1.4 Writer ── */
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RasterFormat {
+pub(crate) enum RasterFormat {
     Png,
     Jpeg,
 }
 
-struct LoadedRaster {
+pub(crate) struct LoadedRaster {
     format: RasterFormat,
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     ext: &'static str,
 }
 
@@ -2003,7 +1978,7 @@ struct PdfImageItem {
     image: LoadedRaster,
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = 0u32;
     let mut bits = 0u32;
@@ -2057,7 +2032,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn file_uri_to_local_path(uri: &str) -> PathBuf {
+pub(crate) fn file_uri_to_local_path(uri: &str) -> PathBuf {
     let stripped = uri
         .strip_prefix("file:///")
         .or_else(|| uri.strip_prefix("file://"))
@@ -2079,7 +2054,7 @@ fn file_uri_to_local_path(uri: &str) -> PathBuf {
     }
 }
 
-fn inspect_raster_bytes(bytes: Vec<u8>) -> Option<LoadedRaster> {
+pub(crate) fn inspect_raster_bytes(bytes: Vec<u8>) -> Option<LoadedRaster> {
     if bytes.len() < 24 {
         return None;
     }
@@ -2542,7 +2517,7 @@ pub(crate) fn build_markdown_docx_bytes(
 
 /* ── Native Rust Parallel PDF 1.4 Binary Writer ── */
 
-fn zlib_compress_fast(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn zlib_compress_fast(raw: &[u8]) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(
         Vec::with_capacity((raw.len() / 3).max(64)),
         Compression::fast(),
@@ -2554,6 +2529,20 @@ fn zlib_compress_fast(raw: &[u8]) -> Vec<u8> {
 fn build_pdf_from_compressed_pages(
     compressed_pages: Vec<Vec<u8>>,
     images: &[PdfImageItem],
+) -> Vec<u8> {
+    build_sized_pdf(compressed_pages, images, (A4_WIDTH, A4_HEIGHT))
+}
+
+/// Assembles pages of any size, given in points. Their streams can use the fonts F1 to F5.
+pub(crate) fn pdf_from_streams(streams: &[String], page: (f64, f64)) -> Vec<u8> {
+    let compressed = streams.iter().map(|s| zlib_compress_fast(s.as_bytes()));
+    build_sized_pdf(compressed.collect(), &[], page)
+}
+
+fn build_sized_pdf(
+    compressed_pages: Vec<Vec<u8>>,
+    images: &[PdfImageItem],
+    page: (f64, f64),
 ) -> Vec<u8> {
     let total_pages = compressed_pages.len();
     let mut objects: Vec<Vec<u8>> = Vec::with_capacity(8 + images.len() * 2 + total_pages * 2);
@@ -2666,7 +2655,7 @@ fn build_pdf_from_compressed_pages(
     let resources_dict = format!(
         "<< /Font << /F1 {f1} 0 R /F2 {f2} 0 R /F3 {f3} 0 R /F4 {f4} 0 R /F5 {f5} 0 R >>{xobj_dict} >>"
     );
-    let media_box = format!("[0 0 {} {}]", fmt_num(A4_WIDTH), fmt_num(A4_HEIGHT));
+    let media_box = format!("[0 0 {} {}]", fmt_num(page.0), fmt_num(page.1));
 
     let mut page_obj_ids = Vec::with_capacity(total_pages);
     for stream_bytes in compressed_pages {
@@ -3301,6 +3290,16 @@ mod tests {
 
         let docx_bytes = build_csv_docx_bytes(sheet.data_ref(), "Metrics", 25.0, true, true);
         assert_eq!(&docx_bytes[0..4], b"PK\x03\x04");
+    }
+
+    #[test]
+    fn letters_with_accents_are_written_in_the_encoding_of_the_fonts() {
+        let mut out = String::new();
+        push_pdf_text(&mut out, "Educação – 5 € (já) → “ok”… 漢");
+        assert_eq!(
+            out,
+            r"Educa\347\343o \226 5 \200 \(j\341\) -> \223ok\224\205 ?"
+        );
     }
 
     #[test]

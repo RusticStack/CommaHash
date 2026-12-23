@@ -2,6 +2,54 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.7.0] — 2026-12-23
+
+### Word documents
+
+- `.docx` files open on their pages, with their margins, headers, page breaks, tables and pictures, and are edited there: styles, fonts, sizes, colors, highlights, alignment, spacing, lists, tables, links and pictures.
+- Page setup, zoom, find and replace, printing and PDF export work on them. **New document** makes one.
+- Comments, tracked changes, footnotes, fields, equations and shapes stay in the file as they are. The app names what it does not show, and asks before a save would lose something.
+
+### Excel workbooks
+
+- `.xlsx` files open as sheets with formulas that recalculate, number formats, fonts, colors, borders, merged cells, frozen rows and columns, links and comments.
+- Typing `=` suggests functions and explains their arguments; pressing or selecting cells puts them into the formula.
+- Sheets are added, renamed, moved, colored, hidden and deleted by their tabs.
+- Column, bar, line, area, pie and scatter charts are made from the selected cells.
+- Rows grow with larger, wrapped and multi-line text. A height you set stays, unless text would be cut off.
+- Sum, sort, fill, copy and paste with formulas, find and replace, undo and redo, and PDF export of a sheet.
+- **Open as Excel workbook** turns a CSV table into one, so that its formulas count.
+
+### Markdown
+
+- Notes open styled, and Live mode styles callouts, wikilinks, tags, footnotes and math as you type.
+- The page is white with dark text in both appearances. Settings has its color, the text size and the line width.
+- **Search** in the sidebar looks through every folder, Word documents included. The side panel has the outline and the notes that link to the open one.
+- Two documents show side by side.
+
+### Folders and tabs
+
+- Several folders open side by side, and the set can be saved as a workspace.
+- The documents and folders of the last time open again at startup.
+
+### CSV tables
+
+- Cells are edited in place with Return, Tab, the arrow keys and Escape. Columns are inserted, renamed and deleted from the menu.
+
+### Fixed
+
+- Escape goes to what is being edited while a message shows. It used to close the message.
+- Letters with accents, the euro sign and typographic quotes are right in PDFs of notes and CSV tables.
+- Columns aligned to the right end where they should in those PDFs, and lists have real bullets.
+- The app no longer closes when the cursor is on a link in Live mode.
+
+### Under the hood
+
+- Built with NSH 0.11.0.
+- This version is for Windows and Linux. macOS stays on v1.6.0.
+
+---
+
 ## [v1.6.0] — 2026-12-23
 
 ### Find in every view

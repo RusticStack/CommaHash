@@ -1,18 +1,27 @@
-import { computed, effect, keymap, signal, untracked, View } from "nsh";
+import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle } from "nsh";
+import { isOfficeKind } from "../../lib/office";
 import {
   activeTabId,
+  closeSplit,
   createNewDocument,
+  focusPane,
+  isSplit,
   openCommandPalette,
   openExportDialog,
+  paneTabId,
   pickAndOpenFiles,
   saveActiveTab,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setTabViewMode,
   tabDirty,
+  tabExternalRevision,
   tabIds,
   tabKind,
+  tabOffice,
+  tabTitle,
   tabViewMode,
+  viewModesOf,
   workspaceReady,
   type DocumentViewMode,
 } from "../../store";
@@ -20,8 +29,12 @@ import {
   Button,
   EmptyState,
   IconButton,
+  motionClass,
+  ResizablePanel,
+  ResizablePanelGroup,
   SegmentedTab,
   SegmentedTabs,
+  Select,
   StatusDot,
 } from "../../ui";
 import { MarkdownLiveEditor } from "../editor/MarkdownLiveEditor";
@@ -29,19 +42,48 @@ import { SourceEditor } from "../editor/SourceEditor";
 import { A4Preview } from "../preview/A4Preview";
 import { MarkdownReadingView } from "../preview/MarkdownDocumentView";
 import { CsvTableView } from "../table/CsvTableView";
+import { OpenSheet } from "../sheet/openSheet";
+import { SheetEditor } from "../sheet/SheetEditor";
+import { OpenWord } from "../word/openWord";
+import { WordEditor } from "../word/WordEditor";
+
+const MODE_LABEL: Record<DocumentViewMode, string> = {
+  live: "Live",
+  reading: "Reading",
+  source: "Source",
+  table: "Table",
+  a4: "A4",
+  page: "Page",
+  sheet: "Sheet",
+};
+
+/** The size of the document area, and the width of the left of two documents. */
+const areaSize = signal<{ width: number; height: number } | null>(null);
+const leftPaneWidth = signal<number | null>(null);
+
+/** Below this width a document's toolbar shows its views in a menu and its commands without their names. */
+const COMPACT_BELOW = 600;
+
+/** Whether the pane that shows the tab is too narrow for a toolbar with every name in it. */
+export function isCompactPane(tabId: string): boolean {
+  const total = areaSize()?.width;
+  if (!total) return false;
+  if (!isSplit()) return total < COMPACT_BELOW;
+  const left = leftPaneWidth() ?? total / 2;
+  return (paneTabId("right") === tabId ? total - left : left) < COMPACT_BELOW;
+}
 
 /**
  * Compact, reusable right-side mode switcher + dirty Save + Export trigger.
  * Subscribes only to per-tab dirty/kind/viewMode signals (zero keystroke churn).
  */
 export function DocumentModeControls(props: { tabId: string; hideExport?: boolean }) {
-  const dirty = () => tabDirty(props.tabId);
-  const kind = () => tabKind(props.tabId);
+  const modes = viewModesOf(tabKind(props.tabId));
   const mode = () => tabViewMode(props.tabId);
 
   return (
     <View class="flex-row items-center gap-1.5 shrink-0">
-      <If when={dirty()}>
+      <If when={tabDirty(props.tabId)}>
         <Button
           variant="secondary"
           size="xs"
@@ -55,64 +97,40 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
         </Button>
       </If>
 
-      <If when={kind() !== "csv"}>
-        <SegmentedTabs accessibilityLabel="Document view mode">
-          <SegmentedTab
-            label="Live"
-            selected={mode() === "live"}
-            testID="mode-live"
-            onPress={() => setTabViewMode(props.tabId, "live")}
+      <If when={modes.length > 1}>
+        <If
+          when={isCompactPane(props.tabId)}
+          else={
+            <SegmentedTabs accessibilityLabel="Document view mode">
+              <Each of={modes}>
+                {(item) => (
+                  <SegmentedTab
+                    label={MODE_LABEL[item()]}
+                    selected={mode() === item()}
+                    testID={`mode-${item()}`}
+                    onPress={() => setTabViewMode(props.tabId, item())}
+                  />
+                )}
+              </Each>
+            </SegmentedTabs>
+          }
+        >
+          <Select
+            size="xs"
+            accessibilityLabel="Document view mode"
+            items={modes.map((item) => ({ value: item, label: MODE_LABEL[item] }))}
+            value={mode()}
+            onChange={(next) => next && setTabViewMode(props.tabId, next as DocumentViewMode)}
           />
-          <SegmentedTab
-            label="Reading"
-            selected={mode() === "reading"}
-            testID="mode-reading"
-            onPress={() => setTabViewMode(props.tabId, "reading")}
-          />
-          <SegmentedTab
-            label="Source"
-            selected={mode() === "source"}
-            testID="mode-source"
-            onPress={() => setTabViewMode(props.tabId, "source")}
-          />
-          <SegmentedTab
-            label="A4"
-            selected={mode() === "a4"}
-            testID="mode-a4"
-            onPress={() => setTabViewMode(props.tabId, "a4")}
-          />
-        </SegmentedTabs>
-      </If>
-
-      <If when={kind() === "csv"}>
-        <SegmentedTabs accessibilityLabel="CSV view mode">
-          <SegmentedTab
-            label="Table"
-            selected={mode() === "table"}
-            testID="mode-table"
-            onPress={() => setTabViewMode(props.tabId, "table")}
-          />
-          <SegmentedTab
-            label="Source"
-            selected={mode() === "source"}
-            testID="mode-source"
-            onPress={() => setTabViewMode(props.tabId, "source")}
-          />
-          <SegmentedTab
-            label="A4"
-            selected={mode() === "a4"}
-            testID="mode-a4"
-            onPress={() => setTabViewMode(props.tabId, "a4")}
-          />
-        </SegmentedTabs>
+        </If>
       </If>
 
       <If when={!props.hideExport}>
         <IconButton
           icon="download"
           size="sm"
-          accessibilityLabel="Export PDF or DOCX"
-          tooltip={`Export PDF or DOCX (${keymap.label("mod+shift+e")})`}
+          accessibilityLabel={isOfficeKind(tabKind(props.tabId)) ? "Export PDF" : "Export PDF or DOCX"}
+          tooltip={`${isOfficeKind(tabKind(props.tabId)) ? "Export PDF" : "Export PDF or DOCX"} (${keymap.label("mod+shift+e")})`}
           testID="doc-export-btn"
           onPress={() => openExportDialog("pdf")}
         />
@@ -121,58 +139,107 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
   );
 }
 
+/** A Word or Excel file. One that was read again from the disk is another document, with a view of its own. */
+function OfficeSurface(props: { tabId: string }) {
+  return (
+    <Each of={[tabExternalRevision(props.tabId)]} key={(revision: number) => revision}>
+      {() => {
+        const open = untracked(() => tabOffice(props.tabId));
+        const trailing = <DocumentModeControls tabId={props.tabId} />;
+        if (open instanceof OpenWord) return <WordEditor tabId={props.tabId} open={open} trailing={trailing} />;
+        if (open instanceof OpenSheet) return <SheetEditor tabId={props.tabId} open={open} trailing={trailing} />;
+        return <View class="flex-1" />;
+      }}
+    </Each>
+  );
+}
+
 function MountedDocumentSurface(props: { tabId: string; mode: DocumentViewMode }) {
   const kind = tabKind(props.tabId);
+  if (isOfficeKind(kind)) return <OfficeSurface tabId={props.tabId} />;
   if (props.mode === "a4") return <A4Preview tabId={props.tabId} />;
   if (kind === "csv") return <CsvTableView tabId={props.tabId} />;
   if (props.mode === "reading") return <MarkdownReadingView tabId={props.tabId} />;
   return <MarkdownLiveEditor tabId={props.tabId} />;
 }
 
+type Side = "left" | "right";
+
+/** Half the band between two documents, where the handle is that resizes them. */
+const SPLIT_GAP = 3;
+const PANE_HEADER_HEIGHT = 28;
+
+/** The name of a pane's document, over it while there are two. */
+function PaneHeader(props: { side: Side }) {
+  const id = () => paneTabId(props.side);
+  const active = () => id() === activeTabId();
+  return (
+    <View style={{ height: PANE_HEADER_HEIGHT }} class="flex-row items-center justify-between gap-2 bg-card/60 pl-4 pr-1.5">
+      <Text
+        class={`min-w-0 flex-1 truncate text-xs ${motionClass.row} ${
+          active() ? "font-medium text-foreground" : "text-muted-foreground"
+        }`}
+      >
+        {id() ? tabTitle(id()!) : ""}
+      </Text>
+      <IconButton
+        icon="x"
+        size="xs"
+        accessibilityLabel={`Hide ${id() ? tabTitle(id()!) : "document"}`}
+        tooltip="Show one document"
+        onPress={() => {
+          focusPane(props.side === "left" ? "right" : "left");
+          closeSplit();
+        }}
+      />
+    </View>
+  );
+}
+
+const surfaceKey = (tabId: string, mode: DocumentViewMode) => `${tabId}\u0000${mode}`;
+
 /**
- * Central floating document canvas hosting the active surface.
+ * Central floating document canvas: one document, or two side by side.
+ * Every surface lies in one container and takes the place of its pane, so that a document that changes panes, or a
+ * pane that becomes the active one, is not made again.
  * A tab's `<SourceEditor>` is made when Source mode first shows it and stays (hidden via `display: "none"`)
  * until the tab closes: Ctrl+E is near-instant, and no tab can undo into another one's text.
  */
 export function DocumentWorkspace() {
+  const shown = computed(() => [paneTabId("left"), paneTabId("right")].filter((id) => id !== null));
+
   const sourceTabs = signal<string[]>([]);
-
-  const isSourceActive = computed(() => {
-    const id = activeTabId();
-    return Boolean(id && tabViewMode(id) === "source");
-  });
-
   effect(() => {
     const open = tabIds();
-    const showing = isSourceActive() ? activeTabId() : null;
+    const showing = shown().filter((id) => tabViewMode(id) === "source");
     const mounted = untracked(sourceTabs);
     const next = mounted.filter((id) => open.includes(id));
-    if (showing && !next.includes(showing)) next.push(showing);
+    next.push(...showing.filter((id) => !next.includes(id)));
     if (next.length !== mounted.length || next.some((id, i) => id !== mounted[i])) sourceTabs.set(next);
   });
 
-  // Keep the active tab's last non-source surface mounted (hidden via display:"none") while peeking
-  // at Source mode so Ctrl+E round-trips never destroy & re-parse RichEditor or DataTable!
-  const preservedNonSourceKey = signal<string | null>(null);
+  // A tab's last other surface stays mounted, hidden, while Source shows: Ctrl+E and back does not make it again.
+  const surfaces = signal<string[]>([]);
   effect(() => {
-    const id = activeTabId();
-    if (!id) {
-      preservedNonSourceKey.set(null);
-      return;
-    }
-    const mode = tabViewMode(id);
-    if (mode !== "source") {
-      preservedNonSourceKey.set(`${id}\u0000${mode}`);
-    } else {
-      // If user switched tabs directly while in source mode, clear stale tab's surface
-      const cur = preservedNonSourceKey();
-      if (cur && !cur.startsWith(`${id}\u0000`)) {
-        preservedNonSourceKey.set(null);
-      }
-    }
+    const before = untracked(surfaces);
+    const next = shown().flatMap((id) => {
+      const mode = tabViewMode(id);
+      if (mode !== "source") return [surfaceKey(id, mode)];
+      const kept = before.find((key) => key.startsWith(`${id}\u0000`));
+      return kept ? [kept] : [];
+    });
+    if (next.length !== before.length || next.some((key, i) => key !== before[i])) surfaces.set(next);
   });
 
-  const nonSourceSurfaceKey = () => preservedNonSourceKey();
+  /** Where a tab's surface goes. */
+  const placeOf = (id: string): ViewStyle => {
+    if (!isSplit()) return { left: 0, top: 0, right: 0, bottom: 0 };
+    const left = leftPaneWidth() ?? (areaSize()?.width ?? 0) / 2;
+    return paneTabId("right") === id
+      ? { left: left + SPLIT_GAP, top: PANE_HEADER_HEIGHT, right: 0, bottom: 0 }
+      : { left: 0, top: PANE_HEADER_HEIGHT, width: Math.max(0, left - SPLIT_GAP), bottom: 0 };
+  };
+  const sideOf = (id: string): Side => (paneTabId("right") === id ? "right" : "left");
 
   return (
     <View class="flex-1 min-w-0 min-h-0 bg-background">
@@ -187,7 +254,7 @@ export function DocumentWorkspace() {
               <EmptyState
                 icon="commaHash"
                 title="Welcome to CommaHash"
-                description={`Open a Markdown note, MDX document, or CSV sheet from the sidebar, or press ${keymap.label("mod+p")} to find one by name.`}
+                description={`Open a note, a Word document or a table from the sidebar, or press ${keymap.label("mod+p")} to find one by name.`}
                 action={
                   <>
                     <Button
@@ -235,27 +302,51 @@ export function DocumentWorkspace() {
         }
       >
         {() => (
-          <View class="flex-1 min-h-0">
-            {/* Active non-source surface (Live / Reading / Table / A4) */}
-            <View
-              style={{ display: isSourceActive() ? "none" : "flex" }}
-              class="flex-1 min-h-0 flex-col"
-            >
-              {(() => {
-                const key = nonSourceSurfaceKey();
-                if (!key) return null;
-                const sep = key.indexOf("\u0000");
-                const id = key.slice(0, sep);
-                const mode = key.slice(sep + 1) as DocumentViewMode;
-                return <MountedDocumentSurface tabId={id} mode={mode} />;
-              })()}
-            </View>
+          <View class="flex-1 min-h-0" onLayout={({ bounds }) => areaSize.set(bounds.size)}>
+            <If when={isSplit()}>
+              <ResizablePanelGroup
+                axis="horizontal"
+                handleLabel="Resize the two documents"
+                class="absolute inset-0"
+              >
+                <ResizablePanel minSize={280}>
+                  <View class="flex-1" onLayout={({ bounds }) => leftPaneWidth.set(bounds.size.width)}>
+                    <PaneHeader side="left" />
+                  </View>
+                </ResizablePanel>
+                <ResizablePanel minSize={280}>
+                  <PaneHeader side="right" />
+                </ResizablePanel>
+              </ResizablePanelGroup>
+            </If>
+
+            {/* Live / Reading / Table / A4 */}
+            <Each of={surfaces()} key={(key: string) => key}>
+              {(key) => {
+                const [id, mode] = key().split("\u0000");
+                return (
+                  <View
+                    style={{ ...placeOf(id), display: tabViewMode(id) === "source" ? "none" : "flex" }}
+                    class="absolute flex-col"
+                    onTouchStartCapture={() => focusPane(sideOf(id))}
+                    onFocusIn={() => focusPane(sideOf(id))}
+                  >
+                    <MountedDocumentSurface tabId={id} mode={mode as DocumentViewMode} />
+                  </View>
+                );
+              }}
+            </Each>
 
             <Each of={sourceTabs()} key={(id: string) => id}>
               {(id) => {
-                const showing = () => isSourceActive() && activeTabId() === id();
+                const showing = () => shown().includes(id()) && tabViewMode(id()) === "source";
                 return (
-                  <View style={{ display: showing() ? "flex" : "none" }} class="flex-1 min-h-0 flex-col">
+                  <View
+                    style={{ ...placeOf(id()), display: showing() ? "flex" : "none" }}
+                    class="absolute flex-col"
+                    onTouchStartCapture={() => focusPane(sideOf(id()))}
+                    onFocusIn={() => showing() && focusPane(sideOf(id()))}
+                  >
                     <SourceEditor tabId={id()} active={showing()} />
                   </View>
                 );

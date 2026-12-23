@@ -9,13 +9,17 @@ import type {
 } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import {
-  appendCsvTabColumn,
   activeTabId,
   appendCsvTabRow,
+  deleteCsvTabColumn,
   deleteCsvTabRow,
   dialogOpen,
+  insertCsvTabColumn,
+  onReveal,
+  openCsvAsWorkbook,
   redoTabEdit,
   registerTabFlush,
+  renameCsvTabColumn,
   tabCsvSheet,
   tabIds,
   tabRedoDepth,
@@ -41,7 +45,7 @@ import {
   showToast,
   type TableDensity,
 } from "../../ui";
-import { DocumentModeControls } from "../shell/DocumentWorkspace";
+import { DocumentModeControls, isCompactPane } from "../shell/DocumentWorkspace";
 
 const WINDOW_THRESHOLD = 160;
 const WINDOW_OVERSCAN = 64;
@@ -65,8 +69,10 @@ export function CsvTableView(props: { tabId: string }) {
   const columnOrder = signal<string[] | null>(null);
   /** What was typed for a cell and not applied yet. */
   const draft = signal<{ row: number; col: number; text: string } | null>(null);
-  const addingCol = signal(false);
-  const newColName = signal("");
+  /** The cell that is edited in its place, by the row and column the table shows it in. */
+  const editing = signal<{ row: number; column: number } | null>(null);
+  /** The column whose title is being typed: a new one at `at`, or the one there. */
+  const naming = signal<{ at: number; isNew: boolean; text: string } | null>(null);
   const density = signal<TableDensity>("comfortable");
   const visibleWindow = signal<{ start: number; end: number }>({ start: 0, end: INITIAL_WINDOW_END });
 
@@ -214,11 +220,23 @@ export function CsvTableView(props: { tabId: string }) {
     return typed && typed.row === cell.sourceRow && typed.col === cell.sourceCol ? typed.text : cell.value;
   };
 
+  const typeInCell = (text: string) => {
+    const cell = activeCell();
+    if (!cell) return;
+    draft.set(text === cell.value ? null : { row: cell.sourceRow, col: cell.sourceCol, text });
+  };
+
   const applyDraft = () => {
     const typed = draft();
     if (!typed) return;
     draft.set(null);
     updateCsvTabCell(props.tabId, typed.row, typed.col, typed.text);
+    if (/^=\S/.test(typed.text)) {
+      showToast("A CSV file keeps a formula as text", {
+        description: "Choose Open as Excel workbook in the table options to calculate it.",
+        timeout: 6000,
+      });
+    }
   };
 
   // Saving, closing and leaving the table take what was typed along.
@@ -229,6 +247,7 @@ export function CsvTableView(props: { tabId: string }) {
   });
 
   const select = (next: DataTableSelection | null) => {
+    editing.set(null);
     const row = next?.row;
     const sourceRow = draft() && typeof row === "number" ? sheet().sourceRowIndex(row) : -1;
     applyDraft();
@@ -332,12 +351,37 @@ export function CsvTableView(props: { tabId: string }) {
     }
   };
 
-  const editSelectedCell = () => {
-    if (activeCell()) setTimeout(() => cellRef?.focus(), 0);
+  /** Edits the active cell in its place. `typed` replaces what is in it, as typing over a cell does. */
+  const editSelectedCell = (typed?: string) => {
+    const cell = activeCell();
+    if (!cell) return;
+    if (typed !== undefined) draft.set({ row: cell.sourceRow, col: cell.sourceCol, text: typed });
+    const column = orderedColIndices().indexOf(cell.sourceCol);
+    selection.set({ row: cell.displayRow, column });
+    editing.set({ row: cell.displayRow, column });
   };
 
   const commitCell = () => {
+    editing.set(null);
     applyDraft();
+    tableRef?.focus();
+  };
+
+  /** Keeps what was typed and goes on to a neighbor, as Return and Tab do in a spreadsheet. */
+  const commitAndMove = (rows: number, columns: number) => {
+    const from = editing();
+    commitCell();
+    if (!from) return;
+    const row = Math.max(0, Math.min(matchedRowCount() - 1, from.row + rows));
+    const column = Math.max(0, Math.min(orderedColIndices().length - 1, from.column + columns));
+    selection.set({ row, column });
+    tableRef?.scrollToRow(row);
+    tableRef?.scrollToColumn(tableColumns()[column].key);
+  };
+
+  const cancelEdit = () => {
+    draft.set(null);
+    editing.set(null);
     tableRef?.focus();
   };
 
@@ -364,10 +408,26 @@ export function CsvTableView(props: { tabId: string }) {
   bindKeys(["mod+x"], () => void cutSelection());
   bindKeys(["mod+v"], () => void pasteIntoSelection());
   bindKeys(["delete", "backspace"], clearSelection);
-  bindKeys(["enter", "f2"], editSelectedCell);
+  bindKeys(["enter", "f2"], () => editSelectedCell());
   bindKeys(["mod+z"], () => replay(undoTabEdit), false);
   bindKeys(["mod+y", "mod+shift+z"], () => replay(redoTabEdit), false);
   bindKeys(["mod+f"], () => filterRef?.focus(), false);
+
+  onReveal(props.tabId, showing, (place) => {
+    // A cell with line breaks takes several lines of the file: its row is at the line's or before.
+    const text = place.text.toLowerCase();
+    let row = Math.min(place.line - 2, sheet().rowCount - 1);
+    for (let left = 2000; row >= 0 && left > 0; row--, left--) {
+      const column = columnsMeta().findIndex((_, col) => sheet().cellValue(row, col).toLowerCase().includes(text));
+      if (column < 0) continue;
+      filterQuery.set("");
+      sortState.set(null);
+      visibleWindow.set({ start: Math.max(0, row - WINDOW_OVERSCAN), end: row + WINDOW_OVERSCAN * 2 });
+      selection.set({ row, column: orderedColIndices().indexOf(column) });
+      setTimeout(() => tableRef?.scrollToRow(row), 0);
+      return;
+    }
+  });
 
   const addRow = () => {
     applyDraft();
@@ -389,14 +449,59 @@ export function CsvTableView(props: { tabId: string }) {
     selection.set(null);
   };
 
-  const commitNewColumn = () => {
-    const title = newColName().trim();
-    if (!title) return;
-    applyDraft();
+  /* ── Columns ── */
+
+  /** Widths and the order go by place in the file: what they say no longer fits when a column comes or goes. */
+  const columnsMoved = (from: number, by: 1 | -1) => {
     columnOrder.set(null);
-    appendCsvTabColumn(props.tabId, title);
-    newColName.set("");
-    addingCol.set(false);
+    sortState.set(null);
+    columnWidths.update((widths) => {
+      const next: Record<string, number> = {};
+      for (const [key, width] of Object.entries(widths)) {
+        const at = Number(key.slice(1));
+        if (by < 0 && at === from) continue;
+        next[`c${at >= from ? at + by : at}`] = width;
+      }
+      return next;
+    });
+  };
+
+  const askColumnName = (at: number, isNew: boolean) => {
+    applyDraft();
+    animateLayoutChange();
+    naming.set({ at, isNew, text: isNew ? "" : (columnsMeta()[at]?.title ?? "") });
+  };
+
+  const commitColumnName = () => {
+    const column = naming();
+    const title = column?.text.trim();
+    if (!column || !title) return;
+    naming.set(null);
+    if (!column.isNew) {
+      renameCsvTabColumn(props.tabId, column.at, title);
+      return;
+    }
+    columnsMoved(column.at, 1);
+    insertCsvTabColumn(props.tabId, column.at, title);
+    selection.set({ column: column.at });
+    tableRef?.scrollToColumn(`c${column.at}`);
+  };
+
+  const deleteColumn = (at: number) => {
+    applyDraft();
+    if (columnsMeta().length <= 1) {
+      showToast("A table needs at least one column", { tone: "info", timeout: 2200 });
+      return;
+    }
+    selection.set(null);
+    columnsMoved(at, -1);
+    deleteCsvTabColumn(props.tabId, at);
+  };
+
+  /** The place in the file of the selected column, else none. */
+  const selectedColumn = () => {
+    const column = selection()?.range?.active?.column ?? selection()?.column;
+    return typeof column === "number" ? orderedColIndices()[column] : undefined;
   };
 
   const fitColumn = async (key: string) => {
@@ -440,9 +545,10 @@ export function CsvTableView(props: { tabId: string }) {
             accessibilityLabel="Filter CSV rows"
             size="xs"
             testID="csv-filter-input"
-            class="w-44"
+            class={isCompactPane(props.tabId) ? "w-32" : "w-44"}
           />
 
+          <If when={!isCompactPane(props.tabId)}>
           <Badge
             label={
               filterQuery().trim()
@@ -452,6 +558,7 @@ export function CsvTableView(props: { tabId: string }) {
             tone="neutral"
             mono
           />
+          </If>
 
           <If when={sortState()}>
             <Button
@@ -495,11 +602,21 @@ export function CsvTableView(props: { tabId: string }) {
             <MenuItem
               label="Add column…"
               icon="columns"
-              onSelect={() => {
-                animateLayoutChange();
-                addingCol.set(true);
-              }}
+              onSelect={() => askColumnName(columnsMeta().length, true)}
             />
+            <MenuItem
+              label="Rename column…"
+              icon="edit"
+              disabled={selectedColumn() === undefined}
+              onSelect={() => askColumnName(selectedColumn() ?? 0, false)}
+            />
+            <MenuItem
+              label="Delete column"
+              icon="trash"
+              disabled={selectedColumn() === undefined}
+              onSelect={() => deleteColumn(selectedColumn() ?? 0)}
+            />
+            <MenuSeparator />
             <MenuItem
               label="Auto-fit columns"
               icon="sliders"
@@ -518,6 +635,11 @@ export function CsvTableView(props: { tabId: string }) {
               shortcut={keymap.label("mod+v")}
               disabled={!selection()}
               onSelect={() => void pasteIntoSelection()}
+            />
+            <MenuItem
+              label="Open as Excel workbook"
+              icon="fileSpreadsheet"
+              onSelect={() => void openCsvAsWorkbook(props.tabId)}
             />
             <MenuSeparator />
             <MenuItem
@@ -540,24 +662,34 @@ export function CsvTableView(props: { tabId: string }) {
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      {/* Optional Add Column Pill Strip */}
-      <If when={addingCol()}>
-        <View class="mx-4 mb-2 flex-row items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-2">
-          <Text class="text-xs font-medium text-muted-foreground">New column</Text>
-          <Input
-            variant="soft"
-            value={newColName()}
-            onChange={newColName.set}
-            onSubmit={commitNewColumn}
-            placeholder="e.g. Margin %"
-            accessibilityLabel="New column title"
-            size="xs"
-            autoFocus
-            class="w-48"
-          />
-          <Button variant="primary" size="xs" label="Add" onPress={commitNewColumn} />
-          <Button variant="ghost" size="xs" label="Cancel" onPress={() => addingCol.set(false)} />
-        </View>
+      <If when={naming()}>
+        {(column) => (
+          <View class="mx-4 mb-2 flex-row items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-2">
+            <Text class="text-xs font-medium text-muted-foreground">
+              {column().isNew ? "New column" : "Rename column"}
+            </Text>
+            <Input
+              variant="soft"
+              value={column().text}
+              onChange={(text) => naming.set({ ...column(), text })}
+              onSubmit={commitColumnName}
+              placeholder="e.g. Margin %"
+              accessibilityLabel="Column title"
+              size="xs"
+              autoFocus
+              testID="csv-column-title"
+              class="w-48"
+            />
+            <Button
+              variant="primary"
+              size="xs"
+              label={column().isNew ? "Add" : "Rename"}
+              disabled={!column().text.trim()}
+              onPress={commitColumnName}
+            />
+            <Button variant="ghost" size="xs" label="Cancel" onPress={() => naming.set(null)} />
+          </View>
+        )}
       </If>
 
       {/* Contextual Cell Editor Strip — appears ONLY when a cell is selected */}
@@ -569,9 +701,7 @@ export function CsvTableView(props: { tabId: string }) {
               ref={(r) => (cellRef = r)}
               variant="soft"
               value={draftText()}
-              onChange={(text) =>
-                draft.set(text === cell().value ? null : { row: cell().sourceRow, col: cell().sourceCol, text })
-              }
+              onChange={typeInCell}
               onSubmit={commitCell}
               placeholder="Edit value and press Enter…"
               accessibilityLabel="Selected cell value"
@@ -607,8 +737,15 @@ export function CsvTableView(props: { tabId: string }) {
       </If>
 
       {/* Rounded Soft Table Container */}
-      <View class="flex-1 min-h-0 px-4 pb-4 pt-1">
-        <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background">
+      <View
+        class="flex-1 min-h-0 px-4 pb-4 pt-3 bg-page"
+        onKeyDown={({ key, modifiers }) => {
+          // Typing over a cell replaces it. AltGr types characters with Control and Alt held.
+          const isShortcut = (modifiers.control || modifiers.alt || modifiers.platform) && !modifiers.altGraph;
+          if ([...key].length === 1 && !isShortcut && !editing()) editSelectedCell(key);
+        }}
+      >
+        <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-page-border/50 bg-page">
           <DataTable
             ref={(r) => (tableRef = r)}
             columns={tableColumns()}
@@ -620,6 +757,19 @@ export function CsvTableView(props: { tabId: string }) {
             density={density()}
             stripe={false}
             accessibilityLabel={`CSV table ${tabTitle(props.tabId)}`}
+            special={
+              editing() && {
+                ...editing()!,
+                render: () => (
+                  <CellInput
+                    value={draftText()}
+                    onChange={typeInCell}
+                    onCommit={commitAndMove}
+                    onCancel={cancelEdit}
+                  />
+                ),
+              }
+            }
             onSortChange={(s) => {
               sortState.set(s);
               visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
@@ -660,6 +810,24 @@ export function CsvTableView(props: { tabId: string }) {
                     onSelect: () => void fitColumn(colDef.key),
                   },
                   { type: "separator" },
+                  colIdx != null && {
+                    label: "Insert Column Left…",
+                    onSelect: () => askColumnName(orderedColIndices()[colIdx], true),
+                  },
+                  colIdx != null && {
+                    label: "Insert Column Right…",
+                    onSelect: () => askColumnName(orderedColIndices()[colIdx] + 1, true),
+                  },
+                  colIdx != null && {
+                    label: "Rename Column…",
+                    onSelect: () => askColumnName(orderedColIndices()[colIdx], false),
+                  },
+                  colDef && {
+                    label: `Delete Column “${colDef.title}”`,
+                    destructive: true,
+                    onSelect: () => deleteColumn(orderedColIndices()[colIdx!]),
+                  },
+                  { type: "separator" },
                   { label: "Add Row", onSelect: addRow },
                   sourceRow !== undefined && {
                     label: `Delete Row ${sourceRow + 1}`,
@@ -672,6 +840,7 @@ export function CsvTableView(props: { tabId: string }) {
             }}
             empty={
               <EmptyState
+                onPage
                 icon="table"
                 title={filterQuery().trim() ? "No rows match filter" : "Empty table"}
                 description={
@@ -692,5 +861,39 @@ export function CsvTableView(props: { tabId: string }) {
         </View>
       </View>
     </View>
+  );
+}
+
+/** Edits a cell in its place: Return and Tab keep what was typed and go on, Escape leaves the cell as it was. */
+function CellInput(props: {
+  value: string;
+  onChange: (text: string) => void;
+  onCommit: (rows: number, columns: number) => void;
+  onCancel: () => void;
+}) {
+  const own = { when: "always", forFocus: true, overFocused: true } as const;
+  keymap.bind(
+    {
+      enter: () => props.onCommit(1, 0),
+      "shift+enter": () => props.onCommit(-1, 0),
+      tab: () => props.onCommit(0, 1),
+      "shift+tab": () => props.onCommit(0, -1),
+      up: () => props.onCommit(-1, 0),
+      down: () => props.onCommit(1, 0),
+      escape: () => props.onCancel(),
+    },
+    own,
+  );
+  return (
+    <Input
+      variant="cell"
+      size="xs"
+      value={props.value}
+      onChange={props.onChange}
+      accessibilityLabel="Cell"
+      autoFocus
+      autoCorrect={false}
+      testID="csv-cell-input"
+    />
   );
 }

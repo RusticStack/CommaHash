@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  NSH_VERSION: v0.9.0
+  NSH_VERSION: v0.11.0
 
 jobs:
   prepare:
@@ -119,6 +119,8 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
+    # Skipped unless the repository variable BUILD_MACOS is "true".
+    if: ${{ vars.BUILD_MACOS == 'true' }}
     timeout-minutes: 55
     runs-on: ${{ matrix.os }}
     strategy:
@@ -187,7 +189,7 @@ jobs:
           NSH_ARCH="${{ matrix.nsh_arch }}"
           BUILD="${{ github.run_number }}"
 
-          nsh package --target macos --arch "$NSH_ARCH" --app-version "$VER" --build "$BUILD" --out dist/macos
+          nsh package --target macos --sign - --arch "$NSH_ARCH" --app-version "$VER" --build "$BUILD" --out dist/macos
           codesign --verify --deep --strict dist/macos/CommaHash.app
 
           mkdir -p release-assets dist/dmg-stage
@@ -317,12 +319,15 @@ jobs:
 
       - name: Build release notes from CHANGELOG.md
         shell: bash
+        env:
+          BUILD_MACOS: ${{ vars.BUILD_MACOS }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           VER="${{ needs.prepare.outputs.version }}"
           python3 - "$TAG" "$VER" <<'PY'
           import os, re, sys
           tag, ver = sys.argv[1], sys.argv[2]
+          has_macos = os.environ.get("BUILD_MACOS") == "true"
           section = ""
           if os.path.isfile("CHANGELOG.md"):
               text = open("CHANGELOG.md", encoding="utf-8").read()
@@ -333,7 +338,7 @@ jobs:
           parts = [
               f"## CommaHash {tag}",
               "",
-              "A calm, native desktop studio for reading, authoring, and exporting **Markdown**, **MDX**, **Obsidian notes**, and **CSV / TSV tables** in one unified visual language.",
+              "A light, native desktop app for **Markdown** and **Obsidian notes**, **Word documents**, **Excel workbooks** and **CSV / TSV tables**.",
           ]
           if section:
               parts.extend(["", section])
@@ -344,13 +349,17 @@ jobs:
               "| Platform | Artifacts |",
               "| --- | --- |",
               f"| **Windows (x64)** | `CommaHash-{tag}-windows-x64.exe` (single-file portable executable), `CommaHash-{tag}-windows-x64-setup.exe` (installer), `CommaHash-{tag}-windows-x64.zip` |",
-              f"| **macOS (Apple Silicon)** | `CommaHash-{tag}-macos-arm64.dmg`, `CommaHash-{tag}-macos-arm64.zip` |",
-              f"| **macOS (Intel)** | `CommaHash-{tag}-macos-x64.dmg`, `CommaHash-{tag}-macos-x64.zip` |",
+              *([
+                  f"| **macOS (Apple Silicon)** | `CommaHash-{tag}-macos-arm64.dmg`, `CommaHash-{tag}-macos-arm64.zip` |",
+                  f"| **macOS (Intel)** | `CommaHash-{tag}-macos-x64.dmg`, `CommaHash-{tag}-macos-x64.zip` |",
+              ] if has_macos else []),
               f"| **Linux (x64)** | `CommaHash-{tag}-linux-x64.AppImage`, `commahash_{ver}_amd64.deb`, `commahash-{ver}-1.x86_64.rpm`, `CommaHash-{tag}-linux-x64.tar.gz` |",
               "",
               "### Notes",
               "- **Linux:** Requires GTK 4 (`libgtk-4-1` / `gtk4`) and WebKitGTK 6.0 (`libwebkitgtk-6.0-4` / `webkitgtk6.0`).",
-              "- **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`.",
+              "- **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`."
+              if has_macos
+              else "- **macOS:** There is no build of this version.",
               "- Verify downloads against `SHA256SUMS.txt`.",
           ])
           open("release-body.md", "w", encoding="utf-8").write("\n".join(parts) + "\n")

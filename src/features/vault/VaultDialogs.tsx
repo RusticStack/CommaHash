@@ -4,6 +4,8 @@ import path from "path";
 import type { DocumentKind } from "../../lib/files";
 import { listSubdirectories, pickNativeFolder, safeHomeDir } from "../../lib/vaultFs";
 import {
+  activeTabId,
+  addWorkspaceFolder,
   createNewDocument,
   newFileDialogOpen,
   newFileFolder,
@@ -14,7 +16,9 @@ import {
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setRenameTargetPath,
+  tabPath,
   vaultRoot,
+  workspaceFolders,
 } from "../../store";
 import { Button, Dialog, Field, Icon, SegmentedTab, SegmentedTabs, Surface } from "../../ui";
 
@@ -56,14 +60,15 @@ export function OpenFolderDialog() {
     }
   };
 
-  const handleOpen = async () => {
+  const handleOpen = async (beside = false) => {
     const target = pathDraft().trim();
     if (!target) {
       error.set("Enter a folder path to open.");
       return;
     }
     setOpenFolderDialogOpen(false);
-    await openVaultFolder(target, { autoOpenFirst: true });
+    if (beside) await addWorkspaceFolder(target);
+    else await openVaultFolder(target, { autoOpenFirst: true });
   };
 
   return (
@@ -71,12 +76,19 @@ export function OpenFolderDialog() {
       open={openFolderDialogOpen()}
       onOpenChange={setOpenFolderDialogOpen}
       title="Open folder"
-      description="Choose a folder on disk to browse its Markdown, MDX, and CSV documents."
+      description={
+        workspaceFolders().length > 0
+          ? "Open it in place of the current folders, or add it beside them."
+          : "Its documents show in the sidebar."
+      }
       width="md"
       testID="open-folder-dialog"
       footer={
         <>
           <Button variant="secondary" label="Cancel" onPress={() => setOpenFolderDialogOpen(false)} />
+          <If when={workspaceFolders().length > 0}>
+            <Button variant="secondary" label="Add to workspace" onPress={() => void handleOpen(true)} />
+          </If>
           <Button variant="primary" label="Open folder" onPress={() => void handleOpen()} />
         </>
       }
@@ -178,6 +190,14 @@ export function OpenFolderDialog() {
   );
 }
 
+const NAME_EXAMPLE: Record<DocumentKind, string> = {
+  markdown: "Release Notes.md",
+  mdx: "Release Notes.mdx",
+  csv: "Quarterly Budget.csv",
+  docx: "Letter.docx",
+  xlsx: "Quarterly Budget.xlsx",
+};
+
 /** Create New File dialog for Markdown, MDX, or CSV inside the current vault. */
 export function NewFileDialog() {
   const nameDraft = signal("");
@@ -193,13 +213,17 @@ export function NewFileDialog() {
   });
 
   const error = () => (tried() && !nameDraft().trim() ? "Enter a file name." : null);
+  const activePath = () => {
+    const id = activeTabId();
+    return id ? tabPath(id) : null;
+  };
 
   const submit = async () => {
     tried.set(true);
     if (!nameDraft().trim()) return;
     const folder = newFileFolder();
     setNewFileDialogOpen(false);
-    await createNewDocument(folder ? `${folder}/${nameDraft().trim()}` : nameDraft().trim(), kind());
+    await createNewDocument(nameDraft().trim(), kind(), folder);
   };
 
   return (
@@ -207,12 +231,8 @@ export function NewFileDialog() {
       open={newFileDialogOpen()}
       onOpenChange={setNewFileDialogOpen}
       title="New document"
-      description={
-        newFileFolder()
-          ? `Create a new note or data sheet in “${newFileFolder()}”.`
-          : "Create a new note or data sheet in the current vault."
-      }
-      width="sm"
+      description={`In “${path.basename(newFileFolder() ?? vaultRoot(activePath()) ?? "") || "an unsaved tab"}”.`}
+      width="md"
       testID="new-file-dialog"
       footer={
         <>
@@ -226,22 +246,34 @@ export function NewFileDialog() {
           <Text class="text-xs font-medium text-foreground">Format</Text>
           <SegmentedTabs accessibilityLabel="Document format">
             <SegmentedTab
-              label="Markdown (.md)"
+              label="Markdown"
               icon="fileText"
               selected={kind() === "markdown"}
               onPress={() => kind.set("markdown")}
             />
             <SegmentedTab
-              label="MDX (.mdx)"
-              icon="fileCode"
-              selected={kind() === "mdx"}
-              onPress={() => kind.set("mdx")}
+              label="Word"
+              icon="fileType"
+              selected={kind() === "docx"}
+              onPress={() => kind.set("docx")}
             />
             <SegmentedTab
-              label="CSV (.csv)"
+              label="Excel"
+              icon="fileSpreadsheet"
+              selected={kind() === "xlsx"}
+              onPress={() => kind.set("xlsx")}
+            />
+            <SegmentedTab
+              label="CSV"
               icon="table"
               selected={kind() === "csv"}
               onPress={() => kind.set("csv")}
+            />
+            <SegmentedTab
+              label="MDX"
+              icon="fileCode"
+              selected={kind() === "mdx"}
+              onPress={() => kind.set("mdx")}
             />
           </SegmentedTabs>
         </View>
@@ -250,7 +282,7 @@ export function NewFileDialog() {
           value={nameDraft()}
           onChange={nameDraft.set}
           onSubmit={() => void submit()}
-          placeholder={kind() === "csv" ? "Quarterly Budget.csv" : "Release Notes.md"}
+          placeholder={NAME_EXAMPLE[kind()]}
           error={error()}
           testID="new-file-name-input"
         />

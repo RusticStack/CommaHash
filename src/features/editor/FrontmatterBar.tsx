@@ -44,10 +44,10 @@ export function FrontmatterBar(props: {
   return (
     <If when={properties().length > 0 || adding()}>
       <View class="mx-auto w-full max-w-[700px] px-8 mb-3">
-        <Surface variant="soft" class="overflow-hidden">
+        <Surface variant="page" class="overflow-hidden">
           <View class="flex-row items-center justify-between px-3 py-2">
             <Button
-              variant="ghost"
+              variant="page"
               size="xs"
               accessibilityLabel={expanded() ? "Collapse properties" : "Expand properties"}
               onPress={() => {
@@ -59,11 +59,11 @@ export function FrontmatterBar(props: {
               <Icon
                 name="chevronRight"
                 size="xs"
-                tone="muted-foreground"
+                tone="page-muted-foreground"
                 class={`${motionClass.chevron} ${expanded() ? "rotate-90" : ""}`}
               />
-              <Icon name="tags" size="xs" tone="muted-foreground" />
-              <Text class="text-xs font-medium text-muted-foreground">
+              <Icon name="tags" size="xs" tone="page-muted-foreground" />
+              <Text class="text-xs font-medium text-page-muted-foreground">
                 Properties ({properties().length})
               </Text>
             </Button>
@@ -73,6 +73,7 @@ export function FrontmatterBar(props: {
                 <Each of={properties().slice(0, 3)} key={(p) => p.key}>
                   {(prop) => (
                     <Badge
+                      onPage
                       label={
                         Array.isArray(prop().value)
                           ? `${prop().key}: ${(prop().value as string[]).slice(0, 2).join(", ")}`
@@ -87,7 +88,7 @@ export function FrontmatterBar(props: {
 
             <If when={expanded()}>
               <Button
-                variant="ghost"
+                variant="page"
                 size="xs"
                 icon="plus"
                 label="Add property"
@@ -101,14 +102,14 @@ export function FrontmatterBar(props: {
               <Each of={properties()} key={(p) => p.key}>
                 {(prop) => (
                   <View class="flex-row items-center gap-3">
-                    <Text class="w-24 truncate font-mono text-xs text-muted-foreground">
+                    <Text class="w-24 truncate font-mono text-xs text-page-muted-foreground">
                       {prop().key}
                     </Text>
                     <View class="flex-row flex-1 flex-wrap items-center gap-1.5">
                       <If
                         when={Array.isArray(prop().value)}
                         else={
-                          <Text class="text-xs text-foreground">
+                          <Text class="text-xs text-page-foreground">
                             {String(prop().value)}
                           </Text>
                         }
@@ -116,6 +117,7 @@ export function FrontmatterBar(props: {
                         <Each of={prop().value as string[]} key={(v) => v}>
                           {(item) => (
                             <Badge
+                      onPage
                               label={prop().key === "tags" ? `#${item()}` : item()}
                               tone={prop().key === "tags" ? "primary" : "neutral"}
                             />
@@ -124,6 +126,7 @@ export function FrontmatterBar(props: {
                       </If>
                     </View>
                     <IconButton
+                      variant="page"
                       icon="x"
                       size="xs"
                       accessibilityLabel={`Remove property ${prop().key}`}
@@ -136,7 +139,7 @@ export function FrontmatterBar(props: {
               <If when={adding()}>
                 <View class="flex-row items-center gap-2 pt-2">
                   <Input
-                    variant="soft"
+                    variant="page"
                     value={newKey()}
                     onChange={newKey.set}
                     placeholder="key (e.g. tags)"
@@ -146,7 +149,7 @@ export function FrontmatterBar(props: {
                     class="w-32"
                   />
                   <Input
-                    variant="soft"
+                    variant="page"
                     value={newVal()}
                     onChange={newVal.set}
                     onSubmit={addProperty}

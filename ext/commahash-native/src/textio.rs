@@ -52,6 +52,18 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The byte of a character that can be seen in Windows-1252, the encoding of the fonts of a PDF.
+pub(crate) fn windows_1252_code(c: char) -> Option<u8> {
+    match c {
+        ' '..='~' | '\u{A0}'..='\u{FF}' => u8::try_from(u32::from(c)).ok(),
+        _ if c.is_control() => None,
+        _ => {
+            let at = WINDOWS_1252_HIGH.iter().position(|&h| h == c)?;
+            u8::try_from(0x80 + at).ok()
+        }
+    }
+}
+
 fn encode_windows_1252(text: &str) -> Option<Vec<u8>> {
     text.chars()
         .map(|c| {

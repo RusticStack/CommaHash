@@ -8,8 +8,11 @@ import {
 import {
   activeTabId,
   autosaveEnabled,
+  closeSplit,
   closeTab,
   createNewDocument,
+  isSplit,
+  openBeside,
   openCommandPalette,
   openExportDialog,
   pickAndOpenFiles,
@@ -20,17 +23,24 @@ import {
   setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
+  setSettingsDialogOpen,
+  setSidebarView,
   setTabViewMode,
   setThemePreference,
   sidebarOpen,
+  sidePanel,
+  tabIds,
   tabKind,
   tabViewMode,
   themePreference,
   toggleSidebar,
+  toggleSidePanel,
   toggleTabViewMode,
   workspaceReady,
 } from "../../store";
 import { IconButton, Menu, MenuItem, MenuSeparator, Submenu, type IconName } from "../../ui";
+import { isOfficeKind } from "../../lib/office";
+import { printActiveTab } from "../export/exportTab";
 import { TitleBarTabs } from "./TabStrip";
 
 /** Wires the native desktop application menu (macOS global menu bar + OS shortcuts) reactively. */
@@ -41,10 +51,17 @@ export function useApplicationMenu(): void {
     const hasTab = Boolean(id);
     const kind = id ? tabKind(id) : null;
     const viewMode = id ? tabViewMode(id) : null;
-    const isMd = kind !== null && kind !== "csv";
+    const isMd = kind === "markdown" || kind === "mdx";
+    const isText = isMd || kind === "csv";
     const theme = themePreference();
     const auto = autosaveEnabled();
     const sbOpen = sidebarOpen();
+
+    const settingsItem: DesktopMenuItem = {
+      label: "Settings…",
+      shortcut: "mod+,",
+      onSelect: () => setSettingsDialogOpen(true),
+    };
 
     const menus: DesktopMenuItem[] = [];
     if (platform.os === "macos") {
@@ -52,6 +69,8 @@ export function useApplicationMenu(): void {
         label: "CommaHash",
         submenu: [
           { role: "about" },
+          { type: "separator" },
+          settingsItem,
           { type: "separator" },
           { label: "UI Component Gallery", onSelect: () => setGalleryOpen(true) },
           { type: "separator" },
@@ -84,6 +103,7 @@ export function useApplicationMenu(): void {
             label: "Default File Associations…",
             onSelect: () => setDefaultAppsDialogOpen(true),
           },
+          ...(platform.os !== "macos" ? [settingsItem] : []),
           { type: "separator" },
           {
             label: "Export to PDF…",
@@ -93,9 +113,10 @@ export function useApplicationMenu(): void {
           },
           {
             label: "Export to DOCX…",
-            disabled: !hasTab,
+            disabled: !isText,
             onSelect: () => openExportDialog("docx"),
           },
+          { label: "Print…", disabled: !hasTab, onSelect: () => void printActiveTab() },
           { type: "separator" },
           {
             label: "Close Tab",
@@ -131,6 +152,22 @@ export function useApplicationMenu(): void {
             onSelect: toggleSidebar,
           },
           {
+            label: "Search in All Files",
+            shortcut: "mod+shift+f",
+            onSelect: () => setSidebarView("search"),
+          },
+          {
+            label: sidePanel() ? "Hide Outline" : "Show Outline",
+            shortcut: "mod+shift+l",
+            onSelect: () => toggleSidePanel(sidePanel() ?? "outline"),
+          },
+          {
+            label: isSplit() ? "Show One Document" : "Show Two Documents",
+            shortcut: "mod+\\",
+            disabled: tabIds().length < 2,
+            onSelect: () => (isSplit() ? closeSplit() : openBeside()),
+          },
+          {
             label: "Command Palette…",
             shortcut: "mod+shift+p",
             onSelect: () => openCommandPalette("all"),
@@ -160,7 +197,7 @@ export function useApplicationMenu(): void {
           {
             label: "Source Mode",
             shortcut: "mod+e",
-            disabled: !hasTab,
+            disabled: !isText,
             checked: viewMode === "source",
             onSelect: () => {
               if (id) toggleTabViewMode(id, "source");
@@ -169,7 +206,7 @@ export function useApplicationMenu(): void {
           {
             label: "A4 Page Preview",
             shortcut: "mod+shift+a",
-            disabled: !hasTab,
+            disabled: !isText,
             checked: viewMode === "a4",
             onSelect: () => {
               if (id) toggleTabViewMode(id, "a4");
@@ -275,7 +312,7 @@ export function TitleBarHeader() {
             />
             <MenuItem
               label="Export PDF…"
-              icon="printer"
+              icon="download"
               shortcut={keymap.label("mod+shift+e")}
               disabled={!activeTabId()}
               onSelect={() => openExportDialog("pdf")}
@@ -283,8 +320,14 @@ export function TitleBarHeader() {
             <MenuItem
               label="Export DOCX…"
               icon="fileOutput"
-              disabled={!activeTabId()}
+              disabled={!activeTabId() || isOfficeKind(tabKind(activeTabId()!))}
               onSelect={() => openExportDialog("docx")}
+            />
+            <MenuItem
+              label="Print…"
+              icon="printer"
+              disabled={!activeTabId()}
+              onSelect={() => void printActiveTab()}
             />
             <MenuSeparator />
             <Submenu label="Appearance" icon="palette">
@@ -308,9 +351,10 @@ export function TitleBarHeader() {
               />
             </Submenu>
             <MenuItem
-              label="Default File Associations…"
-              icon="checkCircle"
-              onSelect={() => setDefaultAppsDialogOpen(true)}
+              label="Settings…"
+              icon="settings"
+              shortcut={keymap.label("mod+,")}
+              onSelect={() => setSettingsDialogOpen(true)}
             />
             <MenuItem
               label="UI Component Gallery"
@@ -323,8 +367,27 @@ export function TitleBarHeader() {
         {/* Integrated document tabs (single tab bar in the entire app) */}
         <TitleBarTabs />
 
-        {/* Quiet trailing theme control (TitleBar automatically clears OS window buttons) */}
-        <View class="flex-row items-center shrink-0 pr-1">
+        {/* Quiet trailing controls (TitleBar automatically clears OS window buttons) */}
+        <View class="flex-row items-center gap-0.5 shrink-0 pr-1">
+          <IconButton
+            icon="columns"
+            size="sm"
+            selected={isSplit()}
+            disabled={tabIds().length < 2}
+            accessibilityLabel={isSplit() ? "Show one document" : "Show two documents"}
+            tooltip={`${isSplit() ? "Show one document" : "Show two documents"} (${keymap.label("mod+\\")})`}
+            testID="toggle-split-btn"
+            onPress={() => (isSplit() ? closeSplit() : openBeside())}
+          />
+          <IconButton
+            icon="panelRight"
+            size="sm"
+            selected={sidePanel() !== null}
+            accessibilityLabel={sidePanel() ? "Hide outline" : "Show outline"}
+            tooltip={`Outline and links (${keymap.label("mod+shift+l")})`}
+            testID="toggle-side-panel-btn"
+            onPress={() => toggleSidePanel(sidePanel() ?? "outline")}
+          />
           <Menu
             align="end"
             trigger={

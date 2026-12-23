@@ -78,6 +78,30 @@ const FORMAT_DEFS: &[FormatDef] = &[
         group: "markdown",
         default_checked: false,
     },
+    FormatDef {
+        ext: ".docx",
+        label: "Word Document (.docx)",
+        group: "word",
+        default_checked: false,
+    },
+    FormatDef {
+        ext: ".docm",
+        label: "Word Document with Macros (.docm)",
+        group: "word",
+        default_checked: false,
+    },
+    FormatDef {
+        ext: ".xlsx",
+        label: "Excel Workbook (.xlsx)",
+        group: "excel",
+        default_checked: false,
+    },
+    FormatDef {
+        ext: ".xlsm",
+        label: "Excel Workbook with Macros (.xlsm)",
+        group: "excel",
+        default_checked: false,
+    },
 ];
 
 /// OS association status for a single file extension.
@@ -87,7 +111,7 @@ pub struct NativeFileFormatStatus {
     pub ext: String,
     /// Human-readable label (e.g. `"Markdown (.md)"`).
     pub label: String,
-    /// Visual group (`"markdown"` or `"csv"`).
+    /// Visual group (`"markdown"`, `"csv"`, `"word"` or `"excel"`).
     pub group: String,
     /// Whether this format should be pre-selected in the Default Apps dialog.
     pub default_selected: bool,
@@ -293,6 +317,54 @@ fn percent_encode_path(path: &str) -> String {
     out
 }
 
+/// Opens the file with the program the system has for it.
+fn open_with_system(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("The file no longer exists.".to_owned());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        Command::new("explorer.exe")
+            .raw_arg(format!("\"{}\"", path.display()))
+            .spawn()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_quietly(Command::new("open").arg(path))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        run_quietly(Command::new("xdg-open").arg(path))
+    }
+}
+
+/// A path for a PDF that is only made to print it, in a folder where those of days before are gone.
+fn print_file(title: &str) -> Result<PathBuf, String> {
+    let folder = std::env::temp_dir().join("commahash-print");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let age = entry.metadata().and_then(|meta| meta.modified()).ok();
+        let age = age.and_then(|time| time.elapsed().ok());
+        if age.is_some_and(|age| age > std::time::Duration::from_hours(24)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let name: String = title
+        .chars()
+        .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .take(80)
+        .collect();
+    let name = if name.trim().is_empty() { "Document" } else { name.trim() };
+    // A program may still have the last print of the same document open.
+    (1..1000)
+        .map(|n| folder.join(if n == 1 { format!("{name}.pdf") } else { format!("{name} ({n}).pdf") }))
+        .find(|path| !path.exists() || std::fs::remove_file(path).is_ok())
+        .ok_or_else(|| "The folder for printing is full.".to_owned())
+}
+
 /// Moves the file to the Recycle Bin (the Trash), from where it can be restored.
 fn move_to_trash(path: &Path) -> Result<(), String> {
     if !path.exists() {
@@ -360,6 +432,8 @@ fn pick_documents(directory: &str) -> Vec<String> {
     file_dialog("Open files", directory)
         .add_filter("Documents and tables", &extensions(""))
         .add_filter("Markdown", &extensions("markdown"))
+        .add_filter("Word", &extensions("word"))
+        .add_filter("Excel", &extensions("excel"))
         .add_filter("CSV and TSV", &extensions("csv"))
         .pick_files()
         .unwrap_or_default()
@@ -417,8 +491,46 @@ mod os_impl {
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ICON_MARKDOWN_ICO: &[u8] = include_bytes!("../../../assets/icon-markdown.ico");
-    const ICON_CSV_ICO: &[u8] = include_bytes!("../../../assets/icon-csv.ico");
+
+    /// A file type of Explorer: formats that share a name and an icon.
+    struct FileType {
+        group: &'static str,
+        prog_id: &'static str,
+        description: &'static str,
+        icon: &'static [u8],
+        icon_file: &'static str,
+    }
+
+    const FILE_TYPES: [FileType; 4] = [
+        FileType {
+            group: "markdown",
+            prog_id: "CommaHash.Markdown",
+            description: "Markdown Document (CommaHash)",
+            icon: include_bytes!("../../../assets/icon-markdown.ico"),
+            icon_file: "markdown.ico",
+        },
+        FileType {
+            group: "csv",
+            prog_id: "CommaHash.CSV",
+            description: "CSV / TSV Table (CommaHash)",
+            icon: include_bytes!("../../../assets/icon-csv.ico"),
+            icon_file: "csv.ico",
+        },
+        FileType {
+            group: "word",
+            prog_id: "CommaHash.Word",
+            description: "Word Document (CommaHash)",
+            icon: include_bytes!("../../../assets/icon-word.ico"),
+            icon_file: "word.ico",
+        },
+        FileType {
+            group: "excel",
+            prog_id: "CommaHash.Excel",
+            description: "Excel Workbook (CommaHash)",
+            icon: include_bytes!("../../../assets/icon-excel.ico"),
+            icon_file: "excel.ico",
+        },
+    ];
 
     fn format_icons_dir() -> Option<PathBuf> {
         if let Ok(local) = std::env::var("LOCALAPPDATA")
@@ -448,35 +560,29 @@ mod os_impl {
         std::fs::write(path, bytes).is_ok()
     }
 
-    fn install_format_icons() -> Option<(PathBuf, PathBuf)> {
+    /// Where Explorer finds the icon of a file type, once it is written there.
+    fn install_format_icon(file_type: &FileType) -> Option<PathBuf> {
         let dir = format_icons_dir()?;
         std::fs::create_dir_all(&dir).ok()?;
-        let md_path = dir.join("markdown.ico");
-        let csv_path = dir.join("csv.ico");
-        if write_icon_if_changed(&md_path, ICON_MARKDOWN_ICO)
-            && write_icon_if_changed(&csv_path, ICON_CSV_ICO)
-        {
-            Some((md_path, csv_path))
-        } else {
-            None
-        }
+        let path = dir.join(file_type.icon_file);
+        write_icon_if_changed(&path, file_type.icon).then_some(path)
     }
 
     fn remove_format_icons() {
         let Some(dir) = format_icons_dir() else {
             return;
         };
-        let _ = std::fs::remove_file(dir.join("markdown.ico"));
-        let _ = std::fs::remove_file(dir.join("csv.ico"));
+        for file_type in &FILE_TYPES {
+            let _ = std::fs::remove_file(dir.join(file_type.icon_file));
+        }
         let _ = std::fs::remove_dir(&dir);
     }
 
     fn win_prog_id(group: &str) -> &'static str {
-        if group == "csv" {
-            "CommaHash.CSV"
-        } else {
-            "CommaHash.Markdown"
-        }
+        FILE_TYPES
+            .iter()
+            .find(|file_type| file_type.group == group)
+            .map_or(FILE_TYPES[0].prog_id, |file_type| file_type.prog_id)
     }
 
     fn hkcu_read_str(hkcu: &RegKey, subkey: &str, value_name: &str) -> Option<String> {
@@ -503,7 +609,7 @@ mod os_impl {
             return false;
         };
         let empty = RegValue {
-            bytes: Vec::new(),
+            bytes: Vec::new().into(),
             vtype: REG_NONE,
         };
         key.set_raw_value(value_name, &empty).is_ok()
@@ -659,30 +765,16 @@ mod os_impl {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let open_cmd = format!("\"{exe_str}\" \"%1\"");
         let app_icon = format!("\"{exe_str}\",0");
-        let (md_icon, csv_icon) = match install_format_icons() {
-            Some((md_path, csv_path)) => (
-                format!("\"{}\",0", md_path.to_string_lossy()),
-                format!("\"{}\",0", csv_path.to_string_lossy()),
-            ),
-            None => (app_icon.clone(), app_icon.clone()),
-        };
 
-        // 1. Register ProgIDs with distinct per-format icons (Royal Blue MD vs Excel Green CSV)
-        for (prog_id, desc, icon_loc) in [
-            (
-                "CommaHash.Markdown",
-                "Markdown Document (CommaHash)",
-                md_icon.as_str(),
-            ),
-            (
-                "CommaHash.CSV",
-                "CSV / TSV Table (CommaHash)",
-                csv_icon.as_str(),
-            ),
-        ] {
-            let base = format!(r"Software\Classes\{prog_id}");
-            hkcu_set_str(&hkcu, &base, "", desc);
-            hkcu_set_str(&hkcu, &format!(r"{base}\DefaultIcon"), "", icon_loc);
+        // 1. Register ProgIDs, each with an icon of its own
+        for file_type in &FILE_TYPES {
+            let icon = install_format_icon(file_type).map_or_else(
+                || app_icon.clone(),
+                |path| format!("\"{}\",0", path.to_string_lossy()),
+            );
+            let base = format!(r"Software\Classes\{}", file_type.prog_id);
+            hkcu_set_str(&hkcu, &base, "", file_type.description);
+            hkcu_set_str(&hkcu, &format!(r"{base}\DefaultIcon"), "", &icon);
             hkcu_set_str(&hkcu, &format!(r"{base}\shell\open\command"), "", &open_cmd);
         }
 
@@ -704,7 +796,7 @@ mod os_impl {
             &hkcu,
             cap_sub,
             "ApplicationDescription",
-            "Calm native desktop studio for Markdown, MDX, Obsidian notes, and CSV tables.",
+            "Calm native desktop studio for notes, Word documents, spreadsheets and CSV tables.",
         );
         hkcu_set_str(
             &hkcu,
@@ -801,8 +893,9 @@ mod os_impl {
             }
         }
 
-        let _ = hkcu.delete_subkey_all(r"Software\Classes\CommaHash.Markdown");
-        let _ = hkcu.delete_subkey_all(r"Software\Classes\CommaHash.CSV");
+        for file_type in &FILE_TYPES {
+            let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{}", file_type.prog_id));
+        }
         let _ = hkcu.delete_subkey_all(r"Software\Classes\Applications\CommaHash.exe");
         let _ = hkcu.delete_subkey_all(r"Software\CommaHash");
         if let Ok(key) =
@@ -859,6 +952,10 @@ mod os_impl {
             ".csv" => "text/csv",
             ".tsv" => "text/tab-separated-values",
             ".txt" => "text/plain",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".docm" => "application/vnd.ms-word.document.macroEnabled.12",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
             _ => "text/markdown",
         }
     }
@@ -1053,6 +1150,10 @@ mod os_impl {
             ".csv" => "public.comma-separated-values-text",
             ".tsv" => "public.tab-separated-values-text",
             ".txt" => "public.plain-text",
+            ".docx" => "org.openxmlformats.wordprocessingml.document",
+            ".docm" => "org.openxmlformats.wordprocessingml.document.macroenabled",
+            ".xlsx" => "org.openxmlformats.spreadsheetml.sheet",
+            ".xlsm" => "org.openxmlformats.spreadsheetml.sheet.macroenabled",
             _ => "net.daringfireball.markdown",
         }
     }
@@ -1229,6 +1330,20 @@ impl SystemNative {
             .map_err(|err| format!("Failed to show the file: {err}"))?
     }
 
+    /// Opens a file with the program the system has for it.
+    pub async fn open_file(path: String) -> Result<(), String> {
+        blocking(move || open_with_system(Path::new(&path)))
+            .await
+            .map_err(|err| format!("Failed to open the file: {err}"))?
+    }
+
+    /// Where to write a PDF that is only made to print it. It is removed after a day.
+    pub async fn print_file_path(title: String) -> Result<String, String> {
+        blocking(move || print_file(&title).map(|path| path.to_string_lossy().into_owned()))
+            .await
+            .map_err(|err| format!("Failed to prepare the print: {err}"))?
+    }
+
     /// Copies a file of any size. Fails when `target` exists.
     pub async fn copy_file(source: String, target: String) -> Result<(), String> {
         blocking(move || {
@@ -1342,6 +1457,16 @@ mod tests {
     }
 
     #[test]
+    fn a_print_gets_a_file_of_its_own() {
+        let title = format!("a/b: {}?", std::process::id());
+        let first = print_file(&title).unwrap();
+        assert!(first.to_string_lossy().ends_with(&format!("a_b_ {}_.pdf", std::process::id())));
+        std::fs::write(&first, "x").unwrap();
+        assert_eq!(print_file(&title).unwrap(), first);
+        assert!(!first.exists());
+    }
+
+    #[test]
     fn paths_are_written_the_way_other_programs_take_them() {
         assert_eq!(without_verbatim_prefix(r"\\?\C:\a\b.md"), r"C:\a\b.md");
         assert_eq!(
@@ -1356,8 +1481,15 @@ mod tests {
     fn embedded_format_icons_are_valid_multi_size_ico_archives() {
         const MD_ICO: &[u8] = include_bytes!("../../../assets/icon-markdown.ico");
         const CSV_ICO: &[u8] = include_bytes!("../../../assets/icon-csv.ico");
+        const WORD_ICO: &[u8] = include_bytes!("../../../assets/icon-word.ico");
+        const EXCEL_ICO: &[u8] = include_bytes!("../../../assets/icon-excel.ico");
 
-        for (label, bytes) in [("markdown", MD_ICO), ("csv", CSV_ICO)] {
+        for (label, bytes) in [
+            ("markdown", MD_ICO),
+            ("csv", CSV_ICO),
+            ("word", WORD_ICO),
+            ("excel", EXCEL_ICO),
+        ] {
             assert!(
                 bytes.len() > 22,
                 "{label} icon must contain a valid ICO header"

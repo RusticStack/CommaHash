@@ -1,0 +1,205 @@
+import fs from "fs/promises";
+import { expect, open, test, type App, type OpenOptions } from "nsh/test";
+import path from "path";
+import process from "process";
+
+const DESKTOP: OpenOptions = {
+  platform: process.platform === "macos" ? "macos" : process.platform === "linux" ? "linux" : "windows",
+  width: 1320,
+  height: 840,
+};
+const SLOW = { timeout: 30_000 };
+
+async function makeFolder(name: string, files: Record<string, string>): Promise<string> {
+  const dir = path.resolve(".nsh", "test-vaults", `${name}-${Date.now()}`);
+  for (const [file, text] of Object.entries(files)) {
+    const target = path.join(dir, file);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, text);
+  }
+  return dir;
+}
+
+/** The app as it starts without a file, with what an earlier run stored. */
+function start(storage: Record<string, string>, options: OpenOptions = {}): Promise<App> {
+  return open("./App.tsx", {
+    ...DESKTOP,
+    ...options,
+    storage: { "commahash.autosave": "false", ...storage },
+    modules: { "commahash-native": { "SystemNative.launchFileArgs": [] } },
+  });
+}
+
+const session = (folders: string[], tabs: { path: string; mode: string }[] = [], more: object = {}) =>
+  JSON.stringify({ folders, tabs, active: null, beside: null, ...more });
+const row = (name: string) => `label:Vault files >> text:${name}`;
+const tabsOf = (app: App, title: string) => app.count(`label:Close ${title}`);
+
+test("the last documents and folders open again, without those that are gone", async () => {
+  const one = await makeFolder("again-one", { "Alpha.md": "# Alpha\n", "Beta.md": "# Beta\n" });
+  const two = await makeFolder("again-two", { "Gamma.md": "# Gamma\n" });
+  const app = await start({
+    "commahash.session": session(
+      [one, two, path.join(one, "gone")],
+      [
+        { path: path.join(one, "Beta.md"), mode: "source" },
+        { path: path.join(one, "Lost.md"), mode: "live" },
+        { path: path.join(two, "Gamma.md"), mode: "reading" },
+      ],
+      { active: path.join(one, "Beta.md") },
+    ),
+  });
+  await app.waitFor("label:Source editor for Beta.md", SLOW);
+  await app.waitFor("label:Close Gamma.md", SLOW);
+  expect(tabsOf(app, "Lost.md")).toBe(0);
+  expect(tabsOf(app, "Alpha.md")).toBe(0);
+  await app.waitFor(row(path.basename(one)), SLOW);
+  await app.waitFor(row(path.basename(two)), SLOW);
+});
+
+test("a folder is added beside the open one, and the set is saved as a workspace", async () => {
+  const one = await makeFolder("set-one", { "Alpha.md": "a\n" });
+  const two = await makeFolder("set-two", { "Gamma.md": "c\n" });
+  const app = await start({ "commahash.vaultRoot": one });
+  await app.waitFor(row("Alpha.md"), SLOW);
+
+  await app.press("id:workspace-menu");
+  await app.press("Open folder…");
+  await app.waitFor("id:folder-path-input", SLOW);
+  await app.clear("id:folder-path-input");
+  await app.type("id:folder-path-input", two);
+  await app.press("Add to workspace");
+  await app.waitFor(row(path.basename(two)), SLOW);
+  await app.waitFor("text:2 folders", SLOW);
+  expect(tabsOf(app, "Alpha.md")).toBe(1);
+
+  await app.press("id:workspace-menu");
+  await app.press("Save workspace as…");
+  await app.waitFor("id:workspace-name", SLOW);
+  await app.type("id:workspace-name", "Work");
+  await app.press("role:button[Save]");
+  await app.waitFor("label:Workspace: Work", SLOW);
+
+  await app.press("id:workspace-menu");
+  await app.press("Remove folder");
+  await app.press(`role:menuitem[${path.basename(two)}]`);
+  await app.waitUntil(() => app.count(row(path.basename(two))) === 0, SLOW);
+
+  await app.press("id:workspace-menu");
+  await app.press("text:Work");
+  await app.waitFor(row(path.basename(two)), SLOW);
+});
+
+test("a link leads to the note of its own folder before one of the same name in another", async () => {
+  const one = await makeFolder("own-one", { "Plan.md": "the plan of one\n", "Start.md": "[[Plan]]\n" });
+  const two = await makeFolder("own-two", { "Plan.md": "the plan of two\n", "Begin.md": "[[Plan]]\n" });
+  const app = await start({
+    "commahash.session": session([one, two], [{ path: path.join(two, "Begin.md"), mode: "reading" }]),
+  });
+  await app.waitFor("label:Close Begin.md", SLOW);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:Plan", SLOW);
+  await app.waitFor(row(path.basename(one)), SLOW);
+  await app.press("text:Plan");
+  await app.waitFor("label:Close Plan.md", SLOW);
+  await app.press("id:mode-reading");
+  await app.waitFor("the plan of two", SLOW);
+});
+
+test("search finds text in every folder and goes to it", async () => {
+  const one = await makeFolder("find-one", { "Alpha.md": "first line\n\nthe Budget is here\n" });
+  const two = await makeFolder("find-two", { "Sheet.csv": "Name,Note\na,x\nb,budget\n", "Other.md": "nothing\n" });
+  const app = await start({ "commahash.session": session([one, two]) });
+  await app.waitFor(row(path.basename(two)), SLOW);
+  await app.keyboard.press("mod+shift+f");
+  await app.waitFor("id:workspace-search", SLOW);
+  await app.type("id:workspace-search", "budget");
+  await app.waitFor("2 matches in 2 files", SLOW);
+
+  await app.press("label:Line 3: b,budget");
+  await app.waitFor("label:Close Sheet.csv", SLOW);
+  await app.waitFor("R2 · Note", SLOW);
+
+  await app.press("label:Line 3: the Budget is here");
+  await app.waitFor("label:Close Alpha.md", SLOW);
+  await app.waitFor("1 / 1", SLOW);
+
+  await app.press("label:Match case");
+  await app.waitFor("1 match in 1 file", SLOW);
+});
+
+test("two documents show side by side, and each keeps its own view", async () => {
+  const dir = await makeFolder("split", { "Alpha.md": "alpha text\n", "Beta.md": "beta text\n" });
+  const app = await start({
+    "commahash.session": session(
+      [dir],
+      [
+        { path: path.join(dir, "Alpha.md"), mode: "source" },
+        { path: path.join(dir, "Beta.md"), mode: "live" },
+      ],
+      { active: path.join(dir, "Alpha.md") },
+    ),
+  });
+  await app.waitFor("label:Source editor for Alpha.md", SLOW);
+  await app.waitFor("label:Close Beta.md", SLOW);
+  await app.press("id:toggle-split-btn");
+  await app.waitFor("label:Rich editor for Beta.md", SLOW);
+  await app.waitFor("label:Hide Alpha.md", SLOW);
+
+  // What is typed goes to the document it is typed in.
+  await app.type("label:Source editor for Alpha.md", "new ");
+  await app.keyboard.press("mod+s");
+  for (let i = 0; i < 100 && !(await fs.readFile(path.join(dir, "Alpha.md"), "utf8")).startsWith("new "); i++) await app.wait(50);
+  expect(await fs.readFile(path.join(dir, "Alpha.md"), "utf8")).toBe("new alpha text\n");
+  expect(await fs.readFile(path.join(dir, "Beta.md"), "utf8")).toBe("beta text\n");
+
+  await app.press("label:Hide Beta.md");
+  await app.waitUntil(() => app.count("label:Hide Alpha.md") === 0, SLOW);
+  await app.waitFor("label:Source editor for Alpha.md", SLOW);
+
+  await app.press("id:toggle-split-btn");
+  await app.waitFor("label:Hide Beta.md", SLOW);
+  await app.press("label:Close Alpha.md");
+  await app.waitUntil(() => app.count("label:Hide Beta.md") === 0, SLOW);
+  await app.waitFor("label:Rich editor for Beta.md", SLOW);
+});
+
+test("the side panel lists the headings and the notes that link here", async () => {
+  const dir = await makeFolder("panel", {
+    "Plan.md": "# Plan\n\ntext\n\n## Goals\n\nmore\n",
+    "Diary.md": "yesterday\n\nsee [[Plan]] today\n",
+  });
+  const app = await start({ "commahash.session": session([dir], [{ path: path.join(dir, "Plan.md"), mode: "live" }]) });
+  await app.waitFor("label:Close Plan.md", SLOW);
+  await app.press("id:toggle-side-panel-btn");
+  await app.waitFor("label:Go to Goals", SLOW);
+  await app.press("label:Go to Goals");
+  await app.press("id:panel-links");
+  await app.press("label:Go to line 3 of Diary.md");
+  await app.waitFor("label:Close Diary.md", SLOW);
+  await app.press("label:Close panel");
+  await app.waitUntil(() => app.count("id:side-panel") === 0, SLOW);
+});
+
+test("settings change the page, the text and what opens at startup", async () => {
+  const dir = await makeFolder("settings", { "Alpha.md": "alpha\n" });
+  const app = await start({ "commahash.session": session([dir]) });
+  await app.waitFor("label:Close Alpha.md", SLOW);
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-dialog", SLOW);
+  await app.press("id:page-app");
+  await app.press("label:Text size");
+  await app.press("18 pt");
+  await app.press("label:Line width");
+  await app.press("Wide");
+  await app.press("label:Reopen the last documents at startup");
+  await app.press("Done");
+  await app.waitUntil(() => app.count("id:settings-dialog") === 0, SLOW);
+  await app.waitUntil(() => app.storage()["commahash.settings"] !== undefined, SLOW);
+  expect(JSON.parse(app.storage()["commahash.settings"])).toEqual({
+    pageStyle: "app",
+    textWidth: "wide",
+    textSize: 18,
+    reopenTabs: false,
+  });
+});

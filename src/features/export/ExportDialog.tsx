@@ -1,13 +1,13 @@
 import { effect, signal, Text, View } from "nsh";
 import path from "path";
 import { getBaseNameWithoutExt } from "../../lib/files";
+import { isOfficeKind } from "../../lib/office";
 import {
   pickNativeSaveFile,
   revealActionLabel,
   safeHomeDir,
 } from "../../lib/vaultFs";
 import {
-  A4_MARGIN_MM,
   a4IncludeFrontmatter,
   a4MarginPreset,
   a4ShowFooter,
@@ -16,18 +16,14 @@ import {
   closeExportDialog,
   exportDefaultFormat,
   exportDialogOpen,
-  flushTabEditorOnly,
   revealFile,
   setA4IncludeFrontmatter,
   setA4MarginPreset,
   setA4ShowFooter,
   setA4ShowHeader,
-  tabCsvSheet,
   tabKind,
-  tabMarkdownDoc,
   tabPath,
   tabTitle,
-  vaultAssetIndex,
   vaultRoot,
   type A4MarginPreset,
 } from "../../store";
@@ -42,10 +38,9 @@ import {
   showToast,
   Surface,
 } from "../../ui";
-import { exportDocxToFile } from "./docxExporter";
-import { exportPdfToFile } from "./pdfExporter";
+import { exportTab } from "./exportTab";
 
-/** Modal Export Dialog for exporting the active Markdown, MDX, or CSV document to PDF or DOCX. */
+/** Exports the active document to PDF, and one that is no Word or Excel file to DOCX. */
 export function ExportDialog() {
   const computeDefaultPath = (fmt: "pdf" | "docx") => {
     const id = activeTabId();
@@ -53,6 +48,12 @@ export function ExportDialog() {
     const p = id ? tabPath(id) : null;
     const dir = p ? path.dirname(p) : vaultRoot() ?? safeHomeDir();
     return path.join(dir, `${base}.${fmt}`);
+  };
+
+  /** A Word or Excel file: it has pages of its own, and is in its format already. */
+  const isOffice = () => {
+    const id = activeTabId();
+    return id !== null && isOfficeKind(tabKind(id));
   };
 
   const initialFmt = exportDefaultFormat();
@@ -106,27 +107,7 @@ export function ExportDialog() {
     exporting.set(true);
     error.set(null);
     try {
-      const kind = tabKind(id);
-      if (kind !== "csv") flushTabEditorOnly(id);
-      const opts = {
-        title: tabTitle(id),
-        kind,
-        content: "",
-        csvSheet: kind === "csv" ? tabCsvSheet(id) : null,
-        markdownDoc: kind !== "csv" ? tabMarkdownDoc(id) : null,
-        docPath: tabPath(id),
-        vaultRoot: vaultRoot(),
-        vaultAssets: vaultAssetIndex(),
-        marginMm: A4_MARGIN_MM[a4MarginPreset()],
-        showHeader: a4ShowHeader(),
-        showFooter: a4ShowFooter(),
-        includeFrontmatter: a4IncludeFrontmatter(),
-      };
-
-      const writtenBytes =
-        format() === "pdf"
-          ? await exportPdfToFile(opts, outPath)
-          : await exportDocxToFile(opts, outPath);
+      const writtenBytes = await exportTab(id, format(), outPath);
 
       lastExportedPath.set(outPath);
       const kb = Math.max(1, Math.round(writtenBytes / 1024));
@@ -150,7 +131,9 @@ export function ExportDialog() {
       title="Export document"
       description={
         activeTabId()
-          ? `Export “${tabTitle(activeTabId()!)}” with A4 layout matching your preview settings.`
+          ? isOffice()
+            ? `Save “${tabTitle(activeTabId()!)}” as a PDF, on its own pages.`
+            : `Export “${tabTitle(activeTabId()!)}” with A4 layout matching your preview settings.`
           : "Choose an output format and destination."
       }
       width="md"
@@ -181,6 +164,7 @@ export function ExportDialog() {
       }
     >
       <View class="gap-4">
+        <If when={!isOffice()}>
         <View class="gap-1.5">
           <Text class="text-xs font-medium text-foreground">Format</Text>
           <SegmentedTabs accessibilityLabel="Export format">
@@ -198,6 +182,7 @@ export function ExportDialog() {
             />
           </SegmentedTabs>
         </View>
+        </If>
 
         <View class="flex-row items-end gap-2">
           <Field
@@ -222,6 +207,7 @@ export function ExportDialog() {
           />
         </View>
 
+        <If when={!isOffice()}>
         <Surface variant="soft" class="p-3.5 gap-3">
           <View class="flex-row items-center justify-between gap-3">
             <Text class="text-xs font-medium text-foreground">A4 page margins</Text>
@@ -262,6 +248,7 @@ export function ExportDialog() {
             </If>
           </View>
         </Surface>
+        </If>
       </View>
     </Dialog>
   );

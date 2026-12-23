@@ -166,7 +166,7 @@ fn quoted_clipboard_cell(text: &str) -> Option<(String, &str)> {
     }
 }
 
-fn parse_clipboard_text(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn parse_clipboard_text(text: &str) -> Vec<Vec<String>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let mut rest = text.strip_suffix('\r').unwrap_or(text);
     let mut rows = Vec::new();
@@ -1375,7 +1375,6 @@ pub struct CsvSheet {
 }
 
 impl CsvSheet {
-    #[cfg(test)]
     #[inline]
     pub(crate) fn data_ref(&self) -> &CsvData {
         &self.data
@@ -1392,6 +1391,21 @@ impl CsvSheet {
         self.cached_query.clear();
         self.cached_filter_rows.clear();
         self.view_valid = false;
+    }
+
+    /// Every record of the file is written anew, and the columns are looked at again.
+    fn columns_changed(&mut self) {
+        let data = Arc::make_mut(&mut self.data);
+        data.header_raw = None;
+        data.row_raw_ranges.fill((RAW_RANGE_INVALID, 0));
+        data.columns = analyze_arena_columns(
+            &data.arena,
+            &data.headers,
+            &data.spans,
+            data.row_count,
+            data.col_count,
+        );
+        self.invalidate_caches();
     }
 
     fn ensure_numeric_col(&mut self, col_idx: usize) {
@@ -2037,53 +2051,59 @@ impl CsvSheet {
         Some(removed)
     }
 
-    /// Appends a new column with the given title and empty cells, returning its column index.
-    pub fn append_column(&mut self, title: String) -> u32 {
+    /// Inserts a column at `index` (clamped to `col_count`). Rows without a cell in `cells` get an empty one.
+    pub fn insert_column(&mut self, index: u32, title: String, cells: Option<Vec<String>>) -> u32 {
         let data = Arc::make_mut(&mut self.data);
-        let new_col_count = data.col_count + 1;
-        let mut next_spans = Vec::with_capacity(data.row_count * new_col_count);
+        let at = (index as usize).min(data.col_count);
+        let cells = cells.unwrap_or_default();
+        let mut next_spans = Vec::with_capacity(data.row_count * (data.col_count + 1));
         for r in 0..data.row_count {
             let base = r * data.col_count;
-            next_spans.extend_from_slice(&data.spans[base..base + data.col_count]);
-            next_spans.push(CellSpan::EMPTY);
+            next_spans.extend_from_slice(&data.spans[base..base + at]);
+            let cell = cells.get(r).map_or(CellSpan::EMPTY, |cell| data.alloc_str(cell));
+            next_spans.push(cell);
+            next_spans.extend_from_slice(&data.spans[base + at..base + data.col_count]);
         }
         data.spans = next_spans;
-        data.header_raw = None;
-        data.headers.push(title);
-        data.col_count = new_col_count;
-        data.row_raw_ranges.fill((RAW_RANGE_INVALID, 0));
-        data.columns = analyze_arena_columns(
-            &data.arena,
-            &data.headers,
-            &data.spans,
-            data.row_count,
-            data.col_count,
-        );
-        let new_idx = (data.col_count - 1) as u32;
-        self.invalidate_caches();
-        new_idx
+        data.headers.insert(at, title);
+        data.col_count += 1;
+        self.columns_changed();
+        at as u32
     }
 
-    /// Truncates the last column (used when undoing [`Self::append_column`]).
-    pub fn pop_column(&mut self) -> bool {
-        if self.data.col_count <= 1 {
-            return false;
+    /// Deletes a column and gives back its cells, for undo. A table keeps its last column (`null`).
+    pub fn delete_column(&mut self, index: u32) -> Option<Vec<String>> {
+        let at = index as usize;
+        if at >= self.data.col_count || self.data.col_count <= 1 {
+            return None;
+        }
+        let removed = (0..self.data.row_count)
+            .map(|r| self.cell_str(r, at).to_owned())
+            .collect();
+        let data = Arc::make_mut(&mut self.data);
+        let col_count = data.col_count;
+        let mut cell = 0;
+        data.spans.retain(|_| {
+            cell += 1;
+            (cell - 1) % col_count != at
+        });
+        data.headers.remove(at);
+        data.col_count -= 1;
+        self.columns_changed();
+        Some(removed)
+    }
+
+    /// Changes a column's title and gives back the one it had (`null` when it is the same).
+    pub fn rename_column(&mut self, index: u32, title: String) -> Option<String> {
+        let at = index as usize;
+        if self.data.headers.get(at)? == &title {
+            return None;
         }
         let data = Arc::make_mut(&mut self.data);
-        let new_col_count = data.col_count - 1;
-        let mut next_spans = Vec::with_capacity(data.row_count * new_col_count);
-        for r in 0..data.row_count {
-            let base = r * data.col_count;
-            next_spans.extend_from_slice(&data.spans[base..base + new_col_count]);
-        }
-        data.spans = next_spans;
+        let previous = std::mem::replace(&mut data.headers[at], title.clone());
+        data.columns[at].title = title;
         data.header_raw = None;
-        data.headers.pop();
-        data.col_count = new_col_count;
-        data.columns.pop();
-        data.row_raw_ranges.fill((RAW_RANGE_INVALID, 0));
-        self.invalidate_caches();
-        true
+        Some(previous)
     }
 
     /// Serializes the entire sheet back to RFC 4180 CSV/TSV text in a single native pass.
@@ -2707,10 +2727,28 @@ mod tests {
         assert!(sheet.delete_row(3).is_some());
         assert_eq!(sheet.row_count(), 3);
 
-        let col_idx = sheet.append_column("Notes".to_owned());
-        assert_eq!(col_idx, 3);
+        assert_eq!(sheet.insert_column(9, "Notes".to_owned(), None), 3);
         assert_eq!(sheet.col_count(), 4);
-        assert!(sheet.pop_column());
+        assert!(sheet.delete_column(3).is_some());
         assert_eq!(sheet.col_count(), 3);
+    }
+
+    #[test]
+    fn columns_are_inserted_renamed_and_deleted_anywhere() {
+        let raw = "A,B\n1,\"x,y\"\n\n2,z\n";
+        let mut sheet = CsvSheet::new(raw.to_owned(), None, None);
+        assert_eq!(sheet.insert_column(1, "New".to_owned(), Some(vec!["n".to_owned()])), 1);
+        assert_eq!(sheet.serialize().unwrap(), "A,New,B\n1,n,\"x,y\"\n\n2,,z\n");
+        assert_eq!(sheet.rename_column(1, "Newer".to_owned()).as_deref(), Some("New"));
+        assert_eq!(sheet.rename_column(1, "Newer".to_owned()), None);
+        assert_eq!(sheet.rename_column(7, "None".to_owned()), None);
+        assert_eq!(sheet.query_view("n".to_owned(), -1, true), 1);
+        assert_eq!(sheet.delete_column(0), Some(vec!["1".to_owned(), "2".to_owned()]));
+        assert_eq!(sheet.serialize().unwrap(), "Newer,B\nn,\"x,y\"\n\n,z\n");
+        assert_eq!(sheet.insert_column(0, "A".to_owned(), Some(vec!["1".to_owned(), "2".to_owned()])), 0);
+        assert!(sheet.delete_column(1).is_some());
+        assert_eq!(sheet.serialize().unwrap(), raw);
+        assert!(sheet.delete_column(0).is_some());
+        assert_eq!(sheet.delete_column(0), None);
     }
 }

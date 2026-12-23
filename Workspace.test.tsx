@@ -192,9 +192,7 @@ test("a pasted block fills cells and adds the rows it needs, as one undo step", 
   await app.waitFor("id:csv-cell-editor", SLOW);
   await app.keyboard.press("mod+v");
   await app.waitFor("3 rows · 3 cols", SLOW);
-  await app.keyboard.press("mod+s");
-  await app.wait(300);
-  expect(await fs.readFile(file, "utf8")).toBe('A,B,C\n1,2,3\n4,x,y\n,z,"two\nlines"\n');
+  await saves(app, file, 'A,B,C\n1,2,3\n4,x,y\n,z,"two\nlines"\n');
   await app.keyboard.press("mod+z");
   await app.waitFor("2 rows · 3 cols", SLOW);
 });
@@ -423,4 +421,57 @@ test("blank lines in a CSV file stay when the table is saved", async () => {
   await saves(app, file, "A,B\nann,one\n\n\n\ncid,three\n");
   await app.keyboard.press("mod+z");
   await saves(app, file, sheet.replace("two", ""));
+});
+
+test("typing in a cell edits it in its place, as in a spreadsheet", async () => {
+  const dir = await makeVault("cells", { "Sheet.csv": "A,B,C\np,q,r\ns,t,u\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:q", SLOW);
+  await app.press("text:q");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+
+  // Return goes down, Tab goes right and Escape leaves the cell as it was.
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.clear("id:csv-cell-input");
+  await app.type("id:csv-cell-input", "xy");
+  await app.keyboard.press("enter");
+  await saves(app, file, "A,B,C\np,xy,r\ns,t,u\n");
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.type("id:csv-cell-input", "0");
+  await app.keyboard.press("tab");
+  await saves(app, file, "A,B,C\np,xy,r\ns,t0,u\n");
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.type("id:csv-cell-input", "7");
+  await app.keyboard.press("escape");
+  await app.wait(200);
+  expect(await app.count("id:csv-cell-input")).toBe(0);
+  await app.keyboard.press("delete");
+  await saves(app, file, "A,B,C\np,xy,r\ns,t0,\n");
+});
+
+test("columns are inserted, renamed and deleted where the user asks", async () => {
+  const dir = await makeVault("columns", { "Sheet.csv": "A,B\np,q\nr,s\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:q", SLOW);
+
+  await app.rightClick("text:q");
+  await app.chooseMenuItem("Insert Column Left…");
+  await app.type("id:csv-column-title", "New\n");
+  await saves(app, file, "A,New,B\np,,q\nr,,s\n");
+  await app.rightClick("text:q");
+  await app.chooseMenuItem("Rename Column…");
+  await app.clear("id:csv-column-title");
+  await app.type("id:csv-column-title", "Last\n");
+  await saves(app, file, "A,New,Last\np,,q\nr,,s\n");
+  await app.rightClick("text:p");
+  await app.chooseMenuItem("Delete Column “A”");
+  await saves(app, file, "New,Last\n,q\n,s\n");
+  await app.keyboard.press("mod+z");
+  await app.keyboard.press("mod+z");
+  await saves(app, file, "A,New,B\np,,q\nr,,s\n");
 });

@@ -1,10 +1,12 @@
 import path from "path";
 
-export type DocumentKind = "markdown" | "mdx" | "csv";
+export type DocumentKind = "markdown" | "mdx" | "csv" | "docx" | "xlsx";
 
 const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".txt"]);
 const MDX_EXTS = new Set([".mdx"]);
 const CSV_EXTS = new Set([".csv", ".tsv"]);
+const DOCX_EXTS = new Set([".docx", ".docm"]);
+const XLSX_EXTS = new Set([".xlsx", ".xlsm"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"]);
 
 export function getExtension(filePath: string): string {
@@ -16,6 +18,8 @@ export function classifyDocument(filePath: string): DocumentKind | null {
   if (MDX_EXTS.has(ext)) return "mdx";
   if (MARKDOWN_EXTS.has(ext)) return "markdown";
   if (CSV_EXTS.has(ext)) return "csv";
+  if (DOCX_EXTS.has(ext)) return "docx";
+  if (XLSX_EXTS.has(ext)) return "xlsx";
   return null;
 }
 
@@ -171,6 +175,10 @@ export function documentKindLabel(kind: DocumentKind): string {
       return "MDX";
     case "csv":
       return "CSV";
+    case "docx":
+      return "Word";
+    case "xlsx":
+      return "Excel";
     default:
       return "Markdown";
   }

@@ -144,6 +144,8 @@ export function InsertImageDialog(props: {
 export function InsertLinkDialog(props: {
   open: boolean;
   initialHref?: string;
+  /** A Word or Excel file: it has no links to notes. */
+  isOffice?: boolean;
   onOpenChange: (open: boolean) => void;
   onInsert: (link: { href: string; label?: string }) => void;
 }) {
@@ -162,7 +164,7 @@ export function InsertLinkDialog(props: {
   const submit = () => {
     const href = hrefDraft().trim();
     if (!href) {
-      error.set("Enter a URL or vault note link.");
+      error.set(props.isOffice ? "Enter an address." : "Enter a URL or vault note link.");
       return;
     }
     props.onInsert({ href, label: labelDraft().trim() || undefined });
@@ -200,11 +202,13 @@ export function InsertLinkDialog(props: {
           value={labelDraft()}
           onChange={labelDraft.set}
           onSubmit={submit}
-          placeholder="Leave blank to link selected text"
+          placeholder={props.isOffice ? "Leave blank to keep the text" : "Leave blank to link selected text"}
         />
-        <Text class="text-xs text-muted-foreground">
-          Tip: Type [[Note Name]] directly in the document for Obsidian vault wikilinks.
-        </Text>
+        <If when={!props.isOffice}>
+          <Text class="text-xs text-muted-foreground">
+            Tip: Type [[Note Name]] directly in the document for Obsidian vault wikilinks.
+          </Text>
+        </If>
       </View>
     </Dialog>
   );

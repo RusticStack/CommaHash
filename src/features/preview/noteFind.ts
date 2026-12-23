@@ -12,6 +12,8 @@ export interface NoteSections {
 /** Finds text in a note that is read: counts the matches of every section and tells each which to mark. */
 export function createNoteFind(note: NoteSections) {
   const open = signal(false);
+  /** Scrolls to the match without marking it or showing the find bar. */
+  const quiet = signal(false);
   const query = signal("");
   const at = signal(0);
   const step = signal(0);
@@ -65,6 +67,13 @@ export function createNoteFind(note: NoteSections) {
 
   return {
     open,
+    quiet,
+    goToText: ({ text, before, find }: { text: string; before: number; find: boolean }) => {
+      open.set(true);
+      quiet.set(!find);
+      query.set(text);
+      goTo(before);
+    },
     query,
     count,
     current,
@@ -80,6 +89,7 @@ export function createNoteFind(note: NoteSections) {
     },
     close: () => {
       open.set(false);
+      quiet.set(false);
       query.set("");
     },
     marksFor: (section: number): FindMarks | null => {
@@ -89,8 +99,8 @@ export function createNoteFind(note: NoteSections) {
         query: query(),
         current: here ? place()!.index : null,
         step: here ? step() : 0,
-        matchColor: token("find-match"),
-        currentColor: token("find-current"),
+        matchColor: quiet() ? "transparent" : token("page-find-match"),
+        currentColor: quiet() ? "transparent" : token("page-find-current"),
       };
     },
   };

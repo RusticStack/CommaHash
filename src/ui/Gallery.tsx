@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Button, IconButton, StatusDot } from "./Button";
+import { ColorPicker } from "./ColorPicker";
 import {
   Badge,
   Checkbox,
@@ -8,15 +9,18 @@ import {
   SegmentedTabs,
   Select,
   Separator,
+  SheetTab,
   Skeleton,
   Spinner,
   Surface,
   Switch,
   Toggle,
   ToggleGroup,
+  UnderlineTabs,
 } from "./Controls";
-import { Field, Input } from "./Input";
+import { CellField, Field, FormulaField, Input } from "./Input";
 import { Menu, MenuItem, MenuSeparator, showToast } from "./Overlays";
+import { ScrollTrack } from "./ScrollTrack";
 
 /**
  * Built-in UI Component Gallery showing every `src/ui/` control in every variant,
@@ -30,6 +34,10 @@ export function UiGallery(props: { onClose: () => void }) {
   const mode = signal<"live" | "reading" | "a4">("live");
   const boldOn = signal(true);
   const italicOn = signal(false);
+  const textColor = signal<string | null>("#c00000");
+  const formula = signal("=SUM(B2:B12)");
+  const sheet = signal("Budget");
+  const scrolled = signal(120);
 
   return (
     <View class="flex-1 bg-background">
@@ -134,6 +142,55 @@ export function UiGallery(props: { onClose: () => void }) {
             size="sm"
             class="w-64"
           />
+        </Surface>
+
+        <Surface class="p-4 gap-3">
+          <Text role="header" class="text-xs font-semibold text-muted-foreground">
+            Spreadsheet & Document Controls
+          </Text>
+          <View class="flex-row items-center gap-3">
+            <ColorPicker
+              icon="textColor"
+              accessibilityLabel="Text color"
+              value={textColor()}
+              swatches={[
+                { value: "#c00000", label: "Dark red" },
+                { value: "#0070c0", label: "Blue" },
+              ]}
+              clearLabel="Automatic"
+              onPick={textColor.set}
+            />
+            <FormulaField
+              value={formula()}
+              onChange={formula.set}
+              onSelectionChange={() => {}}
+              onFocus={() => {}}
+              onBlur={() => {}}
+              accessibilityLabel="Formula sample"
+              ref={() => {}}
+            />
+          </View>
+          <View class="h-20 gap-2 rounded-(--radius) bg-page p-3">
+            <View class="h-7 w-40">
+              <CellField
+                value={formula()}
+                onChange={formula.set}
+                onSelectionChange={() => {}}
+                onHeightChange={() => {}}
+                onFocus={() => {}}
+                onBlur={() => {}}
+                shown
+                accessibilityLabel="Cell sample"
+                look={{ fontSize: 13 }}
+                ref={() => {}}
+              />
+            </View>
+            <ScrollTrack axis="horizontal" offset={scrolled()} viewport={300} content={900} onScroll={scrolled.set} class="w-64" />
+          </View>
+          <UnderlineTabs accessibilityLabel="Sample sheets">
+            <SheetTab label="Budget" selected={sheet() === "Budget"} color="#00b050" onPress={() => sheet.set("Budget")} onMenu={() => {}} />
+            <SheetTab label="Plans" selected={sheet() === "Plans"} onPress={() => sheet.set("Plans")} onMenu={() => {}} />
+          </UnderlineTabs>
         </Surface>
 
         <Surface class="p-4 gap-3">
