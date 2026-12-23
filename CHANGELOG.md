@@ -2,7 +2,7 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
-## [Unreleased]
+## [v1.7.0] — 2026-12-23
 
 ### Word documents
 
@@ -42,6 +42,11 @@ All notable changes to **CommaHash** are documented in this file.
 - Letters with accents, the euro sign and typographic quotes are right in PDFs of notes and CSV tables.
 - Columns aligned to the right end where they should in those PDFs, and lists have real bullets.
 - The app no longer closes when the cursor is on a link in Live mode.
+
+### Under the hood
+
+- Built with NSH 0.11.0.
+- This version is for Windows and Linux. macOS stays on v1.6.0.
 
 ---
 

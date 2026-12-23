@@ -107,7 +107,7 @@ const ALIGN_CLASS: Record<string, string> = {
 };
 
 /**
- * The look as classes: the editor reads a decoration's `class` and leaves its `style` out (NSH 0.9.0), though its
+ * The look as classes: the editor reads a decoration's `class` and leaves its `style` out (longbridge/nsh#7670), though its
  * types name both. No platform hangs a first line out, so such a paragraph lies whole where its other lines do.
  */
 function paragraphClasses(look: ParagraphLook, room: number): string {

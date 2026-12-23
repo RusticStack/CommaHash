@@ -12,8 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NSH_VERSION: v0.9.0
+  NSH_VERSION: v0.11.0
 
+# macOS is not checked here; release.yml builds it when the variable BUILD_MACOS is "true".
 jobs:
   test:
     name: Test (${{ matrix.name }})
@@ -25,9 +26,6 @@ jobs:
           - name: Windows
             os: windows-latest
             target: windows
-          - name: macOS
-            os: macos-15
-            target: macos
           - name: Linux
             os: ubuntu-24.04
             target: linux
@@ -63,7 +61,7 @@ jobs:
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Install NSH (macOS / Linux)
+      - name: Install NSH (Linux)
         if: matrix.target != 'windows'
         shell: bash
         run: |
@@ -133,14 +131,6 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: nsh test App.test.tsx --target windows
 
-      - name: Run native UI tests (macOS)
-        if: matrix.target == 'macos'
-        shell: bash
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_INCREMENTAL: "0"
-        run: nsh test App.test.tsx --target macos
-
       - name: Run native UI tests (Linux via Xvfb)
         if: matrix.target == 'linux'
         shell: bash
@@ -177,11 +167,6 @@ jobs:
             target: windows
             cache_id: windows
             linker: windows-linker
-          - name: macOS
-            os: macos-15
-            target: macos
-            cache_id: macos-arm64
-            linker: macos-linker
           - name: Linux
             os: ubuntu-24.04
             target: linux
@@ -221,7 +206,7 @@ jobs:
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Install NSH (macOS / Linux)
+      - name: Install NSH (Linux)
         if: matrix.target != 'windows'
         shell: bash
         run: |
@@ -244,9 +229,6 @@ jobs:
             target/runner/deps
             target/runner/build
             target/runner/.fingerprint
-            target/aarch64-apple-darwin/runner/deps
-            target/aarch64-apple-darwin/runner/build
-            target/aarch64-apple-darwin/runner/.fingerprint
             ext/commahash-native/target/release/deps
             ext/commahash-native/target/release/build
             ext/commahash-native/target/release/.fingerprint
@@ -271,15 +253,6 @@ jobs:
             --version $ver
           Get-ChildItem dist/windows | Format-Table Name, Length -AutoSize
 
-      - name: Package macOS (.app and ZIP)
-        if: matrix.target == 'macos'
-        shell: bash
-        run: |
-          nsh package --target macos --out dist/macos
-          codesign --verify --deep --strict dist/macos/CommaHash.app
-          ditto -c -k --keepParent dist/macos/CommaHash.app dist/macos/CommaHash-macos-arm64.zip
-          ls -lh dist/macos
-
       - name: Package Linux (tar.gz, deb, rpm)
         if: matrix.target == 'linux'
         shell: bash
@@ -297,7 +270,6 @@ jobs:
           path: |
             dist/windows/*.exe
             dist/windows/*.zip
-            dist/macos/*.zip
             dist/linux/*.tar.gz
             dist/linux/*.deb
             dist/linux/*.rpm

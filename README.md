@@ -113,8 +113,8 @@ python tools/win-single-exe/pack.py --app-dir .nsh/out/CommaHash --out dist/Comm
 
 ## CI & V1 Releases
 
-- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs `nsh check`, `nsh build`, headless `nsh test`, native platform tests (`--target windows`, `--target macos`, `--target linux`), independent DOCX/PDF export validation (`tools/validate-exports.py`), and cross-platform packaging verification on every push and PR.
-- **Releases ([.github/workflows/release.yml](.github/workflows/release.yml))**: Triggered on version tags (`v*`, e.g. `git tag v1.0.0 && git push origin v1.0.0`) or manual workflow dispatch. Verifies all tests across Windows, macOS, and Linux, then builds and publishes:
+- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))**: Runs `nsh check`, `nsh build`, headless `nsh test`, native platform tests (`--target windows`, `--target linux`), independent DOCX/PDF export validation (`tools/validate-exports.py`), and cross-platform packaging verification on every push and PR.
+- **Releases ([.github/workflows/release.yml](.github/workflows/release.yml))**: Triggered on version tags (`v*`, e.g. `git tag v1.0.0 && git push origin v1.0.0`) or manual workflow dispatch. Builds and publishes for Windows and Linux, and for macOS when the repository variable `BUILD_MACOS` is `true`:
   - **Windows (x64):** single-file portable `.exe`, Inno Setup `-setup.exe` installer, and portable `.zip`
   - **macOS (Apple Silicon `arm64` & Intel `x64`):** `.dmg` disk image and `.zip` app archive
   - **Linux (x64):** `.AppImage`, `.deb`, `.rpm`, and `.tar.gz`
