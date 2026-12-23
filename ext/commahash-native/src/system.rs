@@ -609,7 +609,7 @@ mod os_impl {
             return false;
         };
         let empty = RegValue {
-            bytes: Vec::new(),
+            bytes: Vec::new().into(),
             vtype: REG_NONE,
         };
         key.set_raw_value(value_name, &empty).is_ok()
