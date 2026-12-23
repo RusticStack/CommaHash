@@ -97,6 +97,10 @@ pub(crate) fn classify_doc_ext(name: &str) -> Option<&'static str> {
         Some("mdx")
     } else if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
         Some("csv")
+    } else if ext.eq_ignore_ascii_case("docx") || ext.eq_ignore_ascii_case("docm") {
+        Some("docx")
+    } else if ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm") {
+        Some("xlsx")
     } else {
         None
     }

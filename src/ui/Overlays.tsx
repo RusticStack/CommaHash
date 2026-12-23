@@ -8,9 +8,11 @@ import {
   Text,
   View,
   type JSX,
+  type ViewRef,
 } from "nsh";
 import {
   AlertDialog,
+  Button as BaseButton,
   ContextMenu as BaseContextMenu,
   Dialog as BaseDialog,
   Menu as BaseMenu,
@@ -311,6 +313,38 @@ export function Popover(props: {
   );
 }
 
+/** A popup for what is being typed in `anchor`, which keeps the keyboard focus. */
+export function TypingHint(props: { anchor: ViewRef | null; testID?: string; children: JSX.Element }) {
+  return (
+    <Overlay
+      anchor={props.anchor}
+      placement="bottom"
+      align="start"
+      offset={6}
+      margin={8}
+      testID={props.testID}
+      class={`max-w-96 ${POPUP_SURFACE_CLASS}`}
+    >
+      {props.children}
+    </Overlay>
+  );
+}
+
+/** One of the choices of a `TypingHint`. The arrows of the field move `selected`. */
+export function SuggestionItem(props: { label: string; description: string; selected: boolean; onPress: () => void }) {
+  return (
+    <BaseButton
+      selected={props.selected}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class={`group flex-row items-baseline gap-2 rounded-(--radius) px-2.5 py-1 hover:bg-muted/75 selected:bg-accent ${motionClass.row}`}
+    >
+      <Text class="font-mono text-xs font-medium text-popover-foreground group-selected:text-accent-foreground">{props.label}</Text>
+      <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">{props.description}</Text>
+    </BaseButton>
+  );
+}
+
 /** System AlertDialog with the app's own choices. Resolves with the chosen action's id, `null` when it closed without one. */
 export async function chooseAction(options: {
   title: string;
@@ -417,11 +451,8 @@ export function ToastViewport() {
           placement="bottomRight"
           class="w-full"
           onExpandedChange={({ expanded }) => toastExpanded.set(expanded)}
-          onCancel={() => {
-            const entries = toastEntries();
-            const newest = entries[entries.length - 1];
-            if (newest) dismissToast(newest.id);
-          }}
+          // Escape is for what the user is doing, such as typing in a cell. A toast goes by itself.
+          closeOnEscape={false}
         >
           <Each of={toastEntries()} key={(e) => e.id}>
             {(entry) => {

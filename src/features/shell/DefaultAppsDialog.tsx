@@ -3,7 +3,7 @@ import {
   type NativeDefaultAppsStatus,
   type NativeFileFormatStatus,
 } from "commahash-native";
-import { computed, effect, Image, signal, Text, View } from "nsh";
+import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
 import { defaultAppsDialogOpen, setDefaultAppsDialogOpen } from "../../store";
 import {
   Badge,
@@ -16,7 +16,16 @@ import {
   Surface,
 } from "../../ui";
 
-const FORMAT_PREVIEW_URIS: Record<"markdown" | "csv", string> = {
+type FormatGroup = "markdown" | "csv" | "word" | "excel";
+
+const FORMAT_GROUPS: { group: FormatGroup; title: string }[] = [
+  { group: "markdown", title: "Notes" },
+  { group: "word", title: "Word documents" },
+  { group: "excel", title: "Excel workbooks" },
+  { group: "csv", title: "CSV tables" },
+];
+
+const FORMAT_PREVIEW_URIS: Record<FormatGroup, string> = {
   markdown: `data:image/svg+xml;utf8,${encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
       '<path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="#f4f8ff" stroke="#b9ccef" stroke-width="1"/>' +
@@ -36,11 +45,28 @@ const FORMAT_PREVIEW_URIS: Record<"markdown" | "csv", string> = {
       '<text x="10.25" y="18.7" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="5.4" font-weight="700" fill="#ffffff">CSV</text>' +
       "</svg>",
   )}`,
+  word: `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+      '<path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="#f8f6ff" stroke="#c3b8ea" stroke-width="1"/>' +
+      '<path d="M14 2v4a1 1 0 0 0 1 1h4z" fill="#e6dffb"/>' +
+      '<path d="M7 6.5h5" stroke="#6848d6" stroke-width="1.5" stroke-linecap="round"/><path d="M7 9h9M7 11.2h9" stroke="#a9a3c9" stroke-width="1" stroke-linecap="round"/>' +
+      '<rect x="2" y="13.5" width="16.5" height="7" rx="2" fill="#5b3cc4"/>' +
+      '<text x="10.25" y="18.7" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="5.4" font-weight="700" fill="#ffffff">DOC</text>' +
+      "</svg>",
+  )}`,
+  excel: `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+      '<path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="#f2fafb" stroke="#a9d4d8" stroke-width="1"/>' +
+      '<path d="M14 2v4a1 1 0 0 0 1 1h4z" fill="#d3eff1"/>' +
+      '<path d="M8 12V10M11 12V8.5M14 12V7.5" stroke="#0e808c" stroke-width="1.8" stroke-linecap="round"/>' +
+      '<rect x="2" y="13.5" width="16.5" height="7" rx="2" fill="#0c7480"/>' +
+      '<text x="10.25" y="18.7" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="5.4" font-weight="700" fill="#ffffff">XLS</text>' +
+      "</svg>",
+  )}`,
 };
 
 /**
- * Calm, native modal dialog for setting CommaHash as the default OS application
- * for Markdown, MDX, Obsidian, and CSV/TSV file formats (Windows HKCU + Settings deep link,
+ * Makes CommaHash the program the system opens documents and tables with (Windows HKCU + Settings deep link,
  * Linux xdg-mime, and macOS LaunchServices).
  */
 export function DefaultAppsDialog() {
@@ -78,12 +104,8 @@ export function DefaultAppsDialog() {
     }
   });
 
-  const markdownFormats = computed<NativeFileFormatStatus[]>(() =>
-    (status()?.formats ?? []).filter((f) => f.group === "markdown"),
-  );
-  const csvFormats = computed<NativeFileFormatStatus[]>(() =>
-    (status()?.formats ?? []).filter((f) => f.group === "csv"),
-  );
+  const formatsOf = (group: FormatGroup): NativeFileFormatStatus[] =>
+    (status()?.formats ?? []).filter((format) => format.group === group);
 
   const isSelected = (ext: string) => selectedExts().includes(ext);
 
@@ -206,7 +228,7 @@ export function DefaultAppsDialog() {
       open={defaultAppsDialogOpen()}
       onOpenChange={setDefaultAppsDialogOpen}
       title="Default file associations"
-      description="Open Markdown, MDX, Obsidian notes, and CSV/TSV sheets directly in CommaHash when double-clicked."
+      description="Open these files in CommaHash when you double-click them."
       width="md"
       testID="default-apps-dialog"
       footer={
@@ -265,43 +287,23 @@ export function DefaultAppsDialog() {
               </View>
             </View>
 
-            <Surface variant="soft" class="p-3.5 gap-2">
-              <View class="flex-row items-center justify-between gap-2 pb-0.5">
-                <View class="flex-row items-center gap-2">
-                  <Image
-                    src={FORMAT_PREVIEW_URIS.markdown}
-                    accessibilityElementsHidden
-                    style={{ width: 20, height: 20 }}
-                  />
-                  <Text class="text-xs font-medium text-foreground">Markdown &amp; Obsidian</Text>
-                </View>
-                <Text class="text-[11px] text-muted-foreground">Blue MD icon</Text>
-              </View>
-              <View class="gap-1.5">
-                <Each of={markdownFormats()} key={(f) => f.ext}>
-                  {(fmt) => renderFormatRow(fmt())}
-                </Each>
-              </View>
-            </Surface>
-
-            <Surface variant="soft" class="p-3.5 gap-2">
-              <View class="flex-row items-center justify-between gap-2 pb-0.5">
-                <View class="flex-row items-center gap-2">
-                  <Image
-                    src={FORMAT_PREVIEW_URIS.csv}
-                    accessibilityElementsHidden
-                    style={{ width: 20, height: 20 }}
-                  />
-                  <Text class="text-xs font-medium text-foreground">Tables &amp; Data</Text>
-                </View>
-                <Text class="text-[11px] text-muted-foreground">Green CSV icon</Text>
-              </View>
-              <View class="gap-1.5">
-                <Each of={csvFormats()} key={(f) => f.ext}>
-                  {(fmt) => renderFormatRow(fmt())}
-                </Each>
-              </View>
-            </Surface>
+            <Scroll class="max-h-96 min-h-0" contentClass="gap-3" accessibilityLabel="File formats">
+              <Each of={FORMAT_GROUPS} key={(one: (typeof FORMAT_GROUPS)[number]) => one.group}>
+                {(one) => (
+                  <Surface variant="soft" class="p-3.5 gap-2">
+                    <View class="flex-row items-center gap-2 pb-0.5">
+                      <Image src={FORMAT_PREVIEW_URIS[one().group]} accessibilityElementsHidden style={{ width: 20, height: 20 }} />
+                      <Text class="text-xs font-medium text-foreground">{one().title}</Text>
+                    </View>
+                    <View class="gap-1.5">
+                      <Each of={formatsOf(one().group)} key={(format: NativeFileFormatStatus) => format.ext}>
+                        {(format) => renderFormatRow(format())}
+                      </Each>
+                    </View>
+                  </Surface>
+                )}
+              </Each>
+            </Scroll>
 
             <If when={st().isDevRuntime}>
               <View class="flex-row items-start gap-2 rounded-(--radius) bg-muted/60 px-3 py-2">

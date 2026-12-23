@@ -8,6 +8,7 @@ import {
   type CommandEntry,
   type CommandItem,
   type CommandRef,
+  type DataTableCell,
   type DataTableColumn,
   type DataTableContextMenu,
   type DataTablePress,
@@ -26,6 +27,8 @@ import { motionClass } from "./motion";
 /** Styled ResizablePanelGroup wrapping `nsh/base`'s ResizablePanelGroup (hover-only subtle handle, no harsh line). */
 export function ResizablePanelGroup(props: {
   axis?: "horizontal" | "vertical";
+  /** What the handles resize, for screen readers. */
+  handleLabel?: string;
   onResize?: (sizes: number[]) => void;
   class?: string;
   children: JSX.Element;
@@ -33,7 +36,7 @@ export function ResizablePanelGroup(props: {
   return (
     <BaseResizablePanelGroup
       axis={props.axis ?? "horizontal"}
-      handleAccessibilityLabel="Resize pane"
+      handleAccessibilityLabel={props.handleLabel ?? "Resize pane"}
       handleClass="bg-transparent group-hover:bg-primary/25 group-active:bg-primary/45 transition-colors duration-150"
       handleThumbClass="h-8 w-[3px] rounded-(--radius-full) bg-muted-foreground/35 opacity-0 group-hover:opacity-100 group-active:opacity-100 transition-opacity duration-150"
       onResize={({ sizes }) => props.onResize?.(sizes)}
@@ -155,6 +158,13 @@ export function Command(props: {
   );
 }
 
+/** The one cell of a table that is not its text, such as an input that edits it. */
+export interface SpecialCell {
+  row: number;
+  column: number;
+  render: () => JSX.Element;
+}
+
 export type TableDensity = "compact" | "comfortable";
 
 /** Styled virtualized DataTable wrapping `nsh/base`'s DataTable with modern soft Linear/Arc styling. */
@@ -179,10 +189,28 @@ export function DataTable<T = Record<string, string | number | boolean> | string
   onColumnMove?: (order: string[]) => void;
   onVisibleRowsChange?: (range: DataTableRange) => void;
   onContextMenu?: (event: DataTableContextMenu) => void;
+  special?: SpecialCell | null;
   class?: string;
 }) {
   const rowHeight = () => (props.density === "compact" ? 30 : 38);
   const headerHeight = () => (props.density === "compact" ? 34 : 38);
+
+  /** The special cell, over its padding: what draws it fills it. The others show their text as the table would. */
+  const cellsAround = (special: SpecialCell) => (cell: DataTableCell) => {
+    if (cell.row === special.row && cell.column === special.column) {
+      return <View class="-mx-3.5 flex-1">{special.render()}</View>;
+    }
+    const column = props.columns[cell.column];
+    return (
+      <View class="flex-1 justify-center">
+        <Text
+          class={`truncate text-xs text-page-foreground ${column?.align === "end" ? "text-right" : ""} ${column?.cellClass ?? ""}`}
+        >
+          {cell.text}
+        </Text>
+      </View>
+    );
+  };
 
   return (
     <BaseDataTable
@@ -207,30 +235,31 @@ export function DataTable<T = Record<string, string | number | boolean> | string
       accessibilityLabel={props.accessibilityLabel}
       classes={{
         root: "flex-1 bg-transparent",
-        header: "bg-card/85 border-b border-border/55",
-        headerCell: "px-3.5 text-xs font-medium text-muted-foreground",
-        headerCellSorted: "text-foreground",
-        headerCellSelected: "bg-accent/50 text-accent-foreground",
-        sortIndicator: "text-muted-foreground/70",
-        sortAscending: "selected:text-primary",
-        sortDescending: "selected:text-primary",
-        resizeHandle: "bg-transparent hover:bg-primary/60",
-        moveIndicator: "bg-primary",
-        row: "border-b border-border/35 bg-background",
-        rowOdd: "bg-card/30",
-        rowHover: "bg-muted/45",
-        rowSelected: "bg-accent/35",
-        cell: "px-3.5 text-xs text-foreground",
-        cellSelected: "bg-accent/65 text-foreground",
-        cellColumnSelected: "bg-accent/25",
-        rowHeader: "px-2.5 text-xs font-mono tabular-nums text-muted-foreground/65 bg-background",
-        rowHeaderHighlighted: "bg-accent/45 text-accent-foreground",
-        rowHeaderCorner: "bg-card/85 border-b border-border/55",
-        selectionFill: "bg-primary/10",
-        selectionOutline: "border-primary/80",
+        header: "bg-page-card/85 border-b border-page-border/55",
+        headerCell: "px-3.5 text-xs font-medium text-page-muted-foreground",
+        headerCellSorted: "text-page-foreground",
+        headerCellSelected: "bg-page-accent/50 text-page-accent-foreground",
+        sortIndicator: "text-page-muted-foreground/70",
+        sortAscending: "selected:text-page-primary",
+        sortDescending: "selected:text-page-primary",
+        resizeHandle: "bg-transparent hover:bg-page-primary/60",
+        moveIndicator: "bg-page-primary",
+        row: "border-b border-page-border/35 bg-page",
+        rowOdd: "bg-page-card/30",
+        rowHover: "bg-page-muted/45",
+        rowSelected: "bg-page-accent/35",
+        cell: "px-3.5 text-xs text-page-foreground",
+        cellSelected: "bg-page-accent/65 text-page-foreground",
+        cellColumnSelected: "bg-page-accent/25",
+        rowHeader: "px-2.5 text-xs font-mono tabular-nums text-page-muted-foreground/65 bg-page",
+        rowHeaderHighlighted: "bg-page-accent/45 text-page-accent-foreground",
+        rowHeaderCorner: "bg-page-card/85 border-b border-page-border/55",
+        selectionFill: "bg-page-primary/10",
+        selectionOutline: "border-page-primary/80",
         empty: "p-10 items-center justify-center",
       }}
       empty={props.empty}
+      renderCell={props.special ? cellsAround(props.special) : undefined}
       onSortChange={({ sort }) => props.onSortChange?.(sort)}
       onSelectionChange={({ selection }) => props.onSelectionChange?.(selection)}
       onDoublePress={({ target }) => props.onDoublePress?.(target)}

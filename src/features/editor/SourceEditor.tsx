@@ -2,7 +2,9 @@ import { cleanup, Clipboard, effect, keymap, signal, View, type InputRef } from 
 import { Editor, type EditorRef, type EditorSearchResult } from "nsh/base";
 import { fileUriToPath, isImageFile } from "../../lib/files";
 import {
+  activeTabId,
   handleDroppedUris,
+  onReveal,
   openDroppedFiles,
   setFileDragOver,
   tabContent,
@@ -19,7 +21,7 @@ import {
   Toggle,
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
-import { bindFindKey, FindBar } from "./FindBar";
+import { bindFindKey, FindBar, ReplaceControls } from "./FindBar";
 import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
 import { addClipboardImage, addImageFiles, type InsertableImage } from "./noteImages";
 
@@ -33,7 +35,6 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
   const softWrap = signal(true);
   const showSearch = signal(false);
   const searchQuery = signal("");
-  const replaceDraft = signal("");
   const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
   const imageDialogOpen = signal(false);
   const linkDialogOpen = signal(false);
@@ -60,7 +61,14 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
     searchQuery.set("");
     editorRef?.focus();
   };
-  bindFindKey(() => props.active, openSearch);
+  const focused = () => props.active && activeTabId() === props.tabId;
+  bindFindKey(focused, openSearch);
+  onReveal(props.tabId, focused, (place) => {
+    editorRef?.goToLine(place.line - 1);
+    if (!place.find) return;
+    searchQuery.set(place.text);
+    showSearch.set(true);
+  });
 
   const insertSnippet = (snippet: string) => {
     editorRef?.insert(snippet);
@@ -173,28 +181,10 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
           onPrevious={() => editorRef?.run("findPrevious")}
           onClose={closeSearch}
         >
-          <Input
-            variant="soft"
-            value={replaceDraft()}
-            onChange={replaceDraft.set}
-            placeholder="Replace with…"
-            accessibilityLabel="Replace text"
-            size="xs"
-            class="w-44"
-          />
-          <Button
-            variant="secondary"
-            size="xs"
-            label="Replace"
+          <ReplaceControls
             disabled={searchResult().count === 0}
-            onPress={() => editorRef?.replace(replaceDraft())}
-          />
-          <Button
-            variant="secondary"
-            size="xs"
-            label="All"
-            disabled={searchResult().count === 0}
-            onPress={() => void editorRef?.replaceAll(replaceDraft())}
+            onReplace={(text) => editorRef?.replace(text)}
+            onReplaceAll={(text) => void editorRef?.replaceAll(text)}
           />
         </FindBar>
       </If>

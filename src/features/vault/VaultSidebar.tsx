@@ -6,13 +6,20 @@ import {
   type MenuItem as DesktopMenuItem,
 } from "nsh/desktop";
 import path from "path";
-import type { DocumentKind } from "../../lib/files";
 import { revealActionLabel, type VaultNode } from "../../lib/vaultFs";
 import {
   copyFilePath,
   deleteVaultFile,
+  forgetWorkspace,
+  openFileBeside,
+  openSavedWorkspace,
+  removeWorkspaceFolder,
+  savedWorkspaces,
+  saveWorkspaceAs,
+  setSidebarView,
+  sidebarView,
+  workspaceFolders,
   expandedFolders,
-  openCommandPalette,
   openFileFromDisk,
   recentFiles,
   refreshVault,
@@ -28,25 +35,141 @@ import {
   vaultFilter,
   vaultLoading,
   vaultNodes,
-  vaultRoot,
 } from "../../store";
 import {
   animateLayoutChange,
   Button,
+  Dialog,
   EmptyState,
+  Field,
   Icon,
   IconButton,
   Input,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  SegmentedTab,
+  SegmentedTabs,
   Spinner,
+  Submenu,
   Tree,
-  type IconName,
 } from "../../ui";
 import { motionClass } from "../../ui/motion";
+import { iconForKind } from "./fileIcon";
+import { SearchPanel } from "./SearchPanel";
 
-function iconForKind(kind?: DocumentKind): IconName {
-  if (kind === "csv") return "table";
-  if (kind === "mdx") return "fileCode";
-  return "fileText";
+/** The open folders and the workspaces kept under a name. */
+function WorkspaceMenu() {
+  const naming = signal(false);
+  const name = signal("");
+
+  const current = () => {
+    const open = workspaceFolders().join("\n");
+    return savedWorkspaces().find((workspace) => workspace.folders.join("\n") === open) ?? null;
+  };
+  const title = () => {
+    const folders = workspaceFolders();
+    if (folders.length === 0) return "Open folder";
+    const saved = current();
+    if (saved) return saved.name;
+    return folders.length === 1 ? path.basename(folders[0]) || folders[0] : `${folders.length} folders`;
+  };
+  const save = () => {
+    if (!name().trim()) return;
+    saveWorkspaceAs(name());
+    naming.set(false);
+  };
+
+  return (
+    <>
+      <Menu
+        trigger={
+          <Button
+            variant="ghost"
+            size="xs"
+            icon={workspaceFolders().length > 1 ? "layers" : "folderOpen"}
+            accessibilityLabel={`Workspace: ${title()}`}
+            testID="workspace-menu"
+            class="w-full justify-start px-2"
+          >
+            <Text class="min-w-0 flex-1 truncate text-xs font-medium text-sidebar-foreground">{title()}</Text>
+            <Icon name="chevronDown" size="xs" tone="muted-foreground" />
+          </Button>
+        }
+      >
+        <MenuItem
+          label="Open folder…"
+          icon="folderOpen"
+          shortcut={keymap.label("mod+shift+o")}
+          onSelect={() => setOpenFolderDialogOpen(true)}
+        />
+        <MenuItem
+          label="Save workspace as…"
+          icon="layers"
+          disabled={workspaceFolders().length === 0}
+          onSelect={() => {
+            name.set(current()?.name ?? "");
+            naming.set(true);
+          }}
+        />
+        <If when={workspaceFolders().length > 1}>
+          <Submenu label="Remove folder" icon="minus">
+            <Each of={workspaceFolders()} key={(folder) => folder}>
+              {(folder) => (
+                <MenuItem label={path.basename(folder()) || folder()} onSelect={() => removeWorkspaceFolder(folder())} />
+              )}
+            </Each>
+          </Submenu>
+        </If>
+        <MenuItem label="Refresh files" icon="refresh" onSelect={() => void refreshVault()} />
+        <If when={savedWorkspaces().length > 0}>
+          <MenuSeparator />
+          <Each of={savedWorkspaces()} key={(workspace) => workspace.name}>
+            {(workspace) => (
+              <MenuItem
+                label={workspace().name}
+                checked={current()?.name === workspace().name}
+                onSelect={() => void openSavedWorkspace(workspace().name)}
+              />
+            )}
+          </Each>
+          <Submenu label="Forget workspace" icon="trash">
+            <Each of={savedWorkspaces()} key={(workspace) => workspace.name}>
+              {(workspace) => (
+                <MenuItem label={workspace().name} onSelect={() => forgetWorkspace(workspace().name)} />
+              )}
+            </Each>
+          </Submenu>
+        </If>
+      </Menu>
+
+      <If when={naming()}>
+        <Dialog
+          open={naming()}
+          onOpenChange={naming.set}
+          title="Save workspace"
+          description="Opens these folders together again from the menu above the files."
+          width="sm"
+          testID="save-workspace-dialog"
+          footer={
+            <>
+              <Button variant="secondary" label="Cancel" onPress={() => naming.set(false)} />
+              <Button variant="primary" label="Save" disabled={!name().trim()} onPress={save} />
+            </>
+          }
+        >
+          <Field
+            label="Name"
+            value={name()}
+            onChange={name.set}
+            onSubmit={save}
+            placeholder="Work"
+            testID="workspace-name"
+          />
+        </Dialog>
+      </If>
+    </>
+  );
 }
 
 function filterVaultNodes(nodes: VaultNode[], query: string): VaultNode[] {
@@ -96,11 +219,6 @@ export function VaultSidebar() {
     return map;
   });
 
-  const vaultName = () => {
-    const root = vaultRoot();
-    return root ? path.basename(root) || root : "Open folder";
-  };
-
   const toggleFilter = () => {
     animateLayoutChange();
     if (filterOpen()) {
@@ -131,15 +249,23 @@ export function VaultSidebar() {
       { label: revealActionLabel(), onSelect: () => void revealFile(node.path) },
       { label: "Copy path", onSelect: () => void copyFilePath(node.path) },
     ];
+    const isWorkspaceFolder = workspaceFolders().includes(node.path);
     void DesktopMenu.popup(
       node.isDirectory
         ? [
             { label: "New file here…", onSelect: () => setNewFileDialogOpen(true, node.path) },
             { type: "separator" },
             ...locate,
+            ...(isWorkspaceFolder
+              ? [
+                  { type: "separator" as const },
+                  { label: "Remove from workspace", onSelect: () => removeWorkspaceFolder(node.path) },
+                ]
+              : []),
           ]
         : [
             { label: "Open", onSelect: () => void openFileFromDisk(node.path) },
+            { label: "Open to the side", onSelect: () => void openFileBeside(node.path) },
             { label: "Rename…", onSelect: () => setRenameTargetPath(node.path) },
             { type: "separator" },
             ...locate,
@@ -154,61 +280,8 @@ export function VaultSidebar() {
     );
   };
 
-  return (
-    <View class="flex-1 min-h-0 bg-sidebar pt-1">
-      {/* Quiet Vault Header */}
-      <View class="flex-row items-center justify-between gap-1 px-2.5 pb-1.5">
-        <Button
-          variant="ghost"
-          size="xs"
-          icon="folderOpen"
-          accessibilityLabel={`Switch vault folder (${vaultName()})`}
-          tooltip={`Switch folder (${keymap.label("mod+shift+o")})`}
-          testID="sidebar-open-folder"
-          onPress={() => setOpenFolderDialogOpen(true)}
-          class="flex-1 min-w-0 justify-start px-2"
-        >
-          <Text class="min-w-0 shrink truncate text-xs font-medium text-sidebar-foreground">
-            {vaultName()}
-          </Text>
-        </Button>
-
-        <View class="flex-row items-center gap-0.5 shrink-0">
-          <IconButton
-            icon="filter"
-            size="xs"
-            selected={filterOpen() || vaultFilter().length > 0}
-            accessibilityLabel="Filter vault files"
-            tooltip="Filter files"
-            testID="sidebar-filter-toggle"
-            onPress={toggleFilter}
-          />
-          <IconButton
-            icon="command"
-            size="xs"
-            accessibilityLabel="Open command palette"
-            tooltip={`Command palette (${keymap.label("mod+shift+p")})`}
-            testID="sidebar-command-btn"
-            onPress={() => openCommandPalette("all")}
-          />
-          <IconButton
-            icon="filePlus"
-            size="xs"
-            accessibilityLabel="New file"
-            tooltip={`New file (${keymap.label("mod+n")})`}
-            testID="sidebar-new-file"
-            onPress={() => setNewFileDialogOpen(true)}
-          />
-          <IconButton
-            icon="refresh"
-            size="xs"
-            accessibilityLabel="Refresh vault"
-            tooltip="Refresh folder"
-            onPress={() => void refreshVault()}
-          />
-        </View>
-      </View>
-
+  const files = () => (
+    <View class="flex-1 min-h-0">
       {/* Collapsible inline filter (hidden by default — zero permanent search chrome) */}
       <If when={filterOpen() || vaultFilter().length > 0}>
         <View class="px-2.5 pb-2">
@@ -251,7 +324,7 @@ export function VaultSidebar() {
         )}
       </If>
 
-      <If when={vaultRoot() !== null && !vaultLoading() && !vaultError()}>
+      <If when={workspaceFolders().length > 0 && !vaultLoading() && !vaultError()}>
         <Tree
           items={treeItems()}
           expanded={expandedFolders()}
@@ -351,6 +424,55 @@ export function VaultSidebar() {
             </Each>
           </View>
         </View>
+      </If>
+    </View>
+  );
+
+  return (
+    <View class="flex-1 min-h-0 bg-sidebar pt-1">
+      <View class="gap-1.5 px-2.5 pb-2">
+        <WorkspaceMenu />
+        <View class="flex-row items-center justify-between gap-1">
+          <SegmentedTabs accessibilityLabel="Sidebar view">
+            <SegmentedTab
+              label="Files"
+              selected={sidebarView() === "files"}
+              testID="sidebar-files"
+              onPress={() => setSidebarView("files")}
+            />
+            <SegmentedTab
+              label="Search"
+              selected={sidebarView() === "search"}
+              testID="sidebar-search"
+              onPress={() => setSidebarView("search")}
+            />
+          </SegmentedTabs>
+          <View class="flex-row items-center gap-0.5 shrink-0">
+            <If when={sidebarView() === "files"}>
+              <IconButton
+                icon="filter"
+                size="xs"
+                selected={filterOpen() || vaultFilter().length > 0}
+                accessibilityLabel="Filter files by name"
+                tooltip="Filter files by name"
+                testID="sidebar-filter-toggle"
+                onPress={toggleFilter}
+              />
+            </If>
+            <IconButton
+              icon="filePlus"
+              size="xs"
+              accessibilityLabel="New file"
+              tooltip={`New file (${keymap.label("mod+n")})`}
+              testID="sidebar-new-file"
+              onPress={() => setNewFileDialogOpen(true)}
+            />
+          </View>
+        </View>
+      </View>
+
+      <If when={sidebarView() === "search"} else={files()}>
+        <SearchPanel />
       </If>
     </View>
   );

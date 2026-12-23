@@ -4,7 +4,7 @@ import { Icon, type ColorToken, type IconName, type IconSize } from "./Icon";
 import { motionClass } from "./motion";
 import { Tooltip } from "./Overlays";
 
-export type ButtonVariant = "default" | "primary" | "secondary" | "outline" | "ghost" | "danger";
+export type ButtonVariant = "default" | "primary" | "secondary" | "outline" | "ghost" | "danger" | "page";
 export type ControlSize = "xs" | "sm" | "md" | "lg";
 
 const VARIANT_BG: Record<ButtonVariant, string> = {
@@ -20,6 +20,9 @@ const VARIANT_BG: Record<ButtonVariant, string> = {
     "bg-transparent hover:bg-muted/70 active:bg-secondary/80 selected:bg-accent/80",
   danger:
     "bg-destructive hover:bg-destructive-hover active:opacity-90",
+  // A quiet button on the document page, which has its own colors.
+  page:
+    "bg-transparent hover:bg-page-muted active:bg-page-border selected:bg-page-accent",
 };
 
 const VARIANT_TEXT: Record<ButtonVariant, string> = {
@@ -29,6 +32,7 @@ const VARIANT_TEXT: Record<ButtonVariant, string> = {
   outline: "text-foreground",
   ghost: "text-foreground",
   danger: "text-destructive-foreground",
+  page: "text-page-foreground",
 };
 
 const VARIANT_ICON_TONE: Record<ButtonVariant, ColorToken> = {
@@ -38,6 +42,7 @@ const VARIANT_ICON_TONE: Record<ButtonVariant, ColorToken> = {
   outline: "foreground",
   ghost: "foreground",
   danger: "destructive-foreground",
+  page: "page-muted-foreground",
 };
 
 const SIZE_CLASSES: Record<ControlSize, string> = {

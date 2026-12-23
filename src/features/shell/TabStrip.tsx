@@ -1,7 +1,6 @@
 import { Scroll, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
-import type { DocumentKind } from "../../lib/files";
 import { revealActionLabel } from "../../lib/vaultFs";
 import {
   activeTabId,
@@ -9,6 +8,7 @@ import {
   closeTabs,
   copyFilePath,
   createNewDocument,
+  openBeside,
   revealFile,
   saveTab,
   selectTab,
@@ -23,15 +23,9 @@ import {
   Icon,
   IconButton,
   StatusDot,
-  type IconName,
 } from "../../ui";
 import { motionClass } from "../../ui/motion";
-
-function tabIcon(kind: DocumentKind): IconName {
-  if (kind === "csv") return "table";
-  if (kind === "mdx") return "fileCode";
-  return "fileText";
-}
+import { iconForKind } from "../vault/fileIcon";
 
 /**
  * Integrated title-bar tabs (modern VS Code / Arc style).
@@ -95,6 +89,12 @@ export function TitleBarTabs() {
                             },
                           },
                           { type: "separator" },
+                          {
+                            label: "Open to the side",
+                            disabled: tabIds().length <= 1,
+                            onSelect: () => openBeside(currentId),
+                          },
+                          { type: "separator" },
                           { label: "Close", onSelect: () => void closeTab(currentId) },
                           {
                             label: "Close other tabs",
@@ -114,7 +114,7 @@ export function TitleBarTabs() {
                     class={`group h-7 max-w-52 flex-row items-center gap-1.5 rounded-(--radius) pl-2.5 pr-1.5 hover:bg-muted/60 selected:bg-transparent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
                   >
                     <Icon
-                      name={tabIcon(kind())}
+                      name={iconForKind(kind())}
                       size="xs"
                       tone={isSelected() ? "foreground" : "muted-foreground"}
                     />

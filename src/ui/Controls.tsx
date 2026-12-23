@@ -333,6 +333,29 @@ export function UnderlineTabs(props: {
   );
 }
 
+/** The tab of a sheet in a workbook, with the color the sheet has in its file. */
+export function SheetTab(props: {
+  label: string;
+  selected: boolean;
+  color?: string | null;
+  onPress: () => void;
+  onMenu: (place: { x: number; y: number }) => void;
+}) {
+  return (
+    <BaseTab
+      selected={props.selected}
+      onPress={props.onPress}
+      onContextMenu={({ pagePosition }) => props.onMenu(pagePosition)}
+      class={`group h-8 flex-row items-center gap-1.5 px-3 hover:bg-muted/65 focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 ${motionClass.row}`}
+    >
+      <If when={props.color}>
+        {(color) => <View class="size-2 rounded-(--radius-full)" style={{ backgroundColor: color() }} />}
+      </If>
+      <Text class="max-w-40 truncate text-xs font-medium text-muted-foreground group-selected:text-foreground">{props.label}</Text>
+    </BaseTab>
+  );
+}
+
 export type BadgeTone = "neutral" | "primary" | "info" | "tip" | "success" | "warning" | "danger" | "example";
 
 const BADGE_CLASSES: Record<BadgeTone, string> = {
@@ -346,17 +369,30 @@ const BADGE_CLASSES: Record<BadgeTone, string> = {
   example: "bg-example-soft text-example",
 };
 
+const PAGE_BADGE_CLASSES: Record<BadgeTone, string> = {
+  neutral: "bg-page-muted text-page-muted-foreground",
+  primary: "bg-page-accent text-page-accent-foreground",
+  info: "bg-page-info-soft text-page-info",
+  tip: "bg-page-tip-soft text-page-tip",
+  success: "bg-page-success-soft text-page-success",
+  warning: "bg-page-warning-soft text-page-warning",
+  danger: "bg-page-danger-soft text-page-danger",
+  example: "bg-page-example-soft text-page-example",
+};
+
 /** Compact semantic Badge (neutral by default; colored tones scarce). */
 export function Badge(props: {
   label: string;
   tone?: BadgeTone;
   mono?: boolean;
+  /** It lies on the document page, which has its own colors. */
+  onPage?: boolean;
   class?: string;
 }) {
-  const tone = () => props.tone ?? "neutral";
+  const tone = () => (props.onPage ? PAGE_BADGE_CLASSES : BADGE_CLASSES)[props.tone ?? "neutral"];
   return (
     <View
-      class={`flex-row items-center rounded-(--radius-sm) px-2 py-0.5 ${BADGE_CLASSES[tone()]} ${props.class ?? ""}`}
+      class={`flex-row items-center rounded-(--radius-sm) px-2 py-0.5 ${tone()} ${props.class ?? ""}`}
     >
       <Text
         class={`truncate text-xs font-medium ${props.mono ? "font-mono tabular-nums" : ""}`}
@@ -383,7 +419,8 @@ export function Separator(props: { orientation?: "horizontal" | "vertical"; clas
 
 /** Grouped card Surface with soft rounded elevation and low-contrast tonal separation. */
 export function Surface(props: {
-  variant?: "card" | "background" | "muted" | "soft";
+  /** `page`: a block on the document page, which has its own colors. */
+  variant?: "card" | "background" | "muted" | "soft" | "page";
   class?: string;
   children: JSX.Element;
 }) {
@@ -395,6 +432,8 @@ export function Surface(props: {
         return "bg-muted/70";
       case "soft":
         return "bg-card/85";
+      case "page":
+        return "bg-page-card";
       default:
         return "bg-card border border-border/45";
     }
@@ -408,16 +447,26 @@ export function EmptyState(props: {
   title: string;
   description: string;
   action?: JSX.Element;
+  /** It lies on the document page, which has its own colors. */
+  onPage?: boolean;
   class?: string;
 }) {
   return (
     <View class={`items-center justify-center gap-3.5 p-8 ${props.class ?? ""}`}>
-      <View class="size-12 items-center justify-center rounded-(--radius-lg) bg-card">
-        <Icon name={props.icon} size="lg" tone="muted-foreground" />
+      <View class={`size-12 items-center justify-center rounded-(--radius-lg) ${props.onPage ? "bg-page-card" : "bg-card"}`}>
+        <Icon name={props.icon} size="lg" tone={props.onPage ? "page-muted-foreground" : "muted-foreground"} />
       </View>
       <View class="max-w-sm items-center gap-1">
-        <Text class="text-sm font-semibold text-foreground text-center">{props.title}</Text>
-        <Text class="text-xs text-muted-foreground text-center leading-5">{props.description}</Text>
+        <Text
+          class={`text-sm font-semibold text-center ${props.onPage ? "text-page-foreground" : "text-foreground"}`}
+        >
+          {props.title}
+        </Text>
+        <Text
+          class={`text-xs text-center leading-5 ${props.onPage ? "text-page-muted-foreground" : "text-muted-foreground"}`}
+        >
+          {props.description}
+        </Text>
       </View>
       <If when={props.action}>
         {(act) => <View class="flex-row flex-wrap items-center justify-center gap-2 pt-1">{act()}</View>}

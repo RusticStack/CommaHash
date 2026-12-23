@@ -30,7 +30,7 @@ export async function addImageFiles(tabId: string, imagePaths: string[]): Promis
   const added: InsertableImage[] = [];
   for (const imagePath of imagePaths) {
     const image = await addImage(getBaseNameWithoutExt(imagePath), () =>
-      linkImageFile(vaultRoot(), tabPath(tabId), imagePath),
+      linkImageFile(vaultRoot(tabPath(tabId)), tabPath(tabId), imagePath),
     );
     if (image) added.push(image);
   }
@@ -45,7 +45,7 @@ export async function addImageData(
   name?: string,
 ): Promise<InsertableImage | null> {
   return addImage(name ? getBaseNameWithoutExt(name) : "Pasted image", () =>
-    saveImageAsset(vaultRoot(), tabPath(tabId), bytes, mime, name),
+    saveImageAsset(vaultRoot(tabPath(tabId)), tabPath(tabId), bytes, mime, name),
   );
 }
 

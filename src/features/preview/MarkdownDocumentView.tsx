@@ -41,6 +41,8 @@ import {
 } from "../../lib/obsidian";
 import {
   activeTabId,
+  findNote,
+  onReveal,
   openNoteLink,
   openWikilink,
   tabContent,
@@ -51,34 +53,15 @@ import {
   tabViewMode,
   toggleMarkdownTabTask,
   vaultAssetIndex,
-  vaultNoteIndex,
   vaultRoot,
 } from "../../store";
+import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
 import { Badge, Button, Icon, Surface, Toggle, type ColorToken } from "../../ui";
 import { motionClass } from "../../ui/motion";
 import { bindFindKey, FindBar } from "../editor/FindBar";
-import { DocumentModeControls } from "../shell/DocumentWorkspace";
+import { DocumentModeControls, isCompactPane } from "../shell/DocumentWorkspace";
+import { CALLOUT_LOOK } from "./calloutLook";
 import { createNoteFind } from "./noteFind";
-
-const CALLOUT_BG_CLASS: Record<string, string> = {
-  info: "bg-info-soft",
-  tip: "bg-tip-soft",
-  success: "bg-success-soft",
-  warning: "bg-warning-soft",
-  danger: "bg-danger-soft",
-  example: "bg-example-soft",
-  quote: "bg-quote-soft",
-};
-
-const CALLOUT_TITLE_CLASS: Record<string, string> = {
-  info: "text-info",
-  tip: "text-tip",
-  success: "text-success",
-  warning: "text-warning",
-  danger: "text-danger",
-  example: "text-example",
-  quote: "text-quote",
-};
 
 /** How the note around a callout or component shows links, images and Obsidian's marks: the text within does the same. */
 type NoteRendering = Pick<TextViewProps, "renderCustom" | "renderImage" | "onLinkPress">;
@@ -92,11 +75,11 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
   const spec = () => resolveCalloutSpec(rawType());
   const title = () => props.node.attributes?.label || spec().label;
   const tone = () => spec().tone;
-  const titleClass = () => `text-xs font-semibold ${CALLOUT_TITLE_CLASS[tone()] ?? "text-info"}`;
+  const titleClass = () => `text-xs font-semibold ${CALLOUT_LOOK[tone()].title}`;
 
   return (
     <View
-      class={`rounded-(--radius-lg) ${CALLOUT_BG_CLASS[tone()] ?? CALLOUT_BG_CLASS.info} ${
+      class={`rounded-(--radius-lg) ${CALLOUT_LOOK[tone()].box} ${
         props.compact ? "px-3.5 py-2.5" : "px-4 py-3.5"
       } gap-2`}
     >
@@ -105,7 +88,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
           <Icon
             name={spec().icon}
             size="sm"
-            tone={spec().accentToken as ColorToken}
+            tone={`page-${spec().accentToken}` as ColorToken}
           />
           <If when={found()?.title} else={<Text class={titleClass()}>{title()}</Text>}>
             {(marked) => (
@@ -119,7 +102,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
         </View>
         <If when={isFoldable()}>
           <Button
-            variant="ghost"
+            variant="page"
             size="xs"
             accessibilityLabel={collapsed() ? `Expand ${title()}` : `Collapse ${title()}`}
             onPress={() => collapsed.update((v) => !v)}
@@ -127,7 +110,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
             <Icon
               name="chevronRight"
               size="xs"
-              tone="muted-foreground"
+              tone="page-muted-foreground"
               class={`${motionClass.chevron} ${collapsed() ? "" : "rotate-90"}`}
             />
           </Button>
@@ -137,7 +120,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
         <TextView
           {...props.rendering}
           document={{ blocks: props.node.children ?? [] }}
-          class="gap-1.5 text-sm leading-6 text-foreground/90"
+          class="gap-1.5 text-sm leading-6 text-page-foreground/90"
         />
       </If>
     </View>
@@ -148,26 +131,27 @@ function FrontmatterCard(props: { yaml: string; compact?: boolean }) {
   const properties = () => parseYamlProperties(props.yaml);
   return (
     <If when={properties().length > 0}>
-      <Surface variant="soft" class={props.compact ? "p-3 gap-2" : "px-4 py-3.5 gap-2.5"}>
+      <Surface variant="page" class={props.compact ? "p-3 gap-2" : "px-4 py-3.5 gap-2.5"}>
         <View class="flex-row items-center gap-1.5">
-          <Icon name="tags" size="xs" tone="muted-foreground" />
-          <Text class="text-xs font-medium text-muted-foreground">Properties</Text>
+          <Icon name="tags" size="xs" tone="page-muted-foreground" />
+          <Text class="text-xs font-medium text-page-muted-foreground">Properties</Text>
         </View>
         <View class="gap-2">
           <Each of={properties()} key={(p) => p.key}>
             {(prop) => (
               <View class="flex-row items-center gap-3">
-                <Text class="w-24 truncate font-mono text-xs text-muted-foreground/85">
+                <Text class="w-24 truncate font-mono text-xs text-page-muted-foreground/85">
                   {prop().key}
                 </Text>
                 <View class="flex-row flex-1 flex-wrap items-center gap-1.5">
                   <If
                     when={Array.isArray(prop().value)}
-                    else={<Text class="text-xs text-foreground">{String(prop().value)}</Text>}
+                    else={<Text class="text-xs text-page-foreground">{String(prop().value)}</Text>}
                   >
                     <Each of={prop().value as string[]} key={(v) => v}>
                       {(v) => (
                         <Badge
+                          onPage
                           label={prop().key === "tags" ? `#${v()}` : v()}
                           tone={prop().key === "tags" ? "primary" : "neutral"}
                         />
@@ -203,7 +187,7 @@ function NoteImage(props: { src: string; alt: string; width?: number }) {
       src={props.src}
       accessibilityLabel={props.alt}
       style={box()}
-      class="max-w-full rounded-(--radius-lg) bg-card/70 object-contain"
+      class="max-w-full rounded-(--radius-lg) bg-page-card/70 object-contain"
     />
   );
 }
@@ -223,13 +207,7 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
 
   const notePath = () => {
     if (isImg()) return null;
-    const t = target().toLowerCase();
-    return (
-      vaultNoteIndex().get(t) ??
-      vaultNoteIndex().get(`${t}.md`) ??
-      vaultNoteIndex().get(`${t}.mdx`) ??
-      null
-    );
+    return findNote(target(), props.docPath);
   };
 
   const embeddedNote = resource(notePath, async (p) => {
@@ -238,33 +216,33 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
   });
 
   if (isImg()) {
-    const uri = () => resolveImageSource(target(), props.docPath, vaultRoot(), vaultAssetIndex());
+    const uri = () => resolveImageSource(target(), props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     return (
       <View class="my-3 gap-1.5">
         <NoteImage src={uri()} alt={target()} width={widthNum()} />
-        <Text class="text-xs text-muted-foreground/80">{target()}</Text>
+        <Text class="text-xs text-page-muted-foreground/80">{target()}</Text>
       </View>
     );
   }
 
   return (
-    <Surface variant="soft" class="my-2 p-3.5 gap-2">
+    <Surface variant="page" class="my-2 p-3.5 gap-2">
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-2">
-          <Icon name="bookOpen" size="xs" tone="primary" />
-          <Text class="text-xs font-medium text-foreground">{target()}</Text>
+          <Icon name="bookOpen" size="xs" tone="page-primary" />
+          <Text class="text-xs font-medium text-page-foreground">{target()}</Text>
         </View>
         <Button
-          variant="ghost"
+          variant="page"
           size="xs"
           label="Open note"
-          onPress={() => void openWikilink(target())}
+          onPress={() => void openWikilink(target(), props.docPath)}
         />
       </View>
       <If
         when={embeddedNote()}
         else={
-          <Text class="text-xs text-muted-foreground">
+          <Text class="text-xs text-page-muted-foreground">
             {notePath() ? "Loading embedded note…" : `Embedded note “${target()}” not found in vault.`}
           </Text>
         }
@@ -273,7 +251,7 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
           <TextView
             markdown={preprocessObsidianForPreview(text())}
             options={{ frontmatter: false, alerts: true }}
-            class="gap-1.5 text-xs leading-5 text-muted-foreground"
+            class="gap-1.5 text-xs leading-5 text-page-muted-foreground"
           />
         )}
       </If>
@@ -281,7 +259,7 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
   );
 }
 
-const MATCH_CLASS = { match: "bg-find-match", current: "bg-find-current" };
+const MATCH_CLASS = { match: "bg-page-find-match", current: "bg-page-find-current" };
 
 /** The background of a link, tag or expression: `usual`, or that of the match in it. */
 function backgroundOf(node: TextViewCustomNode, usual: string): string {
@@ -302,7 +280,7 @@ export function MarkdownContent(props: {
   /** The current match is shown: `place` is the view to bring into sight. */
   onFound?: (place: ViewRef, found: FoundData) => void;
 }) {
-  const parsed = computed(() => parseNote(props.source, props.isMdx ?? false, token("highlight")));
+  const parsed = computed(() => parseNote(props.source, props.isMdx ?? false, token("page-highlight")));
   const document = computed(() => (props.marks ? markMatches(parsed(), props.marks) : parsed()));
 
   const renderCustom = (node: TextViewCustomNode) => {
@@ -318,9 +296,9 @@ export function MarkdownContent(props: {
       case "pagebreak":
         return (
           <View class="my-4 flex-row items-center gap-3">
-            <View class="h-px flex-1 bg-border/50" />
-            <Text class="font-mono text-xs text-muted-foreground/70">Page break</Text>
-            <View class="h-px flex-1 bg-border/50" />
+            <View class="h-px flex-1 bg-page-border/50" />
+            <Text class="font-mono text-xs text-page-muted-foreground/70">Page break</Text>
+            <View class="h-px flex-1 bg-page-border/50" />
           </View>
         );
       case "embed": {
@@ -329,21 +307,16 @@ export function MarkdownContent(props: {
       }
       case "wikilink": {
         const { target, label } = wikilinkParts(node);
-        const key = target.split("#")[0].trim().toLowerCase();
-        const resolved =
-          vaultNoteIndex().has(key) ||
-          vaultNoteIndex().has(`${key}.md`) ||
-          vaultNoteIndex().has(`${key}.mdx`) ||
-          vaultNoteIndex().has(`${key}.csv`);
+        const resolved = findNote(target.split("#")[0].trim(), props.docPath) !== null;
         return (
           <Button
-            variant="ghost"
+            variant="page"
             size="xs"
-            onPress={() => void openWikilink(target)}
-            class={`inline-flex rounded-(--radius-sm) ${backgroundOf(node, "bg-wikilink-bg")} px-1.5 py-0 align-middle`}
+            onPress={() => void openWikilink(target, props.docPath)}
+            class={`inline-flex rounded-(--radius-sm) ${backgroundOf(node, "bg-page-wikilink-bg")} px-1.5 py-0 align-middle`}
           >
             <Text
-              class={`text-sm font-medium ${resolved ? "text-wikilink" : "text-muted-foreground"}`}
+              class={`text-sm font-medium ${resolved ? "text-page-wikilink" : "text-page-muted-foreground"}`}
             >
               {label}
             </Text>
@@ -361,7 +334,7 @@ export function MarkdownContent(props: {
       case "matchedCode":
         return (
           <Text
-            class={`rounded-(--radius-sm) ${backgroundOf(node, "bg-code-bg")} px-1.5 py-0.5 font-mono text-xs text-foreground`}
+            class={`rounded-(--radius-sm) ${backgroundOf(node, "bg-page-code")} px-1.5 py-0.5 font-mono text-xs text-page-foreground`}
           >
             {node.text}
           </Text>
@@ -369,30 +342,30 @@ export function MarkdownContent(props: {
       case "obsTag": {
         const tag = node.attributes?.["1"] ?? "";
         return (
-          <View class={`ml-1 inline-flex rounded-(--radius-sm) ${backgroundOf(node, "bg-accent")} px-1.5 py-0.5 align-middle`}>
-            <Text class="text-xs font-medium text-accent-foreground">#{tag}</Text>
+          <View class={`ml-1 inline-flex rounded-(--radius-sm) ${backgroundOf(node, "bg-page-accent")} px-1.5 py-0.5 align-middle`}>
+            <Text class="text-xs font-medium text-page-accent-foreground">#{tag}</Text>
           </View>
         );
       }
       case "expression":
         return (
           <Text
-            class={`rounded-(--radius-sm) ${backgroundOf(node, "bg-code-bg")} px-1.5 py-0.5 font-mono text-xs text-primary`}
+            class={`rounded-(--radius-sm) ${backgroundOf(node, "bg-page-code")} px-1.5 py-0.5 font-mono text-xs text-page-primary`}
           >
             {`{${node.text ?? ""}}`}
           </Text>
         );
       default:
         return (
-          <Surface variant="soft" class="my-2 p-3.5 gap-2">
+          <Surface variant="page" class="my-2 p-3.5 gap-2">
             <View class="flex-row items-center gap-1.5">
-              <Badge label={`<${node.name} />`} tone="example" mono />
+              <Badge onPage label={`<${node.name} />`} tone="example" mono />
             </View>
             <If when={(node.children?.length ?? 0) > 0}>
               <TextView
                 {...rendering}
                 document={{ blocks: node.children ?? [] }}
-                class="gap-1.5 text-sm leading-6 text-foreground"
+                class="gap-1.5 text-sm leading-6 text-page-foreground"
               />
             </If>
           </Surface>
@@ -401,7 +374,7 @@ export function MarkdownContent(props: {
   };
 
   const renderImage = (image: TextViewImage) => {
-    const resolved = resolveImageSource(image.src, props.docPath, vaultRoot(), vaultAssetIndex());
+    const resolved = resolveImageSource(image.src, props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     const altParts = (image.alt ?? "").split("|");
     const altText = altParts[0] || "Embedded image";
     const widthFromAlt = altParts[1] ? Number(altParts[1]) : undefined;
@@ -410,7 +383,7 @@ export function MarkdownContent(props: {
       <View class="my-3 gap-1.5">
         <NoteImage src={resolved} alt={altText} width={width} />
         <If when={altText && altText !== "Embedded image"}>
-          <Text class="text-xs text-muted-foreground/80">{altText}</Text>
+          <Text class="text-xs text-page-muted-foreground/80">{altText}</Text>
         </If>
       </View>
     );
@@ -428,29 +401,39 @@ export function MarkdownContent(props: {
     },
   };
 
-  const look = (): Pick<TextViewProps, "classes" | "codeBlockActions" | "selectable"> => ({
+  const look = (): Pick<TextViewProps, "classes" | "styles" | "codeBlockActions" | "selectable"> => ({
     selectable: true,
+    styles: props.compact
+      ? undefined
+      : {
+          paragraph: noteTextStyle(),
+          heading1: noteTextStyle(1),
+          heading2: noteTextStyle(2),
+          heading3: noteTextStyle(3),
+          heading4: noteTextStyle(4),
+        },
     codeBlockActions: [{ id: "copy", label: "Copy code" }],
     classes: {
-      heading: "font-semibold text-foreground tracking-tight",
-      heading1: props.compact ? "text-xl leading-7 mt-3 first:mt-0" : "text-2xl leading-9 mt-6 first:mt-0",
-      heading2: props.compact ? "text-base leading-6 mt-3" : "text-xl leading-8 mt-6",
-      heading3: props.compact ? "text-sm leading-5 mt-2" : "text-lg leading-7 mt-4",
-      paragraph: props.compact ? "text-sm leading-6 text-foreground" : "text-base leading-7 text-foreground",
-      blockquote: "rounded-(--radius-lg) bg-card/80 py-3 px-4 text-muted-foreground",
+      heading: "font-semibold text-page-foreground tracking-tight",
+      heading1: props.compact ? "text-xl leading-7 mt-3 first:mt-0" : "mt-6 first:mt-0",
+      heading2: props.compact ? "text-base leading-6 mt-3" : "mt-6",
+      heading3: props.compact ? "text-sm leading-5 mt-2" : "mt-4",
+      paragraph: props.compact ? "text-sm leading-6 text-page-foreground" : "text-page-foreground",
+      blockquote: "rounded-(--radius-lg) bg-page-card/80 py-3 px-4 text-page-muted-foreground",
       codeBlock: "rounded-(--radius-lg) bg-code-bg overflow-hidden",
+      // Syntax colors follow the app's appearance, and so does the block behind them.
       codeBlockCode: "p-4 font-mono text-xs leading-6 text-foreground",
-      code: "rounded-(--radius-sm) bg-code-bg px-1.5 py-0.5 font-mono text-xs text-foreground",
-      link: "text-primary underline cursor-pointer",
+      code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
+      link: "text-page-primary underline cursor-pointer",
       // The document gives the color: a highlight's or a found match's.
-      highlight: "rounded-(--radius-sm) text-highlight-foreground",
-      tableGrid: "rounded-(--radius-lg) bg-card/35 overflow-hidden",
-      tableHead: "bg-card/85",
-      tableHeaderCell: "px-3.5 py-2.5 text-xs font-medium text-muted-foreground",
-      tableCell: "px-3.5 py-2.5 text-xs text-foreground tabular-nums",
-      taskMarker: "rounded-(--radius-sm) border border-input bg-card",
-      taskMarkerChecked: "rounded-(--radius-sm) border border-primary bg-primary text-primary-foreground",
-      rule: "my-4 border-t border-border/50",
+      highlight: "rounded-(--radius-sm) text-page-highlight-foreground",
+      tableGrid: "rounded-(--radius-lg) bg-page-card/35 overflow-hidden",
+      tableHead: "bg-page-card/85",
+      tableHeaderCell: "px-3.5 py-2.5 text-xs font-medium text-page-muted-foreground",
+      tableCell: "px-3.5 py-2.5 text-xs text-page-foreground tabular-nums",
+      taskMarker: "rounded-(--radius-sm) border border-page-input bg-page-card",
+      taskMarkerChecked: "rounded-(--radius-sm) border border-page-primary bg-page-primary text-page-primary-foreground",
+      rule: "my-4 border-t border-page-border/50",
     },
   });
 
@@ -462,8 +445,8 @@ export function MarkdownContent(props: {
       onTaskPress={({ index, checked }) => props.onToggleTask?.(index, checked)}
       class={
         props.compact
-          ? "gap-2.5 text-sm leading-6 text-foreground"
-          : "gap-4 text-base leading-7 text-foreground"
+          ? "gap-2.5 text-sm leading-6 text-page-foreground"
+          : "gap-4 text-base leading-7 text-page-foreground"
       }
     />
   );
@@ -487,7 +470,7 @@ interface ReadingChunkStub {
 export function MarkdownReadingView(props: { tabId: string }) {
   const folderHint = computed(() => {
     const p = tabPath(props.tabId);
-    const root = vaultRoot();
+    const root = vaultRoot(p);
     if (!p || !root) return null;
     if (isInsideFolder(root, p)) {
       const rel = path.dirname(p.slice(root.length).replace(/^[\\/]+/, ""));
@@ -534,10 +517,13 @@ export function MarkdownReadingView(props: { tabId: string }) {
   let shownStep = 0;
 
   const openFind = () => {
+    if (find.quiet()) find.close();
     find.open.set(true);
     findInput?.focus();
   };
-  bindFindKey(() => activeTabId() === props.tabId && tabViewMode(props.tabId) === "reading", openFind);
+  const showing = () => activeTabId() === props.tabId && tabViewMode(props.tabId) === "reading";
+  bindFindKey(showing, openFind);
+  onReveal(props.tabId, showing, find.goToText);
 
   /** Scrolls until the current match is in sight. `jump` puts a place in the section, in points, at the top of the view. */
   const showMatch = async (
@@ -574,7 +560,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
       <View class="h-10 flex-row items-center justify-between gap-2 px-4">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Toggle
-            pressed={find.open()}
+            pressed={find.open() && !find.quiet()}
             onChange={(on) => (on ? openFind() : find.close())}
             icon="search"
             label="Find"
@@ -582,12 +568,14 @@ export function MarkdownReadingView(props: { tabId: string }) {
             accessibilityLabel="Find in note"
             tooltip={`Find (${keymap.label("mod+f")})`}
           />
-          <Text class="min-w-0 shrink truncate text-xs text-muted-foreground/80">{readMeta()}</Text>
+          <If when={!isCompactPane(props.tabId)}>
+            <Text class="min-w-0 shrink truncate text-xs text-muted-foreground/80">{readMeta()}</Text>
+          </If>
         </View>
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      <If when={find.open()}>
+      <If when={find.open() && !find.quiet()}>
         <FindBar
           ref={(input) => (findInput = input)}
           query={find.query()}
@@ -609,10 +597,10 @@ export function MarkdownReadingView(props: { tabId: string }) {
               scroller = ref;
               list = undefined;
             }}
-            class="flex-1 min-h-0 bg-background"
+            class="flex-1 min-h-0 bg-page"
             contentClass="px-8 pt-6 pb-28"
           >
-            <View ref={(ref) => (page = ref)} class="mx-auto w-full max-w-[700px]">
+            <View ref={(ref) => (page = ref)} style={{ maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined }} class="mx-auto w-full">
               <MarkdownContent
                 source={tabContent(props.tabId)}
                 docPath={tabPath(props.tabId)}
@@ -637,14 +625,14 @@ export function MarkdownReadingView(props: { tabId: string }) {
           each={chunkStubs()}
           keyExtractor={(c: ReadingChunkStub) => c.key}
           estimatedItemSize={420}
-          class="flex-1 min-h-0 bg-background"
+          class="flex-1 min-h-0 bg-page"
           contentClass="px-8 pt-6 pb-28 gap-4"
         >
           {(stub) => {
             const chunk = () => tabMarkdownDoc(props.tabId).readingChunkAt(3200, stub().index);
             let section: ViewRef | undefined;
             return (
-              <View ref={(ref) => (section = ref)} class="mx-auto w-full max-w-[700px]">
+              <View ref={(ref) => (section = ref)} style={{ maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined }} class="mx-auto w-full">
                 <MarkdownContent
                   source={chunk()?.markdown ?? ""}
                   docPath={tabPath(props.tabId)}

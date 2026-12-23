@@ -1,4 +1,5 @@
 export { Button, IconButton, StatusDot, type ButtonProps, type ButtonVariant, type ControlSize, type IconButtonProps } from "./Button";
+export { ColorPicker, type ColorSwatch } from "./ColorPicker";
 export {
   Badge,
   Checkbox,
@@ -7,6 +8,7 @@ export {
   SegmentedTabs,
   Select,
   Separator,
+  SheetTab,
   Skeleton,
   Spinner,
   Surface,
@@ -23,8 +25,9 @@ export {
 export { Command, DataTable, ResizablePanel, ResizablePanelGroup, Tree, type TableDensity } from "./DataViews";
 export { UiGallery } from "./Gallery";
 export { Icon, iconDataUri, type ColorToken, type IconName, type IconProps, type IconSize } from "./Icon";
-export { Field, Input, Textarea, type FieldProps, type InputProps, type TextareaProps } from "./Input";
+export { CellField, Field, FormulaField, Input, Textarea, type FieldProps, type InputProps, type TextareaProps } from "./Input";
 export { animateLayoutChange, motionClass, motionDuration } from "./motion";
+export { ScrollTrack } from "./ScrollTrack";
 export {
   chooseAction,
   confirmAction,
@@ -41,8 +44,10 @@ export {
   Sheet,
   showToast,
   Submenu,
+  SuggestionItem,
   ToastViewport,
   Tooltip,
+  TypingHint,
   type DialogProps,
   type MenuItemProps,
   type MenuProps,

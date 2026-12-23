@@ -1,4 +1,4 @@
-import { signal, Text, View, type InputRef, type ViewRef } from "nsh";
+import { signal, Text, View, type InputRef, type TextStyle, type ViewRef } from "nsh";
 import { Input as BaseInput } from "nsh/base";
 import { Icon, type IconName } from "./Icon";
 import type { ControlSize } from "./Button";
@@ -25,8 +25,15 @@ export interface InputProps {
   accessibilityDescribedBy?: ViewRef | null;
   /** Unified control size scale. */
   size?: ControlSize;
-  /** Soft borderless inset surface for quiet inline filters. */
-  variant?: "default" | "soft";
+  /**
+   * `soft`: a borderless inset surface for quiet inline filters. `page`: on the document page, which has its own
+   * colors. `cell`: in the place of a table's cell, which it fills.
+   */
+  variant?: "default" | "soft" | "page" | "cell";
+  /** Whether Return leaves the focus where it is, for what `onSubmit` does next. */
+  keepsFocus?: boolean;
+  onFocus?: () => void;
+  onBlur?: () => void;
   /** Leading icon inside the input box. */
   leadingIcon?: IconName;
   /** Whether the value is currently invalid. */
@@ -62,9 +69,17 @@ export function Input(props: InputProps) {
           ? "border-destructive bg-background"
           : soft()
             ? "border-transparent bg-muted/65 focus-within:bg-background"
-            : "border-input/80 bg-card/65 focus-within:bg-background"
+            : props.variant === "page"
+              ? "border-page-input bg-page"
+              : props.variant === "cell"
+                ? "border-transparent bg-page"
+                : "border-input/80 bg-card/65 focus-within:bg-background"
       } ${props.disabled ? "opacity-50" : ""} ${
-        props.multiline ? "min-h-20 items-start py-2 px-3 rounded-(--radius)" : INPUT_SIZE[size()]
+        props.multiline
+          ? "min-h-20 items-start py-2 px-3 rounded-(--radius)"
+          : props.variant === "cell"
+            ? "flex-1 px-[13px]"
+            : INPUT_SIZE[size()]
       } ${props.class ?? ""}`}
     >
       <If when={props.leadingIcon}>
@@ -75,6 +90,9 @@ export function Input(props: InputProps) {
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={() => props.onSubmit?.()}
+        submitBehavior={props.keepsFocus ? "submit" : undefined}
+        onFocus={() => props.onFocus?.()}
+        onBlur={() => props.onBlur?.()}
         placeholder={props.placeholder}
         accessibilityLabel={props.accessibilityLabel}
         accessibilityState={{ invalid: !!props.invalid }}
@@ -85,9 +103,88 @@ export function Input(props: InputProps) {
         autoFocus={props.autoFocus}
         autoCorrect={props.autoCorrect}
         testID={props.testID}
-        class={`flex-1 min-w-0 text-foreground placeholder:text-muted-foreground ${
+        class={`flex-1 min-w-0 ${
+          props.variant === "page" || props.variant === "cell"
+            ? "text-page-foreground placeholder:text-page-muted-foreground"
+            : "text-foreground placeholder:text-muted-foreground"
+        } ${
           props.mono ? "font-mono text-xs" : size() === "xs" || size() === "sm" ? "text-xs" : "text-sm"
         }`}
+      />
+    </View>
+  );
+}
+
+/**
+ * The field a spreadsheet types into. It lies over the selected cell all the time, so that a key goes straight into it,
+ * and is only seen while the cell is edited. It has the look of the cell and no other.
+ */
+export function CellField(props: {
+  value: string;
+  onChange: (value: string) => void;
+  onSelectionChange: (selection: { start: number; end: number }) => void;
+  /** How high its lines are together. */
+  onHeightChange: (height: number) => void;
+  onFocus: () => void;
+  onBlur: () => void;
+  shown: boolean;
+  accessibilityLabel: string;
+  testID?: string;
+  ref: (node: InputRef) => void;
+  /** The look of the cell, which is data of the file. */
+  look: TextStyle;
+}) {
+  return (
+    <View
+      class={`flex-1 bg-page outline-2 outline-page-primary ${props.shown ? "opacity-100 shadow-md" : "pointer-events-none opacity-0"}`}
+    >
+      <BaseInput
+        ref={props.ref}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSelectionChange={({ start, end }) => props.onSelectionChange({ start, end })}
+        onContentSizeChange={({ size }) => props.onHeightChange(size.height)}
+        onFocus={() => props.onFocus()}
+        onBlur={() => props.onBlur()}
+        accessibilityLabel={props.accessibilityLabel}
+        multiline
+        autoCorrect={false}
+        testID={props.testID}
+        style={props.look}
+        class="flex-1 px-[3px] text-page-foreground"
+      />
+    </View>
+  );
+}
+
+/** The field of a formula bar: one line high, and higher while what is typed has more. */
+export function FormulaField(props: {
+  value: string;
+  onChange: (value: string) => void;
+  onSelectionChange: (selection: { start: number; end: number }) => void;
+  onFocus: () => void;
+  onBlur: () => void;
+  accessibilityLabel: string;
+  testID?: string;
+  ref: (node: InputRef) => void;
+}) {
+  const height = signal(0);
+  return (
+    <View class="min-w-0 flex-1 rounded-(--radius) border border-transparent bg-muted/65 px-2.5 py-1 transition-colors duration-100 focus-within:border-ring/70 focus-within:bg-background">
+      <BaseInput
+        ref={props.ref}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSelectionChange={({ start, end }) => props.onSelectionChange({ start, end })}
+        onContentSizeChange={({ size }) => height.set(size.height)}
+        onFocus={() => props.onFocus()}
+        onBlur={() => props.onBlur()}
+        accessibilityLabel={props.accessibilityLabel}
+        multiline
+        autoCorrect={false}
+        testID={props.testID}
+        style={{ height: Math.min(80, Math.max(18, height())) }}
+        class="text-xs text-foreground"
       />
     </View>
   );

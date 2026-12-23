@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, Scroll, signal, Text, untracked, View, type InputRef } from "nsh";
+import { cleanup, effect, keymap, openUrl, platform, Scroll, signal, Text, untracked, View, type InputRef } from "nsh";
 import {
   addColumnAfter,
   addRowAfter,
@@ -27,11 +27,9 @@ import {
   type RichEditorPastedFiles,
   type RichEditorRef,
   type RichEditorSession,
-  type RichNodeJSON,
   type RichRange,
 } from "nsh/base";
 import { resolveImageSource } from "../../lib/files";
-import { findMatches } from "../../lib/find";
 import { LiveMarkdownBridge } from "../../lib/liveMarkdown";
 import {
   extractFrontmatter,
@@ -42,6 +40,10 @@ import {
   activeTabId,
   dialogOpen,
   markTabDirty,
+  findNote,
+  onReveal,
+  openNoteLink,
+  openWikilink,
   openDroppedFiles,
   registerTabFlush,
   setFileDragOver,
@@ -51,9 +53,11 @@ import {
   tabTitle,
   tabViewMode,
   updateTabContent,
+  vaultAllFiles,
   vaultAssetIndex,
   vaultRoot,
 } from "../../store";
+import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
 import {
   animateLayoutChange,
   Button,
@@ -69,61 +73,17 @@ import {
   ToolbarSeparator,
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
-import { bindFindKey, FindBar } from "./FindBar";
+import { bindFindKey, SessionFindBar } from "./FindBar";
 import { FrontmatterBar } from "./FrontmatterBar";
+import { isTouched, readLiveSyntax, syntaxDecorations, textLines, type LiveSyntax, type SyntaxToken } from "./liveSyntax";
 import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
+import { createSessionFind, findPlugin } from "./sessionFind";
 import {
   addClipboardImage,
   addImageData,
   addImageFiles,
   type InsertableImage,
 } from "./noteImages";
-
-interface TextLine {
-  from: number;
-  text: string;
-  /** A line of a code block. */
-  inCode: boolean;
-  /** The pieces of code in the line. */
-  code: RichRange[];
-}
-
-interface Match extends RichRange {
-  /** What is marked for it. */
-  marked: RichRange;
-}
-
-/** Every line of text in the document and where it starts: images and line breaks end one. */
-function textLines(doc: RichNodeJSON): TextLine[] {
-  const lines: TextLine[] = [];
-  // Gives back the position after the node, which starts at `at`.
-  const visit = (node: RichNodeJSON, at: number): number => {
-    if (node.type === "image" || node.type === "hardBreak" || node.type === "horizontalRule") return at + 1;
-    const inCode = node.type === "codeBlock";
-    let next = at + 1;
-    let open = false;
-    for (const child of node.content ?? []) {
-      if (child.type !== "text") {
-        next = visit(child, next);
-        open = false;
-        continue;
-      }
-      (child.text ?? "").split("\n").forEach((text, i) => {
-        if (i > 0) next++;
-        if (open && i === 0) lines[lines.length - 1].text += text;
-        else lines.push({ from: next, text, inCode, code: [] });
-        if (child.marks?.some((mark) => mark.type === "code")) {
-          lines[lines.length - 1].code.push({ from: next, to: next + text.length });
-        }
-        next += text.length;
-      });
-      open = true;
-    }
-    return next + 1;
-  };
-  visit(doc, -1);
-  return lines;
-}
 
 /**
  * Calm, content-first rich-text / live-preview Markdown editor.
@@ -155,7 +115,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   };
 
   const resolveImage = (src: string) => {
-    const resolved = resolveImageSource(src, tabPath(props.tabId), vaultRoot(), vaultAssetIndex());
+    const docPath = tabPath(props.tabId);
+    const resolved = resolveImageSource(src, docPath, vaultRoot(docPath), vaultAssetIndex(docPath));
     return resolved && resolved !== src ? resolved : null;
   };
 
@@ -185,7 +146,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         paste: true,
         copyAsMarkdown: true,
       }),
-      new RichEditorPlugin("find"),
+      new RichEditorPlugin("syntax"),
+      findPlugin(),
     ],
     content: bridge.editorText,
     format: "markdown",
@@ -218,7 +180,76 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
   const stopRev = session.on("revision", ({ revision }) => {
     rev.set(revision);
+    drawSyntax();
   });
+
+  /* ── Obsidian's Syntax ── */
+
+  // The marks of `[[links]]`, `==highlights==` and callouts stay in the text and are drawn over: the note is
+  // styled as it is written, and its marks show while the caret is in them.
+  let syntax: LiveSyntax = { tokens: [], blocks: [] };
+  let touched: SyntaxToken[] = [];
+  let syntaxTimer: ReturnType<typeof setTimeout> | null = null;
+  const focused = signal(false);
+
+  const selectionRange = (): RichRange | null => {
+    const { type, anchor, head: end } = session.selection;
+    if (!untracked(focused) || type === "all" || anchor === undefined || end === undefined) return null;
+    return { from: Math.min(anchor, end), to: Math.max(anchor, end) };
+  };
+
+  /** Shows the marks the selection is in, and hides those it left. */
+  const drawSyntax = (changed = false) => {
+    if (closed || (syntaxTimer && !changed)) return; // The places are the old text's until it is read again.
+    const selection = selectionRange();
+    const now = syntax.tokens.filter((token) => isTouched(token, selection));
+    if (!changed && now.length === touched.length && now.every((token, i) => token === touched[i])) return;
+    touched = now;
+    session.setDecorations("syntax", syntaxDecorations(syntax, selection));
+  };
+
+  const readSyntax = () => {
+    if (syntaxTimer) clearTimeout(syntaxTimer);
+    syntaxTimer = null;
+    if (closed) return;
+    const docPath = untracked(() => tabPath(props.tabId));
+    syntax = readLiveSyntax(session.doc, (target) => target === "" || untracked(() => findNote(target, docPath)) !== null);
+    drawSyntax(true);
+  };
+  const readSyntaxSoon = () => {
+    if (syntaxTimer) clearTimeout(syntaxTimer);
+    syntaxTimer = setTimeout(readSyntax, 60);
+  };
+
+  // Notes that come or go change which links lead somewhere.
+  effect(() => {
+    vaultAllFiles();
+    readSyntaxSoon();
+  });
+  effect(() => {
+    focused();
+    untracked(() => drawSyntax(false));
+  });
+
+  /** The link at the caret: a wikilink's note or a link's address. */
+  const linkAtCaret = (): { label: string; open: () => void } | null => {
+    rev();
+    if (!focused() || hasSelectedText()) return null;
+    const selection = selectionRange();
+    const wikilink = selection && syntax.tokens.find((token) => token.link !== undefined && isTouched(token, selection));
+    if (wikilink?.link) {
+      const target = wikilink.link;
+      return { label: target, open: () => void openWikilink(target, tabPath(props.tabId)) };
+    }
+    if (!isMarkOrNodeActive("link")) return null;
+    const { href } = session.getAttributes("link") as { href?: string };
+    return href ? { label: href, open: () => void openHref(href) } : null;
+  };
+
+  const openHref = async (href: string) => {
+    if (/^https?:|^mailto:/i.test(href)) await openUrl(href).catch(() => {});
+    else if (!href.startsWith("#")) await openNoteLink(tabPath(props.tabId), href);
+  };
 
   const stopHistory = session.on("transaction", (tr) => {
     if ((tr as { origin?: string }).origin === "history") historyMoved = true;
@@ -233,7 +264,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
   // Debounce full-document Markdown serialization during rapid typing (flushed synchronously on save/mode-switch/close)
   const stopUpdate = session.on("update", () => {
-    if (findOpen()) findAgainSoon();
+    readSyntaxSoon();
     if (suppressOutgoing) return;
     pendingSync = true;
     markTabDirty(props.tabId);
@@ -273,7 +304,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     stopRev();
     stopHistory();
     stopUpdate();
-    if (findTimer) clearTimeout(findTimer);
+    if (syntaxTimer) clearTimeout(syntaxTimer);
     session.dispose();
     scratch?.dispose();
   });
@@ -411,100 +442,10 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
   const showing = () => activeTabId() === props.tabId && tabViewMode(props.tabId) === "live";
   let editorRef: RichEditorRef | undefined;
-  let findInput: InputRef | undefined;
-  let findTimer: ReturnType<typeof setTimeout> | null = null;
-  const findOpen = signal(false);
-  const findQuery = signal("");
-  const matches = signal<Match[]>([]);
-  const currentMatch = signal<number | null>(null);
-
-  const drawMatches = () => {
-    const at = currentMatch() ?? 0;
-    const current = matches()[at];
-    // A letter can be in a long note ten thousand times: those around the current match are drawn.
-    const near = matches().slice(Math.max(0, at - 500), at + 500);
-    session.setDecorations(
-      "find",
-      near
-        // The same piece of code can hold more matches than the current one.
-        .filter((match) => match === current || match.marked.from !== current.marked.from)
-        .map((match) => ({
-          ...match.marked,
-          kind: "inline",
-          attrs: { class: match === current ? "bg-find-current text-highlight-foreground" : "bg-find-match" },
-        })),
-    );
-  };
-
-  /** Finds the query in the note as it is now. The match at or after `near` becomes the current one. */
-  const findAgain = (near: number) => {
-    const query = findQuery();
-    const found =
-      query.trim() === ""
-        ? []
-        : textLines(session.doc).flatMap((line) =>
-            findMatches(line.text, query).map((at) => {
-              const from = line.from + at;
-              const to = from + query.length;
-              // Code in a line is marked as a whole: its box would come apart otherwise.
-              const code = line.code.filter((piece) => piece.from < to && piece.to > from);
-              const marked = {
-                from: Math.min(from, ...code.map((piece) => piece.from)),
-                to: Math.max(to, ...code.map((piece) => piece.to)),
-              };
-              return { from, to, marked };
-            }),
-          );
-    matches.set(found);
-    currentMatch.set(found.length > 0 ? Math.max(0, found.findIndex((match) => match.from >= near)) : null);
-    drawMatches();
-  };
-
-  const placeOfFind = () => matches()[currentMatch() ?? 0]?.from ?? Math.min(session.selection.anchor ?? 0, session.selection.head ?? 0);
-
-  const findAgainSoon = () => {
-    if (findTimer) clearTimeout(findTimer);
-    findTimer = setTimeout(() => findAgain(placeOfFind()), 150);
-  };
-
-  const showCurrentMatch = () => {
-    const match = matches()[currentMatch() ?? -1];
-    if (match) editorRef?.scrollToPosition(match.from, { block: "center" });
-  };
-
-  const setFindQuery = (query: string) => {
-    findQuery.set(query);
-    findAgain(placeOfFind());
-    showCurrentMatch();
-  };
-
-  const stepMatch = (by: 1 | -1) => {
-    const count = matches().length;
-    if (count === 0) return;
-    currentMatch.update((at) => ((at ?? 0) + by + count) % count);
-    drawMatches();
-    showCurrentMatch();
-  };
-
-  const openFind = () => {
-    findOpen.set(true);
-    findInput?.focus();
-  };
-
-  /** Leaves the match the user got to selected. */
-  const closeFind = () => {
-    const match = matches()[currentMatch() ?? -1];
-    if (findTimer) clearTimeout(findTimer);
-    findOpen.set(false);
-    findQuery.set("");
-    matches.set([]);
-    currentMatch.set(null);
-    session.setDecorations("find", []);
-    if (match) session.run(setTextSelection(match.from, match.to));
-    session.focus();
-  };
-
-  bindFindKey(showing, openFind);
+  const find = createSessionFind(session, { lines: textLines, editor: () => editorRef });
+  bindFindKey(showing, find.open);
+  // The editor has no size before its first layout.
+  onReveal(props.tabId, showing, (place) => setTimeout(() => !closed && find.goTo(place), 0));
 
   // While the editor has the focus it takes these keys itself. A press on a property leaves the focus elsewhere.
   effect(() => {
@@ -557,8 +498,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
             testID="toggle-format-bar"
           />
           <Toggle
-            pressed={findOpen()}
-            onChange={(on) => (on ? openFind() : closeFind())}
+            pressed={find.isOpen()}
+            onChange={(on) => (on ? find.open() : find.close())}
             icon="search"
             label="Find"
             size="xs"
@@ -657,19 +598,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      <If when={findOpen()}>
-        <FindBar
-          ref={(input) => (findInput = input)}
-          query={findQuery()}
-          onQueryChange={setFindQuery}
-          placeholder="Find in note…"
-          count={matches().length}
-          current={currentMatch()}
-          onNext={() => stepMatch(1)}
-          onPrevious={() => stepMatch(-1)}
-          onClose={closeFind}
-        />
-      </If>
+      <SessionFindBar find={find} placeholder="Find in note…" />
 
       {/* Collapsible Contextual Formatting Drawer (hidden by default to maximize calm writing space) */}
       <If when={formatBarOpen()}>
@@ -791,7 +720,12 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
       {/* Main Rich Editor Canvas */}
       <View
-        class={`flex-1 min-h-0 pt-3 ${dropActive() ? "bg-accent/20" : "bg-background"}`}
+        class={`flex-1 min-h-0 pt-3 ${dropActive() ? "bg-page-accent/20" : "bg-page"}`}
+        onTouchEnd={({ modifiers }) => {
+          // The press has put the caret in the link by then.
+          const held = platform.os === "macos" ? modifiers.platform : modifiers.control;
+          if (held) setTimeout(() => linkAtCaret()?.open(), 0);
+        }}
         onFileDragEnter={() => dropActive.set(true)}
         onFileDragLeave={() => dropActive.set(false)}
         onFileDrop={(e) => {
@@ -814,6 +748,9 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
           accessibilityLabel={`Rich editor for ${tabTitle(props.tabId)}`}
           scrollMargin={{ top: 28, bottom: 32 }}
           onPasteFiles={({ paste }) => void handlePasteFiles(paste)}
+          onFocus={() => focused.set(true)}
+          onBlur={() => focused.set(false)}
+
           bubbleMenu={
             hasSelectedText() ? (
               <View class="flex-row items-center gap-0.5 rounded-(--radius-lg) border border-border/65 bg-popover p-1 shadow-xl">
@@ -858,49 +795,78 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                   onPress={() => linkDialogOpen.set(true)}
                 />
               </View>
+            ) : linkAtCaret() ? (
+              <View class="rounded-(--radius-lg) border border-border/65 bg-popover p-1 shadow-xl">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="externalLink"
+                  accessibilityLabel={`Open ${linkAtCaret()?.label}`}
+                  tooltip={`${keymap.label("mod+a").replace(/\+?A$/, "")}+click`}
+                  onPress={() => linkAtCaret()?.open()}
+                  class="max-w-80"
+                >
+                  <Text class="min-w-0 shrink truncate text-xs text-popover-foreground">{linkAtCaret()?.label}</Text>
+                </Button>
+              </View>
             ) : undefined
           }
-          classes={{
-            root: "flex-1 min-h-0 bg-background",
-            content: "mx-auto w-full max-w-[700px] px-8 pb-28 pt-2 gap-3.5 text-base leading-7 text-foreground",
-            caret: "bg-primary",
-            selection: "bg-primary/20",
-            placeholder: "text-muted-foreground/75",
-            bulletMarker: "text-muted-foreground/75",
-            orderedMarker: "text-muted-foreground/75 tabular-nums",
-            taskCheckbox:
-              "mr-2 size-4 rounded-(--radius-sm) border border-input bg-card checked:border-primary checked:bg-primary",
-            taskCheckmark: "text-primary-foreground",
-            selectedCell: "bg-accent/50",
-            tableGrip: "bg-muted-foreground/40 rounded-(--radius-full)",
-            tableResizeHandle: "bg-primary/75",
-            tableDropIndicator: "bg-primary",
+          styles={{
+            content: { maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined, ...noteTextStyle() },
             nodes: {
-              paragraph: "text-base leading-7 text-foreground",
-              heading: "font-semibold text-foreground tracking-tight",
-              "heading[level=1]": "text-2xl leading-9 mt-5 mb-1",
-              "heading[level=2]": "text-xl leading-8 mt-5 mb-1",
-              "heading[level=3]": "text-lg leading-7 mt-4",
-              "heading[level=4]": "text-base leading-6 mt-3",
-              blockquote: "rounded-(--radius-lg) bg-card/80 py-3 px-4 text-muted-foreground",
-              codeBlock: "rounded-(--radius-lg) bg-code-bg p-4 font-mono text-xs leading-6 text-foreground",
-              bulletList: "pl-6 gap-1.5",
-              orderedList: "pl-6 gap-1.5",
-              taskList: "pl-1 gap-2",
-              horizontalRule: "my-4 border-t border-border/50",
-              table: "my-3 rounded-(--radius-lg) bg-card/35 overflow-hidden",
-              tableHeader: "bg-card/85 px-3.5 py-2.5 text-xs font-medium text-muted-foreground border-b border-border/50",
-              tableCell: "px-3.5 py-2.5 text-xs text-foreground border-b border-border/35",
+              paragraph: noteTextStyle(),
+              "heading[level=1]": noteTextStyle(1),
+              "heading[level=2]": noteTextStyle(2),
+              "heading[level=3]": noteTextStyle(3),
+              "heading[level=4]": noteTextStyle(4),
+            },
+          }}
+          classes={{
+            root: "flex-1 min-h-0 bg-page",
+            content: "mx-auto w-full px-8 pb-28 pt-2 gap-3.5 text-page-foreground",
+            caret: "bg-page-primary",
+            selection: "bg-page-primary/20",
+            placeholder: "text-page-muted-foreground/75",
+            bulletMarker: "text-page-muted-foreground/75",
+            orderedMarker: "text-page-muted-foreground/75 tabular-nums",
+            taskCheckbox:
+              "mr-2 mt-1.5 size-4 rounded-(--radius-sm) border border-page-input bg-page-card checked:border-page-primary checked:bg-page-primary",
+            taskCheckmark: "text-page-primary-foreground",
+            selectedCell: "bg-page-accent/50",
+            tableGrip: "bg-page-muted-foreground/40 rounded-(--radius-full)",
+            tableResizeHandle: "bg-page-primary/75",
+            tableDropIndicator: "bg-page-primary",
+            nodes: {
+              paragraph: "mb-2.5 text-page-foreground",
+              heading: "font-semibold text-page-foreground tracking-tight",
+              "heading[level=1]": "mt-5 mb-1",
+              "heading[level=2]": "mt-5 mb-1",
+              "heading[level=3]": "mt-4",
+              "heading[level=4]": "mt-3",
+              blockquote: "mb-4 mt-1 rounded-(--radius-lg) bg-page-card/80 px-4 pb-1 pt-3 text-page-muted-foreground",
+              // Syntax colors follow the app's appearance, and so does the block behind them.
+              codeBlock: "mb-4 mt-1 rounded-(--radius-lg) bg-code-bg p-4 font-mono text-xs leading-6 text-foreground",
+              // The space under a paragraph is for running text: items lie closer.
+              listItem: "-mb-2",
+              taskItem: "-mb-2",
+              bulletList: "mb-2.5 pl-6",
+              orderedList: "mb-2.5 pl-6",
+              taskList: "mb-2.5 pl-1",
+              horizontalRule: "my-4 border-t border-page-border/50",
+              table: "my-3 rounded-(--radius-lg) bg-page-card/35 overflow-hidden",
+              // The paragraph in a cell has its own space below.
+              tableHeader: "bg-page-card/85 px-3.5 pt-2.5 text-xs font-medium text-page-muted-foreground border-b border-page-border/50",
+              tableCell: "px-3.5 pt-2.5 text-xs text-page-foreground border-b border-page-border/35",
               image: "rounded-(--radius-lg) my-3",
             },
             marks: {
-              bold: "font-semibold text-foreground",
+              bold: "font-semibold text-page-foreground",
               italic: "italic",
               underline: "underline",
-              strike: "line-through text-muted-foreground",
-              code: "rounded-(--radius-sm) bg-code-bg px-1.5 py-0.5 font-mono text-xs text-foreground",
-              link: "text-primary underline",
-              highlight: "rounded-(--radius-sm) bg-highlight text-highlight-foreground px-1",
+              strike: "line-through text-page-muted-foreground",
+              code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
+              link: "text-page-primary underline",
+              highlight: "rounded-(--radius-sm) bg-page-highlight text-page-highlight-foreground px-1",
             },
           }}
           class="flex-1 min-h-0"

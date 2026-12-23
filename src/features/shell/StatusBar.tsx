@@ -1,5 +1,6 @@
 import { computed, keymap, Text, View } from "nsh";
 import { documentKindLabel } from "../../lib/files";
+import { isOfficeKind } from "../../lib/office";
 import {
   activeTabId,
   autosaveEnabled,
@@ -28,6 +29,8 @@ export function StatusBar() {
       const sheet = tabCsvSheet(id);
       return `${label} · ${sheet.rowCount.toLocaleString()} rows · ${sheet.colCount} cols`;
     }
+    // The document's own line, over this one, has its pages and words.
+    if (isOfficeKind(kind)) return kind === "xlsx" ? "Excel workbook" : `${label} document`;
     const stats = tabDocStats(id);
     return `${label} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;
   });

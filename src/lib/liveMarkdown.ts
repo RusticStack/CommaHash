@@ -48,6 +48,8 @@ const RE_LIST = /^(\s*)([-*+]|\d{1,9}[.)])(?=\s|$)/;
 const RE_DEFINITION = /^\s{0,3}\[[^\]]+\]:\s*\S/;
 const RE_TABLE_RULE = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
 const RE_IMAGE = /!\[((?:\\.|[^\]\\])*)\]\(\s*(<[^>]*>|[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)((?:\s+"[^"]*")?)\s*\)/g;
+/** Obsidian's embedded image: `![[picture.png|300]]`. */
+const RE_IMAGE_EMBED = /!\[\[([^[\]|#\\]+\.(?:png|jpe?g|gif|webp|bmp|svg|avif))(?:\\?\|([^[\]]*))?\]\]/gi;
 const RE_ESCAPED_PUNCTUATION = /\\([!-/:-@[-`{-~])/g;
 
 function indentOf(text: string): number {
@@ -251,6 +253,8 @@ export class LiveMarkdownBridge {
   private readonly options: LiveMarkdownOptions;
   /** Image URIs shown in the editor and the sources they stand for. */
   private readonly imageSources = new Map<string, string>();
+  /** The images that stand for Obsidian's embeds in the editor, and how the note writes each. */
+  private readonly embeds = new Map<string, string>();
   private source: string;
   private baseline: string | null = null;
   private units: Unit[] | null = null;
@@ -563,11 +567,12 @@ export class LiveMarkdownBridge {
         return mapOutsideCodeSpans(line, (part) =>
           part
             .replace(/(^|[^\\!])\[\^([^\]\s\\]+)\]/g, "$1\\[^$2\\]")
+            .replace(RE_IMAGE_EMBED, (all, target: string, size: string | undefined) => this.encodeEmbed(all, target.trim(), size))
             .replace(RE_IMAGE, (all, alt: string, target: string, title: string) => {
               const src = target.startsWith("<") ? target.slice(1, -1) : target;
               const uri = this.options.resolveImage?.(src);
               if (!uri || uri === src) return all;
-              const safe = uri.replace(/[()\s]/g, (c) => (c === "(" ? "%28" : c === ")" ? "%29" : "%20"));
+              const safe = linkSafe(uri);
               this.imageSources.set(safe, target);
               return "![" + alt + "](" + safe + title + ")";
             }),
@@ -576,13 +581,36 @@ export class LiveMarkdownBridge {
       .join("\n");
   }
 
-  private decodeImages(line: string): string {
-    if (this.imageSources.size === 0 || !line.includes("](")) return line;
+  /** The image to show for an embed: its text tells it from an image the note writes as Markdown. */
+  private encodeEmbed(embed: string, target: string, size: string | undefined): string {
+    const uri = this.options.resolveImage?.(target);
+    if (!uri) return embed;
+    const name = [target.split(/[\\/]/).pop() ?? target, size ?? ""].join(" ").replace(/[^\p{L}\p{N}.]+/gu, " ").trim();
+    for (let i = 1; ; i++) {
+      const image = `![${i === 1 ? name : `${name} ${i}`}](${linkSafe(uri)})`;
+      const known = this.embeds.get(image);
+      if (known !== undefined && known !== embed) continue;
+      this.embeds.set(image, embed);
+      return image;
+    }
+  }
+
+  private decodeImages(text: string): string {
+    if (!text.includes("](")) return text;
+    const line =
+      this.embeds.size === 0
+        ? text
+        : text.replace(/!\[[^\]]*\]\([^()\s]*\)/g, (image) => this.embeds.get(image) ?? image);
+    if (this.imageSources.size === 0) return line;
     return line.replace(/\]\((<[^>]*>|[^\s()]+)/g, (all, target: string) => {
       const src = this.imageSources.get(target.startsWith("<") ? target.slice(1, -1) : target);
       return src === undefined ? all : "](" + src;
     });
   }
+}
+
+function linkSafe(uri: string): string {
+  return uri.replace(/[()\s]/g, (c) => (c === "(" ? "%28" : c === ")" ? "%29" : "%20"));
 }
 
 /** Wraps an image source for a Markdown link target. */

@@ -96,7 +96,7 @@ export function A4Preview(props: { tabId: string }) {
     kind() === "csv" ? Math.max(1, csvPages().length) : Math.max(1, mdPages().length);
 
   return (
-    <View class="flex-1 min-h-0 bg-paper-desk">
+    <View class="flex-1 min-h-0 bg-page-desk">
       {/* Single Unified Top Context Bar */}
       <View class="flex-row flex-wrap items-center justify-between gap-2 bg-background px-4 py-2">
         <View class="flex-row flex-wrap items-center gap-1.5">
@@ -203,13 +203,13 @@ export function A4Preview(props: { tabId: string }) {
                 paddingHorizontal: marginPt(),
                 paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
               }}
-              class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
+              class="justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
             >
               <View class="gap-3">
                 <If when={a4ShowHeader()}>
-                  <View class="flex-row items-center justify-between border-b border-border/45 pb-2 mb-1">
-                    <Text class="truncate text-xs text-paper-muted">{title()}</Text>
-                    <Text class="font-mono text-xs text-paper-muted">A4 · {marginMm()} mm</Text>
+                  <View class="flex-row items-center justify-between border-b border-page-border/45 pb-2 mb-1">
+                    <Text class="truncate text-xs text-page-muted-foreground">{title()}</Text>
+                    <Text class="font-mono text-xs text-page-muted-foreground">A4 · {marginMm()} mm</Text>
                   </View>
                 </If>
 
@@ -229,9 +229,9 @@ export function A4Preview(props: { tabId: string }) {
               </View>
 
               <If when={a4ShowFooter()}>
-                <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
-                  <Text class="text-xs text-paper-muted">CommaHash</Text>
-                  <Text class="font-mono text-xs tabular-nums text-paper-muted">
+                <View class="mt-6 flex-row items-center justify-between border-t border-page-border/45 pt-2">
+                  <Text class="text-xs text-page-muted-foreground">CommaHash</Text>
+                  <Text class="font-mono text-xs tabular-nums text-page-muted-foreground">
                     Page {item().pageIndex + 1} of {totalPages()}
                   </Text>
                 </View>
@@ -263,25 +263,25 @@ export function A4Preview(props: { tabId: string }) {
                 paddingHorizontal: Math.max(20, Math.round(marginPt() * 0.75)),
                 paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
               }}
-              class="justify-between rounded-(--radius-lg) border border-paper-border/70 bg-paper shadow-md"
+              class="justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
             >
               <View class="gap-3">
                 <If when={a4ShowHeader()}>
-                  <View class="flex-row items-center justify-between border-b border-border/45 pb-2">
-                    <Text class="truncate text-xs font-medium text-paper-foreground">
+                  <View class="flex-row items-center justify-between border-b border-page-border/45 pb-2">
+                    <Text class="truncate text-xs font-medium text-page-foreground">
                       {title()}
                     </Text>
-                    <Text class="font-mono text-xs text-paper-muted">
+                    <Text class="font-mono text-xs text-page-muted-foreground">
                       Rows {page().startRow}–{Math.max(page().startRow, page().endIdx)}
                     </Text>
                   </View>
                 </If>
 
-                <View class="rounded-(--radius) bg-card/45 overflow-hidden">
-                  <View class="flex-row bg-card/85 border-b border-border/50">
+                <View class="rounded-(--radius) bg-page-card/45 overflow-hidden">
+                  <View class="flex-row bg-page-card/85 border-b border-page-border/50">
                     <Each of={pageHeaders()} key={(_, c) => `h-${c}`}>
                       {(hdr) => (
-                        <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs font-medium text-muted-foreground">
+                        <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs font-medium text-page-muted-foreground">
                           {hdr()}
                         </Text>
                       )}
@@ -290,10 +290,10 @@ export function A4Preview(props: { tabId: string }) {
 
                   <Each of={pageRows()} key={(_, r) => `r-${r}`}>
                     {(row) => (
-                      <View class="flex-row border-b border-border/35 last:border-b-0 bg-paper">
+                      <View class="flex-row border-b border-page-border/35 last:border-b-0 bg-page">
                         <Each of={row()} key={(_, c) => `c-${c}`}>
                           {(cell) => (
-                            <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs tabular-nums text-paper-foreground">
+                            <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs tabular-nums text-page-foreground">
                               {cell()}
                             </Text>
                           )}
@@ -305,9 +305,9 @@ export function A4Preview(props: { tabId: string }) {
               </View>
 
               <If when={a4ShowFooter()}>
-                <View class="mt-6 flex-row items-center justify-between border-t border-border/45 pt-2">
-                  <Text class="text-xs text-paper-muted">CommaHash · Tabular Sheet</Text>
-                  <Text class="font-mono text-xs tabular-nums text-paper-muted">
+                <View class="mt-6 flex-row items-center justify-between border-t border-page-border/45 pt-2">
+                  <Text class="text-xs text-page-muted-foreground">CommaHash · Tabular Sheet</Text>
+                  <Text class="font-mono text-xs tabular-nums text-page-muted-foreground">
                     Page {page().pageIndex + 1} of {totalPages()}
                   </Text>
                 </View>

@@ -32,6 +32,16 @@
       "name": "CSV / TSV Table",
       "extensions": ["csv", "tsv"],
       "mimeTypes": ["text/csv", "text/tab-separated-values"]
+    },
+    {
+      "name": "Word Document",
+      "extensions": ["docx", "docm"],
+      "mimeTypes": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
+    },
+    {
+      "name": "Excel Workbook",
+      "extensions": ["xlsx", "xlsm"],
+      "mimeTypes": ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]
     }
   ],
   "macos": {
@@ -43,8 +53,8 @@
     "locales": {
       "en-US": {
         "name": "CommaHash",
-        "subtitle": "Markdown, Obsidian & CSV studio",
-        "shortDescription": "Calm native desktop workspace for Markdown, MDX, Obsidian notes, and CSV tables with A4 preview and PDF/DOCX export."
+        "subtitle": "Markdown, Word & Excel files",
+        "shortDescription": "Light native desktop editor for Markdown and Obsidian notes, Word documents, Excel workbooks and CSV tables."
       }
     },
     "linux": {
