@@ -2,15 +2,21 @@ import { Scroll, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import type { DocumentKind } from "../../lib/files";
+import { revealActionLabel } from "../../lib/vaultFs";
 import {
   activeTabId,
   closeTab,
+  closeTabs,
+  copyFilePath,
   createNewDocument,
+  revealFile,
   saveTab,
   selectTab,
+  setRenameTargetPath,
   tabDirty,
   tabIds,
   tabKind,
+  tabPath,
   tabTitle,
 } from "../../store";
 import {
@@ -32,13 +38,6 @@ function tabIcon(kind: DocumentKind): IconName {
  * Subscribes only to tab IDs and per-tab title/kind/dirty signals — zero work on keystrokes.
  */
 export function TitleBarTabs() {
-  const closeOthers = async (keepId: string) => {
-    const others = tabIds().filter((id) => id !== keepId);
-    for (const id of others) {
-      await closeTab(id);
-    }
-  };
-
   return (
     <View class="flex-row flex-1 min-w-0 items-center gap-1" testID="titlebar-tabs">
       <If when={tabIds().length > 0}>
@@ -67,6 +66,7 @@ export function TitleBarTabs() {
                     onContextMenu={(e) => {
                       if (!desktopAvailable) return;
                       const currentId = id();
+                      const filePath = tabPath(currentId);
                       void DesktopMenu.popup(
                         [
                           {
@@ -74,16 +74,40 @@ export function TitleBarTabs() {
                             disabled: !dirty(),
                             onSelect: () => void saveTab(currentId),
                           },
+                          {
+                            label: "Rename…",
+                            disabled: !filePath,
+                            onSelect: () => setRenameTargetPath(filePath),
+                          },
+                          { type: "separator" },
+                          {
+                            label: revealActionLabel(),
+                            disabled: !filePath,
+                            onSelect: () => {
+                              if (filePath) void revealFile(filePath);
+                            },
+                          },
+                          {
+                            label: "Copy path",
+                            disabled: !filePath,
+                            onSelect: () => {
+                              if (filePath) void copyFilePath(filePath);
+                            },
+                          },
                           { type: "separator" },
                           { label: "Close", onSelect: () => void closeTab(currentId) },
                           {
                             label: "Close other tabs",
                             disabled: tabIds().length <= 1,
-                            onSelect: () => void closeOthers(currentId),
+                            onSelect: () => void closeTabs(tabIds().filter((other) => other !== currentId)),
                           },
+                          { label: "Close all tabs", onSelect: () => void closeTabs(tabIds()) },
                         ],
                         e.pagePosition,
                       );
+                    }}
+                    onMouseUp={(e) => {
+                      if (e.button === "middle") void closeTab(id());
                     }}
                     desktop={{ windowDrag: false }}
                     testID={`tab-${id()}`}
@@ -123,7 +147,7 @@ export function TitleBarTabs() {
             icon="plus"
             size="xs"
             accessibilityLabel="New note"
-            tooltip="New note (Ctrl+N)"
+            tooltip="New untitled note"
             testID="new-tab-btn"
             onPress={() => void createNewDocument()}
             class="ml-0.5 shrink-0"
@@ -138,7 +162,7 @@ export function TitleBarTabs() {
             icon="plus"
             size="xs"
             accessibilityLabel="New note"
-            tooltip="New note (Ctrl+N)"
+            tooltip="New untitled note"
             testID="new-tab-btn"
             onPress={() => void createNewDocument()}
           />

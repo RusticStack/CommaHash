@@ -24,6 +24,7 @@ import {
   ToastStack as BaseToastStack,
   Tooltip as BaseTooltip,
   type Align,
+  type AlertDialogAction,
   type Placement,
   type ToastEntry,
 } from "nsh/base";
@@ -310,6 +311,16 @@ export function Popover(props: {
   );
 }
 
+/** System AlertDialog with the app's own choices. Resolves with the chosen action's id, `null` when it closed without one. */
+export async function chooseAction(options: {
+  title: string;
+  description?: string;
+  actions: AlertDialogAction[];
+}): Promise<string | null> {
+  const { action } = await AlertDialog.show(options);
+  return action ?? null;
+}
+
 /** System AlertDialog confirmation helper for destructive / consequential actions. */
 export async function confirmAction(options: {
   title: string;
@@ -317,7 +328,7 @@ export async function confirmAction(options: {
   confirmLabel: string;
   destructive?: boolean;
 }): Promise<boolean> {
-  const { action } = await AlertDialog.show({
+  const action = await chooseAction({
     title: options.title,
     description: options.description,
     actions: [

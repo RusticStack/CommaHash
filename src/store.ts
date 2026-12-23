@@ -1,6 +1,6 @@
-import { MarkdownDoc, SystemNative } from "commahash-native";
+import { MarkdownDoc, SystemNative, TextNative, type NativeTextFormat } from "commahash-native";
 import fs from "fs/promises";
-import { batch, Picker, setColorScheme, signal, Storage, type Signal } from "nsh";
+import { batch, Clipboard, Picker, platform, setColorScheme, signal, Storage, type Signal } from "nsh";
 import path from "path";
 import { CsvSheet } from "./lib/csv";
 import {
@@ -8,20 +8,29 @@ import {
   fileUriToPath,
   getFileName,
   isImageFile,
+  isInsideFolder,
+  relativeMarkdownPath,
   isSupportedDocument,
   sanitizeFileName,
   type DocumentKind,
 } from "./lib/files";
-import { computeDocumentStats, toggleTaskInMarkdown, type DocumentStats } from "./lib/obsidian";
 import {
+  computeDocumentStats,
+  serializeFrontmatter,
+  toggleTaskInMarkdown,
+  type DocumentStats,
+} from "./lib/obsidian";
+import {
+  pickNativeFiles,
+  pickNativeSaveFile,
   resolveInitialVaultPath,
+  revealInExplorer,
   safeHomeDir,
-  saveImageAsset,
   scanVaultDirectory,
   type VaultNode,
   type VaultScanResult,
 } from "./lib/vaultFs";
-import { animateLayoutChange, confirmAction, showToast } from "./ui";
+import { animateLayoutChange, chooseAction, confirmAction, showToast } from "./ui";
 
 export type MarkdownViewMode = "live" | "reading" | "source" | "a4";
 export type CsvViewMode = "table" | "source" | "a4";
@@ -62,13 +71,16 @@ interface TextPatch {
   pos: number;
   removed: string;
   inserted: string;
+  /** The length of the whole text before the edit, which tells whether the patch still fits it. */
+  lengthBefore: number;
 }
 
 type UndoEntry =
+  | { kind: "group"; entries: UndoEntry[] }
   | { kind: "text"; patch: TextPatch }
   | { kind: "csv-cell"; row: number; col: number; prev: string; next: string }
   | { kind: "csv-add-row"; rowIndex: number; row: string[] }
-  | { kind: "csv-del-row"; rowIndex: number; row: string[] }
+  | { kind: "csv-del-row"; rowIndex: number; row: string[]; blankAbove: number }
   | { kind: "csv-add-col"; colIndex: number; header: string };
 
 function computeTextPatch(prev: string, next: string): TextPatch {
@@ -91,23 +103,34 @@ function computeTextPatch(prev: string, next: string): TextPatch {
     pos: prefix,
     removed: prev.slice(prefix, prevLen - suffix),
     inserted: next.slice(prefix, nextLen - suffix),
+    lengthBefore: prevLen,
   };
 }
 
-function applyTextPatchUndo(current: string, patch: TextPatch): string {
-  return current.slice(0, patch.pos) + patch.removed + current.slice(patch.pos + patch.inserted.length);
-}
-
-function applyTextPatchRedo(current: string, patch: TextPatch): string {
-  return current.slice(0, patch.pos) + patch.inserted + current.slice(patch.pos + patch.removed.length);
+/** Swaps one side of a patch for the other; `null` when the text is no longer the one the patch was made for. */
+function applyTextPatch(current: string, patch: TextPatch, direction: "undo" | "redo"): string | null {
+  const [from, to] = direction === "undo" ? [patch.inserted, patch.removed] : [patch.removed, patch.inserted];
+  const lengthAfter = patch.lengthBefore - patch.removed.length + patch.inserted.length;
+  if (current.length !== (direction === "undo" ? lengthAfter : patch.lengthBefore)) return null;
+  if (!current.startsWith(from, patch.pos)) return null;
+  return current.slice(0, patch.pos) + to + current.slice(patch.pos + from.length);
 }
 
 const MAX_UNDO_ENTRIES = 160;
 const MAX_UNDO_CHARS = 1_500_000;
 
+/** What a file looked like when it was last read or written, to notice what other programs do to it. */
+interface DiskStamp {
+  mtimeMs: number;
+  size: number;
+}
+
 interface TabRuntime {
+  /** Names the tab for as long as it is open, whatever its file is called. */
   id: string;
   path: Signal<string | null>;
+  /** The file's identity (`fileIdentity`): two paths to one file have the same. */
+  identity: string | null;
   title: Signal<string>;
   kind: Signal<DocumentKind>;
   content: Signal<string>;
@@ -137,12 +160,27 @@ interface TabRuntime {
   statsTimer: ReturnType<typeof setTimeout> | null;
   /** Optional synchronous flush callback registered by the active debounced editor. */
   flushEditor: (() => void) | null;
+  /** How the file is stored on disk (encoding, byte order mark, line endings); null for a new document. */
+  format: NativeTextFormat | null;
+  diskStamp: DiskStamp | null;
+  /** The version on disk the user chose not to replace: autosave leaves it alone without asking again. */
+  heldStamp: DiskStamp | null;
+  /** Counts the edits, so that a save knows whether it wrote the last one. */
+  revision: number;
+  saving: Promise<boolean> | null;
+  closing: Promise<boolean> | null;
+  /** The view to go back to from Source or A4. */
+  previousMode: DocumentViewMode | null;
 }
 
 const STORAGE_VAULT_KEY = "commahash.vaultRoot";
 const STORAGE_RECENT_KEY = "commahash.recentFiles";
 const STORAGE_THEME_KEY = "commahash.theme";
 const STORAGE_AUTOSAVE_KEY = "commahash.autosave";
+const STORAGE_SIDEBAR_WIDTH_KEY = "commahash.sidebarWidth";
+
+export const SIDEBAR_MIN_WIDTH = 196;
+export const SIDEBAR_MAX_WIDTH = 380;
 
 /* ── Private Reactive Signals ── */
 
@@ -179,6 +217,8 @@ const _commandPaletteOpen = signal(false);
 const _commandPaletteMode = signal<"all" | "files">("all");
 const _openFolderDialogOpen = signal(false);
 const _newFileDialogOpen = signal(false);
+/** The folder in the vault the new file goes in, `""` for the vault itself. */
+const _newFileFolder = signal("");
 const _renameTargetPath = signal<string | null>(null);
 const _exportDialogOpen = signal(false);
 const _exportDefaultFormat = signal<"pdf" | "docx">("pdf");
@@ -188,14 +228,14 @@ const _fileDragOver = signal(false);
 
 const _saveStatus = signal<"idle" | "saving" | "saved" | "error">("idle");
 
-let untitledCounter = 0;
+let nextTabId = 0;
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /* ── Tab Runtime Helpers ── */
 
 function createTabRuntime(init: {
-  id: string;
   path: string | null;
+  identity: string | null;
   title: string;
   kind: DocumentKind;
   content: string;
@@ -207,10 +247,13 @@ function createTabRuntime(init: {
   mdDoc?: MarkdownDoc | null;
   mdContentMaterialized?: boolean;
   initialStats?: DocumentStats | null;
+  format?: NativeTextFormat | null;
+  diskStamp?: DiskStamp | null;
 }): TabRuntime {
   return {
-    id: init.id,
+    id: `tab-${++nextTabId}`,
     path: signal(init.path),
+    identity: init.identity,
     title: signal(init.title),
     kind: signal(init.kind),
     content: signal(init.content),
@@ -234,6 +277,13 @@ function createTabRuntime(init: {
     docStats: signal<DocumentStats | null>(init.initialStats ?? null),
     statsTimer: null,
     flushEditor: null,
+    format: init.format ?? null,
+    diskStamp: init.diskStamp ?? null,
+    heldStamp: null,
+    revision: 0,
+    saving: null,
+    closing: null,
+    previousMode: null,
   };
 }
 
@@ -242,30 +292,32 @@ function getRuntime(tabId: string | null | undefined): TabRuntime | null {
   return tabRuntimes.get(tabId) ?? null;
 }
 
+function undoCost(entry: UndoEntry): number {
+  if (entry.kind === "text") return entry.patch.removed.length + entry.patch.inserted.length;
+  if (entry.kind === "csv-cell") return entry.prev.length + entry.next.length;
+  if (entry.kind === "group") return entry.entries.reduce((sum, inner) => sum + undoCost(inner), 0);
+  return 64;
+}
+
 function pushUndoEntry(rt: TabRuntime, entry: UndoEntry): void {
-  const approxCost =
-    entry.kind === "text"
-      ? entry.patch.removed.length + entry.patch.inserted.length
-      : entry.kind === "csv-cell"
-        ? entry.prev.length + entry.next.length
-        : 64;
   rt.undoEntries.push(entry);
-  rt.undoChars += approxCost;
+  rt.undoChars += undoCost(entry);
   rt.redoEntries.length = 0;
   while (
     rt.undoEntries.length > MAX_UNDO_ENTRIES ||
     (rt.undoEntries.length > 10 && rt.undoChars > MAX_UNDO_CHARS)
   ) {
-    const dropped = rt.undoEntries.shift()!;
-    if (dropped.kind === "text") {
-      rt.undoChars -= dropped.patch.removed.length + dropped.patch.inserted.length;
-    } else if (dropped.kind === "csv-cell") {
-      rt.undoChars -= dropped.prev.length + dropped.next.length;
-    } else {
-      rt.undoChars -= 64;
-    }
+    rt.undoChars -= undoCost(rt.undoEntries.shift()!);
   }
   rt.undoDepth.set(rt.undoEntries.length);
+  rt.redoDepth.set(0);
+}
+
+function clearUndo(rt: TabRuntime): void {
+  rt.undoEntries.length = 0;
+  rt.redoEntries.length = 0;
+  rt.undoChars = 0;
+  rt.undoDepth.set(0);
   rt.redoDepth.set(0);
 }
 
@@ -292,15 +344,25 @@ function scheduleStatsRefresh(rt: TabRuntime, immediate = false): void {
   }, 180);
 }
 
+function cancelAutosave(tabId: string): void {
+  const timer = autosaveTimers.get(tabId);
+  if (timer) clearTimeout(timer);
+  autosaveTimers.delete(tabId);
+}
+
+/** Whether autosave takes care of the tab: its document has a file, or a vault to put one in. */
+function savesItself(rt: TabRuntime): boolean {
+  return _autosaveEnabled() && (rt.path() !== null || _vaultRoot() !== null);
+}
+
 function scheduleAutosave(tabId: string): void {
   if (!_autosaveEnabled()) return;
-  const prev = autosaveTimers.get(tabId);
-  if (prev) clearTimeout(prev);
+  cancelAutosave(tabId);
   const timer = setTimeout(() => {
     autosaveTimers.delete(tabId);
     const rt = getRuntime(tabId);
-    if (rt && rt.path() && rt.dirty()) {
-      void saveTab(tabId, { quiet: true });
+    if (rt && rt.dirty() && savesItself(rt)) {
+      void saveTab(tabId, { background: true });
     }
   }, 900);
   autosaveTimers.set(tabId, timer);
@@ -314,26 +376,15 @@ export function flushTabEditorOnly(tabId: string): void {
   }
 }
 
-/** Flushes any debounced live-editor serialization or lazy native Rust arena materialization synchronously. */
-export function flushTabContent(tabId: string): string {
-  const rt = getRuntime(tabId);
-  if (!rt) return "";
-  if (rt.flushEditor) {
-    rt.flushEditor();
-  }
+/** Brings the text over from Rust, where a table or a large note keeps it until an editor needs it. */
+function materializeContent(rt: TabRuntime): void {
   if (rt.csvSheet && (rt.csvSerializationPending || !rt.csvContentMaterialized)) {
     const serialized = rt.csvSheet.serialize();
-    const wasMaterialized = rt.csvContentMaterialized;
     const wasDirty = rt.dirty();
     rt.csvSerializationPending = false;
     rt.csvContentMaterialized = true;
     rt.content.set(serialized);
-    if (!wasMaterialized && !wasDirty) {
-      rt.savedContent.set(serialized);
-      rt.dirty.set(false);
-    } else if (wasMaterialized) {
-      rt.dirty.set(serialized !== rt.savedContent());
-    }
+    if (!wasDirty) rt.savedContent.set(serialized);
   }
   if (rt.kind() !== "csv" && !rt.mdContentMaterialized && rt.mdDoc) {
     const text = rt.mdDoc.source();
@@ -345,6 +396,14 @@ export function flushTabContent(tabId: string): string {
       rt.dirty.set(false);
     }
   }
+}
+
+/** Flushes any debounced live-editor serialization or lazy native Rust arena materialization synchronously. */
+export function flushTabContent(tabId: string): string {
+  const rt = getRuntime(tabId);
+  if (!rt) return "";
+  rt.flushEditor?.();
+  materializeContent(rt);
   return rt.content();
 }
 
@@ -358,6 +417,7 @@ export function registerTabFlush(tabId: string, fn: (() => void) | null): void {
 export function markTabDirty(tabId: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
+  rt.revision++;
   if (!rt.dirty()) rt.dirty.set(true);
 }
 
@@ -512,11 +572,21 @@ export const commandPaletteOpen = () => _commandPaletteOpen();
 export const commandPaletteMode = () => _commandPaletteMode();
 export const openFolderDialogOpen = () => _openFolderDialogOpen();
 export const newFileDialogOpen = () => _newFileDialogOpen();
+export const newFileFolder = () => _newFileFolder();
 export const renameTargetPath = () => _renameTargetPath();
 export const exportDialogOpen = () => _exportDialogOpen();
 export const exportDefaultFormat = () => _exportDefaultFormat();
 export const defaultAppsDialogOpen = () => _defaultAppsDialogOpen();
 export const galleryOpen = () => _galleryOpen();
+/** Whether something covers the documents and has the keyboard. */
+export const dialogOpen = () =>
+  _commandPaletteOpen() ||
+  _openFolderDialogOpen() ||
+  _newFileDialogOpen() ||
+  _renameTargetPath() !== null ||
+  _exportDialogOpen() ||
+  _defaultAppsDialogOpen() ||
+  _galleryOpen();
 export const fileDragOver = () => _fileDragOver();
 
 /* ── Persistence Helpers ── */
@@ -529,262 +599,314 @@ async function persistRecent(entries: RecentFileEntry[]): Promise<void> {
   }
 }
 
-function buildNextRecent(filePath: string, kind: DocumentKind): RecentFileEntry[] {
-  const entry: RecentFileEntry = {
-    path: filePath,
-    name: getFileName(filePath),
-    kind,
-    openedAt: Date.now(),
-  };
-  const lower = filePath.toLowerCase();
-  return [entry, ..._recentFiles().filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
+function samePath(a: string | null, b: string | null): boolean {
+  return a !== null && b !== null && pathKey(a) === pathKey(b);
 }
 
-function recordRecentFile(filePath: string, kind: DocumentKind): void {
-  const next = buildNextRecent(filePath, kind);
+/** A path as a key: file names differ by letter case on Linux only. */
+function pathKey(filePath: string): string {
+  return platform.os === "linux" ? filePath : filePath.toLowerCase();
+}
+
+function setRecentFiles(entries: RecentFileEntry[]): void {
+  const next = entries.slice(0, 12);
   _recentFiles.set(next);
   void persistRecent(next);
 }
 
-/* ── Initialization (parallel Storage reads for faster cold boot) ── */
+function recordRecentFile(filePath: string, kind: DocumentKind): void {
+  const entry = { path: filePath, name: getFileName(filePath), kind, openedAt: Date.now() };
+  setRecentFiles([entry, ..._recentFiles().filter((r) => !samePath(r.path, filePath))]);
+}
+
+function forgetRecentFile(filePath: string): void {
+  setRecentFiles(_recentFiles().filter((r) => !samePath(r.path, filePath)));
+}
+
+/* ── Reading Documents ── */
 
 /** Markdown documents above 48 KB open directly into virtualized Reading View (<15 ms vs 320+ ms RichEditor mount). */
 const LARGE_MARKDOWN_READING_THRESHOLD = 48_000;
 
-async function loadTabRuntimeFromDisk(filePath: string): Promise<TabRuntime> {
-  const normalized = path.resolve(filePath);
-  const kind = classifyDocument(normalized) ?? "markdown";
-  if (kind === "csv") {
-    const sheet = await CsvSheet.fromFileAsync(normalized);
-    return createTabRuntime({
-      id: normalized,
-      path: normalized,
-      title: getFileName(normalized),
-      kind,
-      content: "",
-      savedContent: "",
-      viewMode: "table",
-      lastSavedAt: Date.now(),
-      csvSheet: sheet,
-      csvContentMaterialized: false,
-    });
+async function readDiskStamp(filePath: string): Promise<DiskStamp | null> {
+  try {
+    const st = await fs.stat(filePath);
+    return { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return null;
   }
-  // Load Markdown/MDX directly in Rust off-thread (precomputes stats, YAML & Reading chunks)
-  const mdDoc = await MarkdownDoc.fromFileAsync(normalized);
-  const isLarge = mdDoc.len > LARGE_MARKDOWN_READING_THRESHOLD;
-  const content = isLarge ? "" : mdDoc.source();
-  return createTabRuntime({
-    id: normalized,
-    path: normalized,
-    title: getFileName(normalized),
-    kind,
-    content,
-    savedContent: content,
-    viewMode: isLarge ? "reading" : "live",
-    lastSavedAt: Date.now(),
+}
+
+function sameStamp(a: DiskStamp | null, b: DiskStamp | null): boolean {
+  return a !== null && b !== null && a.mtimeMs === b.mtimeMs && a.size === b.size;
+}
+
+/** What two paths to one file have in common, however they are written: letter case, links, mapped drives. */
+async function fileIdentity(filePath: string): Promise<string> {
+  try {
+    return pathKey(await SystemNative.canonicalPathAsync(filePath));
+  } catch {
+    return pathKey(filePath);
+  }
+}
+
+interface LoadedDocument {
+  csvSheet: CsvSheet | null;
+  mdDoc: MarkdownDoc | null;
+  /** Empty while the text stays in Rust: a table, or a large note in Reading View. */
+  content: string;
+  materialized: boolean;
+  format: NativeTextFormat;
+  diskStamp: DiskStamp | null;
+}
+
+/** Reads a document off the UI thread; the stamp is taken first, so a later change is never missed. */
+async function readDocument(filePath: string, kind: DocumentKind): Promise<LoadedDocument> {
+  const diskStamp = await readDiskStamp(filePath);
+  if (kind === "csv") {
+    const csvSheet = await CsvSheet.fromFileAsync(filePath);
+    return { csvSheet, mdDoc: null, content: "", materialized: false, format: csvSheet.format(), diskStamp };
+  }
+  const mdDoc = await MarkdownDoc.fromFileAsync(filePath);
+  const materialized = mdDoc.len <= LARGE_MARKDOWN_READING_THRESHOLD;
+  return {
+    csvSheet: null,
     mdDoc,
-    mdContentMaterialized: !isLarge,
-    initialStats: mdDoc.stats(),
+    content: materialized ? mdDoc.source() : "",
+    materialized,
+    format: mdDoc.format(),
+    diskStamp,
+  };
+}
+
+function defaultViewMode(kind: DocumentKind, large = false): DocumentViewMode {
+  if (kind === "csv") return "table";
+  return large ? "reading" : "live";
+}
+
+async function loadTabRuntimeFromDisk(filePath: string, identity: string): Promise<TabRuntime> {
+  const kind = classifyDocument(filePath) ?? "markdown";
+  const loaded = await readDocument(filePath, kind);
+  return createTabRuntime({
+    path: filePath,
+    identity,
+    title: getFileName(filePath),
+    kind,
+    content: loaded.content,
+    savedContent: loaded.content,
+    viewMode: defaultViewMode(kind, !loaded.materialized),
+    lastSavedAt: Date.now(),
+    csvSheet: loaded.csvSheet,
+    csvContentMaterialized: kind !== "csv",
+    mdDoc: loaded.mdDoc,
+    mdContentMaterialized: loaded.materialized,
+    initialStats: loaded.mdDoc?.stats() ?? null,
+    format: loaded.format,
+    diskStamp: loaded.diskStamp,
   });
 }
 
-let initialized = false;
-
-/**
- * Bootstraps persisted preferences and workspace.
- * Fast-path on double-click cold launch (`CommaHash.exe <file>`): starts loading the target file
- * immediately in parallel with Storage, commits it on the first batch with ZERO wait on vault
- * scanning, then populates the parent folder in the sidebar asynchronously in the background.
- */
-export async function initializeWorkspace(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
-
-  const launchFiles = SystemNative.launchFileArgs();
-
-  const prefsPromise = Promise.all([
-    Storage.getItem(STORAGE_THEME_KEY).catch(() => null),
-    Storage.getItem(STORAGE_AUTOSAVE_KEY).catch(() => null),
-    Storage.getItem(STORAGE_RECENT_KEY).catch(() => null),
-    Storage.getItem(STORAGE_VAULT_KEY).catch(() => null),
-  ]);
-
-  if (launchFiles.length > 0) {
-    let releaseLaunch: () => void = () => {};
-    const launchDone = new Promise<void>((resolve) => {
-      releaseLaunch = resolve;
-    });
-    for (const filePath of launchFiles) launchCommits.set(path.resolve(filePath).toLowerCase(), launchDone);
-    const finishLaunch = () => {
-      for (const filePath of launchFiles) launchCommits.delete(path.resolve(filePath).toLowerCase());
-      releaseLaunch();
-    };
-    // Priority #0: load double-clicked document(s) immediately off-thread in parallel with Storage
-    const loadedResults = await Promise.allSettled(
-      launchFiles.map((filePath) => loadTabRuntimeFromDisk(filePath)),
-    );
-    const [savedTheme, savedAuto, savedRecent] = await prefsPromise;
-
-    const openedRts: TabRuntime[] = [];
-    for (let i = 0; i < loadedResults.length; i++) {
-      const res = loadedResults[i];
-      if (res.status === "fulfilled") {
-        tabRuntimes.set(res.value.id, res.value);
-        openedRts.push(res.value);
-      }
-    }
-
-    let parsedRecent: RecentFileEntry[] = [];
-    if (savedRecent) {
-      try {
-        const parsed = JSON.parse(savedRecent) as RecentFileEntry[];
-        if (Array.isArray(parsed)) parsedRecent = parsed;
-      } catch {
-        // Ignore malformed cache
-      }
-    }
-
-    const primaryRt = openedRts[0] ?? null;
-    if (primaryRt) {
-      const primaryPath = primaryRt.path()!;
-      const primaryDir = path.dirname(primaryPath);
-      const entry: RecentFileEntry = {
-        path: primaryPath,
-        name: primaryRt.title(),
-        kind: primaryRt.kind(),
-        openedAt: Date.now(),
-      };
-      const lower = primaryPath.toLowerCase();
-      const nextRecent = [entry, ...parsedRecent.filter((r) => r.path.toLowerCase() !== lower)].slice(0, 12);
-
-      batch(() => {
-        if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
-          _themePreference.set(savedTheme);
-          setColorScheme(savedTheme);
-        }
-        if (savedAuto === "false") _autosaveEnabled.set(false);
-        _recentFiles.set(nextRecent);
-        _vaultRoot.set(primaryDir);
-        _tabIds.set(openedRts.map((r) => r.id));
-        _activeTabId.set(primaryRt.id);
-        _selectedTreeId.set(primaryPath);
-        _galleryOpen.set(false);
-        _workspaceReady.set(true);
-      });
-
-      finishLaunch();
-      void persistRecent(nextRecent);
-      // Populate sidebar tree asynchronously in the background after document is already interactive
-      void openVaultFolder(primaryDir, { autoOpenFirst: false });
-      return;
-    }
-    finishLaunch();
+/** Shows what the file says now, in place of what the tab has. */
+async function reloadTab(rt: TabRuntime): Promise<void> {
+  const filePath = rt.path();
+  if (!filePath) return;
+  const revision = rt.revision;
+  const kind = rt.kind();
+  let loaded: LoadedDocument;
+  try {
+    loaded = await readDocument(filePath, kind);
+  } catch {
+    return; // The file went away: the tab keeps the text there is.
   }
-
-  const [savedTheme, savedAuto, savedRecent, storedVault] = await prefsPromise;
-
+  if (!tabRuntimes.has(rt.id) || rt.revision !== revision) {
+    loaded.csvSheet?.dispose();
+    loaded.mdDoc?.dispose();
+    return;
+  }
+  cancelAutosave(rt.id);
   batch(() => {
-    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
-      _themePreference.set(savedTheme);
-      setColorScheme(savedTheme);
+    disposeCsvSheet(rt);
+    disposeMarkdownDoc(rt);
+    rt.csvSheet = loaded.csvSheet;
+    rt.mdDoc = loaded.mdDoc;
+    rt.format = loaded.format;
+    rt.diskStamp = loaded.diskStamp;
+    rt.heldStamp = null;
+    rt.csvSerializationPending = false;
+    rt.csvContentMaterialized = kind !== "csv";
+    rt.mdContentMaterialized = kind === "csv" || loaded.materialized;
+    rt.content.set(loaded.content);
+    rt.savedContent.set(loaded.content);
+    rt.dirty.set(false);
+    clearUndo(rt);
+    rt.revision++;
+    rt.csvVersion.update((v) => v + 1);
+    rt.mdVersion.update((v) => v + 1);
+    const mode = rt.viewMode();
+    if (mode === "source" || mode === "live") materializeContent(rt);
+    rt.externalRevision.update((r) => r + 1);
+  });
+  scheduleStatsRefresh(rt, true);
+}
+
+/** Takes in what other programs did to the open files. A tab with edits of its own keeps them, and asks when it is saved. */
+export async function syncTabsWithDisk(): Promise<void> {
+  for (const rt of [...tabRuntimes.values()]) {
+    const filePath = rt.path();
+    if (!filePath || rt.dirty() || rt.saving) continue;
+    const stamp = await readDiskStamp(filePath);
+    if (!stamp || sameStamp(stamp, rt.diskStamp) || rt.dirty() || rt.saving) continue;
+    await reloadTab(rt);
+  }
+}
+
+/* ── Initialization (parallel Storage reads for faster cold boot) ── */
+
+interface StoredPreferences {
+  theme: string | null;
+  autosave: string | null;
+  recent: string | null;
+  vault: string | null;
+  sidebarWidth: string | null;
+}
+
+async function readPreferences(): Promise<StoredPreferences> {
+  const read = (key: string) => Storage.getItem(key).catch(() => null);
+  const [theme, autosave, recent, vault, storedWidth] = await Promise.all([
+    read(STORAGE_THEME_KEY),
+    read(STORAGE_AUTOSAVE_KEY),
+    read(STORAGE_RECENT_KEY),
+    read(STORAGE_VAULT_KEY),
+    read(STORAGE_SIDEBAR_WIDTH_KEY),
+  ]);
+  return { theme, autosave, recent, vault, sidebarWidth: storedWidth };
+}
+
+function applyPreferences(stored: StoredPreferences): void {
+  batch(() => {
+    const { theme } = stored;
+    if (theme === "light" || theme === "dark" || theme === "system") {
+      _themePreference.set(theme);
+      setColorScheme(theme);
     }
-    if (savedAuto === "false") _autosaveEnabled.set(false);
-    if (savedRecent) {
+    if (stored.autosave === "false") _autosaveEnabled.set(false);
+    const width = Number(stored.sidebarWidth);
+    if (width) _sidebarWidth.set(clampSidebarWidth(width));
+    if (stored.recent) {
       try {
-        const parsed = JSON.parse(savedRecent) as RecentFileEntry[];
+        const parsed = JSON.parse(stored.recent) as RecentFileEntry[];
         if (Array.isArray(parsed)) _recentFiles.set(parsed);
       } catch {
         // Ignore malformed cache
       }
     }
   });
+}
 
-  let initialVault: string | null = null;
-  if (storedVault) {
-    try {
-      const st = await fs.stat(storedVault);
-      if (st.isDirectory()) initialVault = storedVault;
-    } catch {
-      // Fall back to sample vault
-    }
+let initialized = false;
+/** Documents wait for the stored preferences before they show: the theme, and the recent files they join. */
+let preferencesReady: Promise<void> = Promise.resolve();
+
+async function isFolder(folderPath: string): Promise<boolean> {
+  try {
+    return (await fs.stat(folderPath)).isDirectory();
+  } catch {
+    return false;
   }
+}
 
-  if (!initialVault) {
-    initialVault = await resolveInitialVaultPath();
+/**
+ * Bootstraps persisted preferences and workspace. Files the app was launched with (`CommaHash.exe <file>`)
+ * load at once, in parallel with the preferences, and show before any folder is scanned.
+ */
+export async function initializeWorkspace(): Promise<void> {
+  if (initialized) return;
+  initialized = true;
+
+  const stored = readPreferences();
+  preferencesReady = stored.then(applyPreferences);
+  await openFilesFromDisk(SystemNative.launchFileArgs());
+  await preferencesReady;
+
+  const { vault } = await stored;
+  const storedVault = vault && (await isFolder(vault)) ? vault : null;
+  const launched = getRuntime(_activeTabId())?.path();
+  if (launched) {
+    // A file opened from the file manager shows beside its neighbors; the user's vault stays their vault.
+    const inVault = storedVault !== null && isInsideFolder(storedVault, launched);
+    await openVaultFolder(inVault ? storedVault : path.dirname(launched), { remember: false });
+    return;
   }
-
-  await openVaultFolder(initialVault, { autoOpenFirst: true });
+  await openVaultFolder(storedVault ?? (await resolveInitialVaultPath()), { autoOpenFirst: true });
 }
 
 /* ── Vault Actions ── */
 
+let vaultRequests = 0;
+
 export async function openVaultFolder(
   folderPath: string,
-  options?: { autoOpenFirst?: boolean },
+  options?: { autoOpenFirst?: boolean; remember?: boolean },
 ): Promise<void> {
+  const request = ++vaultRequests;
   const normalized = path.resolve(folderPath);
   // Delay showing the scanning spinner by 120 ms so fast native Rust scans never flash a throwaway Spinner commit.
-  const spinnerTimer = setTimeout(() => _vaultLoading.set(true), 120);
-  if (_vaultError() !== null) _vaultError.set(null);
+  const spinnerTimer = setTimeout(() => {
+    if (request === vaultRequests) _vaultLoading.set(true);
+  }, 120);
 
   try {
-    const st = await fs.stat(normalized);
-    if (!st.isDirectory()) {
+    if (!(await isFolder(normalized))) {
       throw new Error("The selected path is not a folder.");
     }
     const scan = await scanVaultDirectory(normalized);
+    // Not only at the end: the first note opens after this, and the spinner must not come up over the tree then.
+    clearTimeout(spinnerTimer);
+    if (request !== vaultRequests) return;
 
-    // Pre-load the welcome document before committing so vault tree + first tab land in ONE atomic batch().
-    let initialRt: TabRuntime | null = null;
-    let nextRecent: RecentFileEntry[] | null = null;
-    if (options?.autoOpenFirst && _tabIds().length === 0 && scan.allFiles.length > 0) {
+    batch(() => {
+      _vaultError.set(null);
+      _vaultRoot.set(scan.rootPath);
+      commitVaultScan(scan);
+      _expandedFolders.set(scan.nodes.filter((n) => n.isDirectory).map((n) => n.id));
+      _vaultLoading.set(false);
+      _selectedTreeId.set(treeIdOf(getRuntime(_activeTabId())?.path() ?? null));
+    });
+    if (options?.remember !== false) {
+      void Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath).catch(() => {});
+    }
+
+    if (options?.autoOpenFirst && _tabIds().length === 0 && opening.size === 0) {
       const welcome =
         scan.allFiles.find((f) => f.name.toLowerCase() === "welcome.md") ??
         scan.allFiles.find((f) => f.kind === "markdown") ??
         scan.allFiles[0];
-      if (welcome) {
-        try {
-          initialRt = await loadTabRuntimeFromDisk(welcome.path);
-          tabRuntimes.set(initialRt.id, initialRt);
-          nextRecent = buildNextRecent(initialRt.path()!, initialRt.kind());
-        } catch {
-          initialRt = null;
-        }
-      }
+      if (welcome) await openFileFromDisk(welcome.path);
     }
-
-    clearTimeout(spinnerTimer);
-    batch(() => {
-      _vaultRoot.set(scan.rootPath);
-      _vaultNodes.set(scan.nodes);
-      _vaultNoteIndex.set(scan.noteIndex);
-      _vaultAssetIndex.set(scan.assetIndex);
-      _vaultAllFiles.set(scan.allFiles);
-      _expandedFolders.set(scan.nodes.filter((n) => n.isDirectory).map((n) => n.id));
-      if (_vaultLoading()) _vaultLoading.set(false);
-      if (initialRt) {
-        _tabIds.set([initialRt.id]);
-        _activeTabId.set(initialRt.id);
-        _selectedTreeId.set(initialRt.path());
-        _galleryOpen.set(false);
-        if (nextRecent) _recentFiles.set(nextRecent);
-      }
-      _workspaceReady.set(true);
-    });
-    void Storage.setItem(STORAGE_VAULT_KEY, scan.rootPath).catch(() => {});
-    if (nextRecent) void persistRecent(nextRecent);
   } catch (err) {
-    clearTimeout(spinnerTimer);
+    if (request !== vaultRequests) return;
+    const description = err instanceof Error ? err.message : String(err);
     batch(() => {
-      if (_vaultLoading()) _vaultLoading.set(false);
-      _vaultError.set(err instanceof Error ? err.message : String(err));
-      _workspaceReady.set(true);
+      _vaultLoading.set(false);
+      // The folder that is open stays open when another one cannot be.
+      if (_vaultRoot() === null) _vaultError.set(description);
     });
-    showToast("Could not open folder", {
-      description: err instanceof Error ? err.message : String(err),
-      tone: "danger",
-    });
+    showToast("Could not open folder", { description, tone: "danger" });
+  } finally {
+    clearTimeout(spinnerTimer);
+    _workspaceReady.set(true);
   }
+}
+
+/** What the shown scan found (`VaultScanResult.signature`). */
+let vaultSignature = "";
+
+function commitVaultScan(scan: VaultScanResult): void {
+  vaultSignature = scan.signature;
+  _vaultNodes.set(scan.nodes);
+  _vaultNoteIndex.set(scan.noteIndex);
+  _vaultAssetIndex.set(scan.assetIndex);
+  _vaultAllFiles.set(scan.allFiles);
 }
 
 export async function refreshVault(): Promise<void> {
@@ -792,15 +914,17 @@ export async function refreshVault(): Promise<void> {
   if (!root) return;
   try {
     const scan = await scanVaultDirectory(root);
-    batch(() => {
-      _vaultNodes.set(scan.nodes);
-      _vaultNoteIndex.set(scan.noteIndex);
-      _vaultAssetIndex.set(scan.assetIndex);
-      _vaultAllFiles.set(scan.allFiles);
-    });
+    // Most checks find nothing new: the tree is left alone then.
+    if (_vaultRoot() === root && scan.signature !== vaultSignature) batch(() => commitVaultScan(scan));
   } catch {
     // Non-fatal
   }
+}
+
+/** The tree's own spelling of a path, so its row shows as selected. */
+function treeIdOf(filePath: string | null): string | null {
+  if (filePath === null) return null;
+  return _vaultAllFiles().find((f) => samePath(f.path, filePath))?.path ?? filePath;
 }
 
 export function setExpandedFolders(ids: string[]): void {
@@ -817,50 +941,52 @@ export function setVaultFilter(q: string): void {
 
 /* ── Document Tab Actions ── */
 
-/** Cold-launch documents still being committed; later `openFiles` / second-instance events wait on these instead of opening duplicate tabs. */
-const launchCommits = new Map<string, Promise<void>>();
+/** Documents being read, by file identity: whoever asks for one again meanwhile gets the same tab. */
+const opening = new Map<string, Promise<TabRuntime | null>>();
+let openRequests = 0;
 
-export async function openFileFromDisk(filePath: string): Promise<DocumentTab | null> {
-  const normalized = path.resolve(filePath);
-  const lower = normalized.toLowerCase();
-  const pendingLaunch = launchCommits.get(lower);
-  if (pendingLaunch) await pendingLaunch;
-  const ids = _tabIds();
-  for (let i = 0; i < ids.length; i++) {
-    const rt = tabRuntimes.get(ids[i]);
-    if (rt && rt.path()?.toLowerCase() === lower) {
-      batch(() => {
-        _activeTabId.set(rt.id);
-        _selectedTreeId.set(rt.path());
-        _galleryOpen.set(false);
-      });
-      return snapshotTab(rt);
-    }
+function findTab(matches: (rt: TabRuntime) => boolean): TabRuntime | null {
+  for (const rt of tabRuntimes.values()) {
+    if (matches(rt)) return rt;
   }
+  return null;
+}
 
-  const kind = classifyDocument(normalized) ?? "markdown";
+function addTab(rt: TabRuntime): void {
+  tabRuntimes.set(rt.id, rt);
+  _tabIds.update((list) => [...list, rt.id]);
+}
+
+function activateTab(rt: TabRuntime): void {
+  const currentId = _activeTabId();
+  if (currentId && currentId !== rt.id) flushTabEditorOnly(currentId);
+  batch(() => {
+    _activeTabId.set(rt.id);
+    _selectedTreeId.set(treeIdOf(rt.path()));
+    _galleryOpen.set(false);
+    _workspaceReady.set(true);
+  });
+}
+
+async function loadDocument(filePath: string, identity: string): Promise<TabRuntime | null> {
   try {
-    const rt = await loadTabRuntimeFromDisk(normalized);
-    tabRuntimes.set(rt.id, rt);
-    const nextRecent = buildNextRecent(normalized, kind);
+    const rt = await loadTabRuntimeFromDisk(filePath, identity);
+    await preferencesReady;
     batch(() => {
-      _tabIds.update((list) => [...list, rt.id]);
-      _activeTabId.set(rt.id);
-      _selectedTreeId.set(normalized);
-      _galleryOpen.set(false);
-      _recentFiles.set(nextRecent);
+      addTab(rt);
+      recordRecentFile(filePath, rt.kind());
     });
-    void persistRecent(nextRecent);
-    if (kind !== "csv" && rt.viewMode() === "reading") {
+    if (rt.viewMode() === "reading") {
       showToast("Opened large note in fast Reading View", {
         description: "Switch to Live or Source anytime from the top bar.",
         tone: "info",
         timeout: 2600,
       });
     }
-    return snapshotTab(rt);
+    return rt;
   } catch (err) {
-    showToast("Could not open file", {
+    if (!(await fs.exists(filePath))) forgetRecentFile(filePath);
+    showToast(`Could not open “${getFileName(filePath)}”`, {
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
     });
@@ -868,165 +994,266 @@ export async function openFileFromDisk(filePath: string): Promise<DocumentTab | 
   }
 }
 
-/** Opens files chosen through NSH's native Picker.pickFiles dialog. */
-export async function pickAndOpenFiles(): Promise<void> {
+/** The tab of a file: the one that is open, or a new one. A file is never open twice. */
+async function openDocument(filePath: string): Promise<TabRuntime | null> {
+  const resolved = path.resolve(filePath);
+  const shown = findTab((rt) => samePath(rt.path(), resolved));
+  if (shown) return shown;
+
+  const identity = await fileIdentity(resolved);
+  const open = findTab((rt) => rt.identity === identity);
+  if (open) return open;
+  const pending = opening.get(identity);
+  if (pending) return pending;
+
+  const loading = loadDocument(resolved, identity);
+  opening.set(identity, loading);
   try {
-    const picked = await Picker.pickFiles({
-      multiple: true,
-      filters: [
-        { name: "Documents & Tables", extensions: ["md", "mdx", "markdown", "csv", "tsv", "txt"] },
-        { name: "Markdown", extensions: ["md", "mdx", "markdown"] },
-        { name: "CSV / TSV", extensions: ["csv", "tsv"] },
-      ],
-    });
-    if (picked.length === 0) return;
-    for (const item of picked) {
-      if (item.status !== "read" || !item.file) {
-        showToast("File too large to open", { description: item.name, tone: "warning" });
-        continue;
-      }
-      const text = await item.file.text();
-      const kind = classifyDocument(item.name) ?? "markdown";
-      const id = `picked-${Date.now()}-${item.name}`;
-      const rt = createTabRuntime({
-        id,
-        path: null,
-        title: item.name,
-        kind,
-        content: text,
-        savedContent: text,
-        viewMode: kind === "csv" ? "table" : "live",
-        lastSavedAt: null,
-      });
-      tabRuntimes.set(rt.id, rt);
-      batch(() => {
-        _tabIds.update((list) => [...list, rt.id]);
-        _activeTabId.set(rt.id);
-        _galleryOpen.set(false);
-      });
-    }
+    return await loading;
+  } finally {
+    opening.delete(identity);
+  }
+}
+
+/** Opens files, each in one tab, and shows the last. A later request to open something keeps the focus. */
+export async function openFilesFromDisk(filePaths: string[]): Promise<DocumentTab | null> {
+  if (filePaths.length === 0) return null;
+  const request = ++openRequests;
+  let last: TabRuntime | null = null;
+  for (const filePath of filePaths) {
+    last = (await openDocument(filePath)) ?? last;
+  }
+  if (!last || !tabRuntimes.has(last.id)) return null;
+  if (request === openRequests || _activeTabId() === null) activateTab(last);
+  return snapshotTab(last);
+}
+
+export async function openFileFromDisk(filePath: string): Promise<DocumentTab | null> {
+  return openFilesFromDisk([filePath]);
+}
+
+let pickingFiles = false;
+
+/** Asks for files to open, starting in the folder of the document at hand. */
+export async function pickAndOpenFiles(): Promise<void> {
+  if (pickingFiles) return;
+  pickingFiles = true;
+  try {
+    const active = getRuntime(_activeTabId())?.path();
+    const start = active ? path.dirname(active) : _vaultRoot() ?? safeHomeDir();
+    const picked = await pickNativeFiles(start);
+    if (picked) await openFilesFromDisk(picked);
+    else await openPickedCopies();
   } catch (err) {
     showToast("File picker unavailable", {
       description: err instanceof Error ? err.message : String(err),
       tone: "warning",
     });
+  } finally {
+    pickingFiles = false;
   }
 }
 
-/** Creates a new file inside the active vault (or an untitled tab if no vault is open). */
+/** Where the system has no dialog that tells paths: the picked files open as new documents. */
+async function openPickedCopies(): Promise<void> {
+  const picked = await Picker.pickFiles({
+    multiple: true,
+    filters: [
+      { name: "Documents & Tables", extensions: ["md", "mdx", "markdown", "csv", "tsv", "txt"] },
+      { name: "Markdown", extensions: ["md", "mdx", "markdown"] },
+      { name: "CSV / TSV", extensions: ["csv", "tsv"] },
+    ],
+  });
+  for (const item of picked) {
+    if (item.status !== "read" || !item.file) {
+      showToast("File too large to open", { description: item.name, tone: "warning" });
+      continue;
+    }
+    openNewTab(item.name, classifyDocument(item.name) ?? "markdown", await item.file.text());
+  }
+}
+
+/** Opens a document that has no file yet. It counts as changed once the user edits it. */
+function openNewTab(title: string, kind: DocumentKind, content: string): DocumentTab {
+  const rt = createTabRuntime({
+    path: null,
+    identity: null,
+    title,
+    kind,
+    content,
+    savedContent: content,
+    viewMode: defaultViewMode(kind),
+    lastSavedAt: null,
+  });
+  openRequests++;
+  batch(() => {
+    addTab(rt);
+    activateTab(rt);
+  });
+  return snapshotTab(rt);
+}
+
+const EXTENSION_OF_KIND: Record<DocumentKind, string> = { markdown: ".md", mdx: ".mdx", csv: ".csv" };
+
+function newDocumentContent(kind: DocumentKind, title: string): string {
+  if (kind === "csv") return "Name,Category,Value,Status\nItem A,Core,120,Active\nItem B,Growth,85,Planned\n";
+  const now = new Date();
+  const two = (n: number) => String(n).padStart(2, "0");
+  const yaml = serializeFrontmatter([
+    { key: "title", value: title },
+    { key: "date", value: `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}` },
+    { key: "tags", value: ["note"] },
+  ]);
+  return `---\n${yaml}\n---\n\n# ${title}\n\n`;
+}
+
+/** The first of `name`, `name 2`, … that `folder` has no file of. */
+async function freeFilePath(folder: string, name: string): Promise<string> {
+  const { name: base, ext } = path.parse(name);
+  let candidate = path.join(folder, name);
+  for (let n = 2; await fs.exists(candidate); n++) {
+    candidate = path.join(folder, `${base} ${n}${ext}`);
+  }
+  return candidate;
+}
+
+/** Creates a file in the vault (folders in its name included), or an untitled tab without a name or a vault. */
 export async function createNewDocument(
   fileName?: string,
   kindOverride?: DocumentKind,
 ): Promise<DocumentTab | null> {
   const root = _vaultRoot();
-  const kind: DocumentKind =
-    kindOverride ?? (fileName ? classifyDocument(fileName) ?? "markdown" : "markdown");
+  const parts = (fileName ?? "")
+    .split(/[\\/]/)
+    .map(sanitizeFileName)
+    .filter((part) => part !== "" && part !== "." && part !== "..");
+  const typedName = parts.pop();
+  // An extension the user typed says what the document is; "Version 1.2" has none.
+  const typedKind = typedName ? classifyDocument(typedName) : null;
+  const kind = typedKind ?? kindOverride ?? "markdown";
+  const extension = EXTENSION_OF_KIND[kind];
 
-  const defaultContent =
-    kind === "csv"
-      ? "Name,Category,Value,Status\nItem A,Core,120,Active\nItem B,Growth,85,Planned\n"
-      : `---\ntitle: ${fileName ? fileName.replace(/\.[^.]+$/, "") : "Untitled Note"}\ndate: ${new Date().toISOString().slice(0, 10)}\ntags:\n  - note\n---\n\n# ${fileName ? fileName.replace(/\.[^.]+$/, "") : "Untitled Note"}\n\n`;
-
-  if (root && fileName && fileName.trim()) {
-    const clean = sanitizeFileName(fileName.trim());
-    const hasExt = /\.[a-z0-9]+$/i.test(clean);
-    const finalName = hasExt ? clean : `${clean}.${kind === "csv" ? "csv" : kind === "mdx" ? "mdx" : "md"}`;
-    const targetPath = path.join(root, finalName);
-    try {
-      if (await fs.exists(targetPath)) {
-        return await openFileFromDisk(targetPath);
-      }
-      await fs.writeFile(targetPath, defaultContent);
-      await refreshVault();
-      return await openFileFromDisk(targetPath);
-    } catch (err) {
-      showToast("Could not create file", {
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-      return null;
+  if (!typedName || !root) {
+    if (typedName) {
+      return openNewTab(typedKind ? typedName : typedName + extension, kind, newDocumentContent(kind, typedName));
     }
+    let n = 1;
+    let title = "";
+    do {
+      title = `Untitled-${n++}${extension}`;
+    } while (findTab((rt) => rt.title() === title) || (root && (await fs.exists(path.join(root, title)))));
+    return openNewTab(title, kind, newDocumentContent(kind, "Untitled Note"));
   }
 
-  const num = ++untitledCounter;
-  const ext = kind === "csv" ? "csv" : kind === "mdx" ? "mdx" : "md";
-  const title = `Untitled-${num}.${ext}`;
-  const rt = createTabRuntime({
-    id: `untitled-${num}`,
-    path: root ? path.join(root, title) : null,
-    title,
-    kind,
-    content: defaultContent,
-    savedContent: "",
-    viewMode: kind === "csv" ? "table" : "live",
-    lastSavedAt: null,
-  });
-  tabRuntimes.set(rt.id, rt);
-  batch(() => {
-    _tabIds.update((list) => [...list, rt.id]);
-    _activeTabId.set(rt.id);
-    _galleryOpen.set(false);
-  });
-  return snapshotTab(rt);
+  const finalName = typedKind ? typedName : typedName + extension;
+  const targetPath = path.join(root, ...parts, finalName);
+  try {
+    if (await fs.exists(targetPath)) {
+      showToast(`“${finalName}” already exists`, { description: "Opened the existing document.", timeout: 2400 });
+      return await openFileFromDisk(targetPath);
+    }
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    await fs.writeFile(targetPath, newDocumentContent(kind, path.parse(finalName).name));
+    await refreshVault();
+    return await openFileFromDisk(targetPath);
+  } catch (err) {
+    showToast("Could not create file", {
+      description: err instanceof Error ? err.message : String(err),
+      tone: "danger",
+    });
+    return null;
+  }
 }
 
 export function selectTab(tabId: string): void {
-  const curId = _activeTabId();
-  if (curId && curId !== tabId) {
-    const cur = getRuntime(curId);
-    if (cur?.flushEditor) cur.flushEditor();
-  }
-  const found = getRuntime(tabId);
-  if (!found) return;
-  batch(() => {
-    _activeTabId.set(tabId);
-    _selectedTreeId.set(found.path());
-    _galleryOpen.set(false);
-  });
+  const rt = getRuntime(tabId);
+  if (rt) activateTab(rt);
 }
 
-export async function closeTab(tabId: string, force = false): Promise<void> {
-  const ids = _tabIds();
-  const idx = ids.indexOf(tabId);
-  if (idx < 0) return;
-  const rt = tabRuntimes.get(tabId);
-  if (!rt) return;
+/** Whether the tab can go: its edits are saved, or the user gave them up. */
+async function settleEdits(rt: TabRuntime): Promise<boolean> {
+  flushTabEditorOnly(rt.id);
+  if (rt.saving) await rt.saving;
+  if (!rt.dirty()) return true;
+  if (savesItself(rt) && (await saveTab(rt.id, { quiet: true }))) return true;
+  if (!tabRuntimes.has(rt.id) || !rt.dirty()) return true;
 
-  if (rt.flushEditor) rt.flushEditor();
+  const answer = await chooseAction({
+    title: `Save changes to “${rt.title()}”?`,
+    description: "Your edits are lost if you don't save them.",
+    actions: [
+      { id: "save", label: "Save" },
+      { id: "discard", label: "Don't save", role: "destructive" },
+      { id: "cancel", label: "Cancel", role: "cancel" },
+    ],
+  });
+  if (answer === "save") return saveTab(rt.id, { quiet: true });
+  return answer === "discard";
+}
 
-  if (!force && rt.dirty()) {
-    const discard = await confirmAction({
-      title: `Close “${rt.title()}” without saving?`,
-      description: "Your unsaved edits to this document will be lost.",
-      confirmLabel: "Discard changes",
-      destructive: true,
+/** Closes a tab, saving its edits or asking about them first. Resolves with whether it closed. */
+export async function closeTab(tabId: string, force = false): Promise<boolean> {
+  const rt = getRuntime(tabId);
+  if (!rt) return true;
+  if (!force) {
+    // Pressing Close again while the question shows does not ask twice.
+    rt.closing ??= settleEdits(rt).finally(() => {
+      rt.closing = null;
     });
-    if (!discard) return;
+    if (!(await rt.closing)) return false;
   }
+  if (tabRuntimes.has(tabId)) removeTab(rt);
+  return true;
+}
 
-  const timer = autosaveTimers.get(tabId);
-  if (timer) {
-    clearTimeout(timer);
-    autosaveTimers.delete(tabId);
+/** Closes tabs one after another, until the user keeps one. */
+export async function closeTabs(ids: string[]): Promise<boolean> {
+  for (const id of ids) {
+    if (!(await closeTab(id))) return false;
   }
+  return true;
+}
+
+function removeTab(rt: TabRuntime): void {
+  cancelAutosave(rt.id);
   if (rt.statsTimer) {
     clearTimeout(rt.statsTimer);
     rt.statsTimer = null;
   }
+  const ids = _tabIds();
+  const index = ids.indexOf(rt.id);
+  const next = ids.filter((id) => id !== rt.id);
+  tabRuntimes.delete(rt.id);
+  batch(() => {
+    if (_activeTabId() === rt.id) {
+      const neighbor = getRuntime(next[Math.min(index, next.length - 1)]);
+      _activeTabId.set(neighbor?.id ?? null);
+      _selectedTreeId.set(treeIdOf(neighbor?.path() ?? null));
+    }
+    _tabIds.set(next);
+  });
   disposeCsvSheet(rt);
   disposeMarkdownDoc(rt);
+}
 
-  tabRuntimes.delete(tabId);
-  const next = ids.filter((id) => id !== tabId);
-  batch(() => {
-    _tabIds.set(next);
-    if (_activeTabId() === tabId) {
-      const fallbackId = next[Math.min(idx, next.length - 1)] ?? null;
-      const fallbackRt = getRuntime(fallbackId);
-      _activeTabId.set(fallbackId);
-      _selectedTreeId.set(fallbackRt?.path() ?? null);
+let leaving: Promise<boolean> | null = null;
+
+/** Whether the app can close: every edit is saved, or the user gave it up. */
+export function settleAllEdits(): Promise<boolean> {
+  leaving ??= (async () => {
+    for (const id of _tabIds()) {
+      const rt = getRuntime(id);
+      if (!rt) continue;
+      flushTabEditorOnly(id);
+      if (!rt.dirty() && !rt.saving) continue;
+      if (!savesItself(rt)) activateTab(rt);
+      if (!(await settleEdits(rt))) return false;
     }
+    return true;
+  })().finally(() => {
+    leaving = null;
   });
+  return leaving;
 }
 
 export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
@@ -1041,9 +1268,22 @@ export function setTabViewMode(tabId: string, mode: DocumentViewMode): void {
     flushTabEditorOnly(tabId);
   }
   batch(() => {
+    rt.previousMode = rt.viewMode();
     rt.viewMode.set(mode);
     rt.externalRevision.update((r) => r + 1);
   });
+}
+
+/** Goes to a view, or back from it to the one before. */
+export function toggleTabViewMode(tabId: string, mode: "source" | "a4"): void {
+  const rt = getRuntime(tabId);
+  if (!rt) return;
+  if (rt.viewMode() !== mode) {
+    setTabViewMode(tabId, mode);
+    return;
+  }
+  const back = rt.previousMode;
+  setTabViewMode(tabId, back && back !== mode ? back : defaultViewMode(rt.kind()));
 }
 
 /** Updates a tab's text content, pushes a compact delta undo patch, and schedules debounced autosave. */
@@ -1058,9 +1298,14 @@ export function updateTabContent(
     flushTabContent(tabId);
   }
   const prev = rt.content();
-  if (prev === nextContent && !rt.csvSerializationPending) return;
-
   const isDirty = nextContent !== rt.savedContent();
+  if (prev === nextContent && !rt.csvSerializationPending) {
+    // An editor marks the tab before it knows whether the text changed at all.
+    if (rt.dirty() !== isDirty) rt.dirty.set(isDirty);
+    return;
+  }
+
+  rt.revision++;
   batch(() => {
     if (options?.recordUndo !== false) {
       pushUndoEntry(rt, { kind: "text", patch: computeTextPatch(prev, nextContent) });
@@ -1090,6 +1335,7 @@ export function toggleMarkdownTabTask(tabId: string, globalIndex: number, checke
   if (!rt || rt.kind() === "csv") return;
   if (!rt.mdContentMaterialized && rt.mdDoc) {
     if (!rt.mdDoc.toggleTask(globalIndex, checked)) return;
+    rt.revision++;
     batch(() => {
       rt.mdVersion.update((v) => v + 1);
       if (!rt.dirty()) rt.dirty.set(true);
@@ -1104,228 +1350,281 @@ export function toggleMarkdownTabTask(tabId: string, globalIndex: number, checke
 
 /* ── Direct In-Memory Native Rust CSV Mutations (Zero Full-File Serialize/Re-Parse!) ── */
 
+function commitCsvEdit(rt: TabRuntime, entries: UndoEntry[]): void {
+  if (entries.length === 0) return;
+  rt.revision++;
+  batch(() => {
+    for (const entry of entries) pushUndoEntry(rt, entry);
+    rt.csvSerializationPending = true;
+    rt.csvVersion.update((v) => v + 1);
+    if (!rt.dirty()) rt.dirty.set(true);
+  });
+  scheduleAutosave(rt.id);
+}
+
 export function updateCsvTabCell(tabId: string, sourceRow: number, sourceCol: number, nextVal: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const sheet = tabCsvSheet(tabId);
-  const prevVal = sheet.updateCell(sourceRow, sourceCol, nextVal);
-  if (prevVal === null) return;
-
-  batch(() => {
-    pushUndoEntry(rt, { kind: "csv-cell", row: sourceRow, col: sourceCol, prev: prevVal, next: nextVal });
-    rt.csvSerializationPending = true;
-    rt.csvVersion.update((v) => v + 1);
-    if (!rt.dirty()) rt.dirty.set(true);
-  });
-  scheduleAutosave(tabId);
+  const prev = tabCsvSheet(tabId).updateCell(sourceRow, sourceCol, nextVal);
+  if (prev === null) return;
+  commitCsvEdit(rt, [{ kind: "csv-cell", row: sourceRow, col: sourceCol, prev, next: nextVal }]);
 }
 
-export function appendCsvTabRow(tabId: string): void {
+export interface CsvCellEdit {
+  row: number;
+  col: number;
+  value: string;
+}
+
+/** Changes many cells as one edit, which one undo takes back. Rows past the end are added. Gives back how many changed. */
+export function updateCsvTabCells(tabId: string, edits: CsvCellEdit[]): number {
   const rt = getRuntime(tabId);
-  if (!rt) return;
+  if (!rt || edits.length === 0) return 0;
+  const sheet = tabCsvSheet(tabId);
+  const entries: UndoEntry[] = [];
+  const lastRow = edits.reduce((last, edit) => Math.max(last, edit.row), 0);
+  while (sheet.rowCount <= lastRow) {
+    const rowIndex = sheet.appendEmptyRow();
+    entries.push({ kind: "csv-add-row", rowIndex, row: new Array<string>(sheet.colCount).fill("") });
+  }
+  let changed = 0;
+  for (const { row, col, value } of edits) {
+    if (sheet.cellValue(row, col) === value) continue;
+    const prev = sheet.updateCell(row, col, value);
+    if (prev === null) continue;
+    entries.push({ kind: "csv-cell", row, col, prev, next: value });
+    changed++;
+  }
+  if (entries.length > 1) commitCsvEdit(rt, [{ kind: "group", entries }]);
+  else commitCsvEdit(rt, entries);
+  return changed;
+}
+
+export function appendCsvTabRow(tabId: string): number {
+  const rt = getRuntime(tabId);
+  if (!rt) return -1;
   const sheet = tabCsvSheet(tabId);
   const rowIndex = sheet.appendEmptyRow();
-  const emptyRow = new Array<string>(sheet.colCount).fill("");
-
-  batch(() => {
-    pushUndoEntry(rt, { kind: "csv-add-row", rowIndex, row: emptyRow });
-    rt.csvSerializationPending = true;
-    rt.csvVersion.update((v) => v + 1);
-    if (!rt.dirty()) rt.dirty.set(true);
-  });
-  scheduleAutosave(tabId);
+  const row = new Array<string>(sheet.colCount).fill("");
+  commitCsvEdit(rt, [{ kind: "csv-add-row", rowIndex, row }]);
+  return rowIndex;
 }
 
 export function deleteCsvTabRow(tabId: string, sourceRow: number): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
   const sheet = tabCsvSheet(tabId);
-  const removed = sheet.deleteRow(sourceRow);
-  if (!removed) return;
-
-  batch(() => {
-    pushUndoEntry(rt, { kind: "csv-del-row", rowIndex: sourceRow, row: removed });
-    rt.csvSerializationPending = true;
-    rt.csvVersion.update((v) => v + 1);
-    if (!rt.dirty()) rt.dirty.set(true);
-  });
-  scheduleAutosave(tabId);
+  const blankAbove = sheet.blankLinesAbove(sourceRow);
+  const row = sheet.deleteRow(sourceRow);
+  if (row) commitCsvEdit(rt, [{ kind: "csv-del-row", rowIndex: sourceRow, row, blankAbove }]);
 }
 
 export function appendCsvTabColumn(tabId: string, title: string): void {
   const rt = getRuntime(tabId);
   if (!rt) return;
-  const sheet = tabCsvSheet(tabId);
-  const colIndex = sheet.appendColumn(title);
+  const colIndex = tabCsvSheet(tabId).appendColumn(title);
+  commitCsvEdit(rt, [{ kind: "csv-add-col", colIndex, header: title }]);
+}
 
+/** Takes an edit back or makes it again. False when the text is no longer the one it was made in. */
+function replayEntry(rt: TabRuntime, entry: UndoEntry, direction: "undo" | "redo"): boolean {
+  const undoing = direction === "undo";
+  if (entry.kind === "group") {
+    const entries = undoing ? [...entry.entries].reverse() : entry.entries;
+    return entries.every((inner) => replayEntry(rt, inner, direction));
+  }
+  if (entry.kind === "text") {
+    const next = applyTextPatch(flushTabContent(rt.id), entry.patch, direction);
+    if (next === null) return false;
+    rt.content.set(next);
+    rt.dirty.set(next !== rt.savedContent());
+    rt.externalRevision.update((r) => r + 1);
+    if (rt.kind() === "csv") {
+      disposeCsvSheet(rt);
+      rt.csvVersion.update((v) => v + 1);
+    } else if (rt.mdDoc?.setSource(next)) {
+      rt.mdVersion.update((v) => v + 1);
+    }
+    scheduleStatsRefresh(rt, true);
+    return true;
+  }
+  const sheet = tabCsvSheet(rt.id);
+  if (entry.kind === "csv-cell") {
+    sheet.updateCell(entry.row, entry.col, undoing ? entry.prev : entry.next);
+  } else if (entry.kind === "csv-add-col") {
+    if (undoing) sheet.popColumn();
+    else sheet.appendColumn(entry.header);
+  } else if ((entry.kind === "csv-add-row") === undoing) {
+    sheet.deleteRow(entry.rowIndex);
+  } else {
+    sheet.insertRow(entry.rowIndex, entry.row, entry.kind === "csv-del-row" ? entry.blankAbove : 0);
+  }
+  rt.csvSerializationPending = true;
+  rt.csvVersion.update((v) => v + 1);
+  rt.dirty.set(true);
+  return true;
+}
+
+function replayLastEdit(tabId: string, direction: "undo" | "redo"): boolean {
+  const rt = getRuntime(tabId);
+  if (!rt) return false;
+  flushTabEditorOnly(tabId);
+  const undoing = direction === "undo";
+  const entry = (undoing ? rt.undoEntries : rt.redoEntries).pop();
+  if (!entry) return false;
+
+  rt.revision++;
+  let replayed = false;
   batch(() => {
-    pushUndoEntry(rt, { kind: "csv-add-col", colIndex, header: title });
-    rt.csvSerializationPending = true;
-    rt.csvVersion.update((v) => v + 1);
-    if (!rt.dirty()) rt.dirty.set(true);
+    replayed = replayEntry(rt, entry, direction);
+    if (!replayed) {
+      clearUndo(rt);
+      return;
+    }
+    (undoing ? rt.redoEntries : rt.undoEntries).push(entry);
+    rt.undoChars += undoing ? -undoCost(entry) : undoCost(entry);
+    rt.undoDepth.set(rt.undoEntries.length);
+    rt.redoDepth.set(rt.redoEntries.length);
   });
   scheduleAutosave(tabId);
+  return replayed;
 }
 
 export function undoTabEdit(tabId: string): boolean {
-  const rt = getRuntime(tabId);
-  if (!rt || rt.undoEntries.length === 0) return false;
-  const entry = rt.undoEntries.pop()!;
-  rt.redoEntries.push(entry);
-
-  batch(() => {
-    if (entry.kind === "text") {
-      const restored = applyTextPatchUndo(rt.content(), entry.patch);
-      rt.content.set(restored);
-      rt.dirty.set(restored !== rt.savedContent());
-      rt.externalRevision.update((r) => r + 1);
-      if (rt.kind() === "csv") {
-        disposeCsvSheet(rt);
-        rt.csvSerializationPending = false;
-        rt.csvVersion.update((v) => v + 1);
-      } else if (rt.mdDoc && rt.mdDoc.setSource(restored)) {
-        rt.mdVersion.update((v) => v + 1);
-      }
-      scheduleStatsRefresh(rt, true);
-    } else {
-      const sheet = tabCsvSheet(tabId);
-      if (entry.kind === "csv-cell") {
-        sheet.updateCell(entry.row, entry.col, entry.prev);
-      } else if (entry.kind === "csv-add-row") {
-        sheet.deleteRow(entry.rowIndex);
-      } else if (entry.kind === "csv-del-row") {
-        sheet.insertRow(entry.rowIndex, entry.row);
-      } else if (entry.kind === "csv-add-col") {
-        sheet.popColumn();
-      }
-      rt.csvSerializationPending = true;
-      rt.csvVersion.update((v) => v + 1);
-      rt.dirty.set(true);
-    }
-    rt.undoDepth.set(rt.undoEntries.length);
-    rt.redoDepth.set(rt.redoEntries.length);
-  });
-  return true;
+  return replayLastEdit(tabId, "undo");
 }
 
 export function redoTabEdit(tabId: string): boolean {
-  const rt = getRuntime(tabId);
-  if (!rt || rt.redoEntries.length === 0) return false;
-  const entry = rt.redoEntries.pop()!;
-  rt.undoEntries.push(entry);
-
-  batch(() => {
-    if (entry.kind === "text") {
-      const next = applyTextPatchRedo(rt.content(), entry.patch);
-      rt.content.set(next);
-      rt.dirty.set(next !== rt.savedContent());
-      rt.externalRevision.update((r) => r + 1);
-      if (rt.kind() === "csv") {
-        disposeCsvSheet(rt);
-        rt.csvSerializationPending = false;
-        rt.csvVersion.update((v) => v + 1);
-      } else if (rt.mdDoc && rt.mdDoc.setSource(next)) {
-        rt.mdVersion.update((v) => v + 1);
-      }
-      scheduleStatsRefresh(rt, true);
-    } else {
-      const sheet = tabCsvSheet(tabId);
-      if (entry.kind === "csv-cell") {
-        sheet.updateCell(entry.row, entry.col, entry.next);
-      } else if (entry.kind === "csv-add-row") {
-        sheet.insertRow(entry.rowIndex, entry.row);
-      } else if (entry.kind === "csv-del-row") {
-        sheet.deleteRow(entry.rowIndex);
-      } else if (entry.kind === "csv-add-col") {
-        sheet.appendColumn(entry.header);
-      }
-      rt.csvSerializationPending = true;
-      rt.csvVersion.update((v) => v + 1);
-      rt.dirty.set(true);
-    }
-    rt.undoDepth.set(rt.undoEntries.length);
-    rt.redoDepth.set(rt.redoEntries.length);
-  });
-  return true;
+  return replayLastEdit(tabId, "redo");
 }
 
-export async function saveTab(tabId: string, options?: { quiet?: boolean }): Promise<boolean> {
+/* ── Saving ── */
+
+interface SaveOptions {
+  /** No message when it worked. */
+  quiet?: boolean;
+  /** Autosave: quiet, and it leaves alone what the user was asked about before. */
+  background?: boolean;
+}
+
+/** Saves a tab. Saves of one tab follow each other: edits made during one are written by the next. */
+export function saveTab(tabId: string, options: SaveOptions = {}): Promise<boolean> {
   const rt = getRuntime(tabId);
-  if (!rt) return false;
+  if (!rt) return Promise.resolve(false);
+  if (rt.saving) {
+    return rt.saving.then((ok) => (ok && tabRuntimes.has(tabId) ? saveTab(tabId, options) : ok));
+  }
+  rt.saving = writeTab(rt, options).finally(() => {
+    rt.saving = null;
+  });
+  return rt.saving;
+}
 
-  flushTabEditorOnly(tabId);
-  let targetPath = rt.path();
-  const wasNew = targetPath === null;
+/** Where a document without a file is saved: in the vault, else where the user says. */
+async function chooseNewFilePath(rt: TabRuntime): Promise<string | null> {
+  const name = sanitizeFileName(rt.title());
+  const root = _vaultRoot();
+  if (root) return freeFilePath(root, name);
+  const picked = await pickNativeSaveFile(name, path.extname(name).slice(1), safeHomeDir());
+  return picked === undefined ? freeFilePath(safeHomeDir(), name) : picked;
+}
 
-  if (!targetPath) {
-    const root = _vaultRoot() ?? safeHomeDir();
-    targetPath = path.join(root, sanitizeFileName(rt.title()));
+/** Asks before a save would undo what another program wrote to the file meanwhile. */
+async function mayReplaceFile(rt: TabRuntime, filePath: string, background: boolean): Promise<boolean> {
+  const stamp = await readDiskStamp(filePath);
+  if (!stamp || !rt.diskStamp || sameStamp(stamp, rt.diskStamp)) return true;
+  if (background && sameStamp(stamp, rt.heldStamp)) return false;
+  if (rt.kind() !== "csv" && rt.mdContentMaterialized) {
+    // Backup and sync programs touch files without changing them.
+    const onDisk = await MarkdownDoc.fromFileAsync(filePath).catch(() => null);
+    const same = onDisk?.source() === rt.savedContent();
+    onDisk?.dispose();
+    if (same) return true;
   }
 
-  _saveStatus.set("saving");
+  const answer = await chooseAction({
+    title: `“${rt.title()}” was changed by another program`,
+    description: "The file on disk is newer than the version you started from.",
+    actions: [
+      { id: "replace", label: "Save mine", role: "destructive" },
+      { id: "reload", label: "Load theirs" },
+      { id: "cancel", label: "Cancel", role: "cancel" },
+    ],
+  });
+  if (answer === "replace") return true;
+  if (answer === "reload") await reloadTab(rt);
+  else rt.heldStamp = stamp;
+  return false;
+}
+
+async function writeDocument(rt: TabRuntime, filePath: string): Promise<string | null> {
+  if (rt.kind() === "csv" && rt.csvSheet && (rt.csvSerializationPending || !rt.csvContentMaterialized)) {
+    // Stream directly from Rust CsvSheet arena via BufWriter off-thread (0 JS string, no 8 MiB cap!)
+    await rt.csvSheet.saveToFileAsync(filePath, rt.format);
+    return null;
+  }
+  if (rt.kind() !== "csv" && !rt.mdContentMaterialized && rt.mdDoc) {
+    await rt.mdDoc.saveToFileAsync(filePath, rt.format);
+    return null;
+  }
+  const text = rt.content();
+  await TextNative.saveTextAsync(filePath, text, rt.format);
+  return text;
+}
+
+async function writeTab(rt: TabRuntime, { quiet, background = false }: SaveOptions): Promise<boolean> {
+  flushTabEditorOnly(rt.id);
+  cancelAutosave(rt.id);
+  const currentPath = rt.path();
   try {
-    let savedTextSnapshot: string | null = null;
-    if (rt.kind() === "csv" && rt.csvSheet) {
-      // Stream directly from Rust CsvSheet arena via BufWriter off-thread (0 JS string, no 8 MiB cap!)
-      await rt.csvSheet.saveToFileAsync(targetPath);
-    } else if (rt.kind() !== "csv") {
-      const doc = rt.mdDoc ?? (rt.mdDoc = new MarkdownDoc(rt.content()));
-      if (rt.mdContentMaterialized) {
-        const text = rt.content();
-        doc.setSource(text);
-        savedTextSnapshot = text;
-      }
-      await doc.saveToFileAsync(targetPath);
-    } else {
-      // CSV edited directly in Source mode without an active CsvSheet
-      const text = rt.content();
-      savedTextSnapshot = text;
-      const tmpDoc = new MarkdownDoc(text);
-      try {
-        await tmpDoc.saveToFileAsync(targetPath);
-      } finally {
-        tmpDoc.dispose();
+    if (currentPath && !(await mayReplaceFile(rt, currentPath, background))) return false;
+    const targetPath = currentPath ?? (await chooseNewFilePath(rt));
+    if (!targetPath || !tabRuntimes.has(rt.id)) return false;
+    if (!currentPath) {
+      const target = await fileIdentity(targetPath);
+      if (findTab((tab) => tab !== rt && tab.identity === target)) {
+        throw new Error("That file is open in another tab. Save under another name.");
       }
     }
 
-    const savedAt = Date.now();
-    const renamedId = targetPath !== tabId;
+    _saveStatus.set("saving");
+    const revision = rt.revision;
+    const writtenText = await writeDocument(rt, targetPath);
+    const diskStamp = await readDiskStamp(targetPath);
+    const identity = currentPath ? rt.identity : await fileIdentity(targetPath);
 
+    rt.diskStamp = diskStamp;
+    rt.heldStamp = null;
+    rt.identity = identity;
     batch(() => {
-      rt.path.set(targetPath!);
-      rt.title.set(getFileName(targetPath!));
-      if (rt.kind() === "csv" && rt.csvSheet) {
-        rt.csvSerializationPending = false;
-        rt.csvContentMaterialized = false;
-        rt.dirty.set(false);
-      } else if (savedTextSnapshot !== null) {
-        rt.savedContent.set(savedTextSnapshot);
-        rt.dirty.set(rt.content() !== savedTextSnapshot);
-      } else {
-        rt.dirty.set(false);
-      }
-      rt.lastSavedAt.set(savedAt);
-
-      if (renamedId) {
-        tabRuntimes.delete(tabId);
-        rt.id = targetPath!;
-        tabRuntimes.set(targetPath!, rt);
-        _tabIds.update((list) => list.map((id) => (id === tabId ? targetPath! : id)));
-        if (_activeTabId() === tabId) {
-          _activeTabId.set(targetPath!);
+      rt.path.set(targetPath);
+      rt.title.set(getFileName(targetPath));
+      if (writtenText !== null) rt.savedContent.set(writtenText);
+      if (rt.revision === revision) {
+        // The table goes on in Rust; its text is made again when Source shows it.
+        if (writtenText === null && rt.kind() === "csv") {
+          rt.csvSerializationPending = false;
+          rt.csvContentMaterialized = false;
         }
+        rt.dirty.set(false);
       }
+      rt.lastSavedAt.set(Date.now());
       _saveStatus.set("saved");
+      if (!currentPath) recordRecentFile(targetPath, rt.kind());
     });
+    if (rt.dirty()) scheduleAutosave(rt.id);
 
-    if (wasNew) await refreshVault();
-    if (!options?.quiet) {
+    if (!currentPath) {
+      await refreshVault();
+      if (_activeTabId() === rt.id) _selectedTreeId.set(treeIdOf(targetPath));
+    }
+    if (!quiet && !background) {
       showToast(`Saved ${getFileName(targetPath)}`, { tone: "success", timeout: 2200 });
     }
     return true;
   } catch (err) {
     _saveStatus.set("error");
-    showToast("Could not save document", {
+    showToast(`Could not save “${rt.title()}”`, {
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
     });
@@ -1339,18 +1638,23 @@ export async function saveActiveTab(): Promise<boolean> {
   return saveTab(id);
 }
 
+/** The vault's note of that name or path, with or without its extension. */
+function findNote(target: string): string | null {
+  const index = _vaultNoteIndex();
+  const key = target.replace(/\\/g, "/").replace(/^(\.?\/)+/, "").toLowerCase();
+  for (const ext of ["", ".md", ".mdx", ".csv"]) {
+    const found = index.get(key + ext);
+    if (found) return found;
+  }
+  return null;
+}
+
 /** Resolves an Obsidian `[[Wikilink]]` target inside the vault and opens it (creating if missing). */
 export async function openWikilink(rawTarget: string): Promise<void> {
   const cleanTarget = rawTarget.split("|")[0].split("#")[0].trim();
   if (!cleanTarget) return;
 
-  const index = _vaultNoteIndex();
-  const low = cleanTarget.toLowerCase();
-  const found =
-    index.get(low) ??
-    index.get(`${low}.md`) ??
-    index.get(`${low}.mdx`) ??
-    index.get(`${low}.csv`);
+  const found = findNote(cleanTarget);
 
   if (found) {
     await openFileFromDisk(found);
@@ -1372,69 +1676,129 @@ export async function openWikilink(rawTarget: string): Promise<void> {
   }
 }
 
+/** Opens a note's ordinary link (`[text](../other.md)`): the file it leads to from the note, else a note of that name. */
+export async function openNoteLink(docPath: string | null, href: string): Promise<void> {
+  let target = href.split("#")[0];
+  try {
+    target = decodeURIComponent(target);
+  } catch {
+    // A bare `%` in a file name
+  }
+  if (!target) return;
+  const filePath = /^file:/i.test(href)
+    ? fileUriToPath(href.split("#")[0])
+    : path.resolve(docPath ? path.dirname(docPath) : _vaultRoot() ?? ".", target);
+  for (const candidate of [filePath, `${filePath}.md`]) {
+    if (!isSupportedDocument(candidate) || !(await fs.exists(candidate))) continue;
+    await openFileFromDisk(candidate);
+    return;
+  }
+  if (await fs.exists(filePath)) {
+    await revealFile(filePath);
+    return;
+  }
+  const note = findNote(target);
+  if (note) {
+    await openFileFromDisk(note);
+    return;
+  }
+  showToast("The linked file does not exist", { description: target, tone: "warning" });
+}
+
 export async function renameVaultFile(oldPath: string, newBaseName: string): Promise<boolean> {
-  const clean = sanitizeFileName(newBaseName.trim());
-  if (!clean) return false;
-  const dir = path.dirname(oldPath);
-  const targetPath = path.join(dir, clean);
+  const typed = sanitizeFileName(newBaseName);
+  if (!typed) return false;
+  // A name without a document's extension keeps the one the file has.
+  const name = classifyDocument(typed) ? typed : typed + path.extname(oldPath);
+  const targetPath = path.join(path.dirname(oldPath), name);
   if (targetPath === oldPath) return true;
 
+  const identity = await fileIdentity(oldPath);
+  const rt = findTab((tab) => tab.identity === identity);
   try {
+    // Only the letter case may differ: that is the same file, not one in the way.
+    if ((await fs.exists(targetPath)) && (await fileIdentity(targetPath)) !== identity) {
+      throw new Error(`This folder already has a file named “${name}”.`);
+    }
+    if (rt) {
+      flushTabEditorOnly(rt.id);
+      cancelAutosave(rt.id);
+      if (rt.saving) await rt.saving;
+    }
     await fs.rename(oldPath, targetPath);
-    const kind = classifyDocument(targetPath) ?? "markdown";
-    const lowerOld = oldPath.toLowerCase();
-
-    batch(() => {
-      for (const [key, rt] of tabRuntimes.entries()) {
-        if (rt.path()?.toLowerCase() === lowerOld) {
-          tabRuntimes.delete(key);
-          rt.id = targetPath;
-          rt.path.set(targetPath);
-          rt.title.set(clean);
-          rt.kind.set(kind);
-          tabRuntimes.set(targetPath, rt);
-          _tabIds.update((list) => list.map((id) => (id === key ? targetPath : id)));
-          if (_activeTabId()?.toLowerCase() === lowerOld || _activeTabId() === key) {
-            _activeTabId.set(targetPath);
-          }
-          break;
-        }
-      }
-    });
-
-    await refreshVault();
-    showToast(`Renamed to ${clean}`, { tone: "success", timeout: 2200 });
-    return true;
   } catch (err) {
+    if (rt?.dirty()) scheduleAutosave(rt.id);
     showToast("Could not rename file", {
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
     });
     return false;
   }
+
+  const kind = classifyDocument(targetPath) ?? "markdown";
+  const newIdentity = await fileIdentity(targetPath);
+  batch(() => {
+    if (rt && tabRuntimes.has(rt.id)) {
+      rt.identity = newIdentity;
+      rt.path.set(targetPath);
+      rt.title.set(name);
+      if ((kind === "csv") !== (rt.kind() === "csv")) changeKind(rt, kind);
+      else rt.kind.set(kind);
+      if (rt.dirty()) scheduleAutosave(rt.id);
+    }
+    if (_recentFiles().some((r) => samePath(r.path, oldPath))) {
+      setRecentFiles(
+        _recentFiles().map((r) => (samePath(r.path, oldPath) ? { ...r, path: targetPath, name, kind } : r)),
+      );
+    }
+  });
+  await refreshVault();
+  if (rt && _activeTabId() === rt.id) _selectedTreeId.set(treeIdOf(targetPath));
+  showToast(`Renamed to ${name}`, { tone: "success", timeout: 2200 });
+  return true;
 }
+
+/** Shows a table as a note or a note as a table: the text stays, the views of the other kind go. */
+function changeKind(rt: TabRuntime, kind: DocumentKind): void {
+  materializeContent(rt);
+  disposeCsvSheet(rt);
+  disposeMarkdownDoc(rt);
+  clearUndo(rt);
+  rt.previousMode = null;
+  rt.docStats.set(null);
+  rt.kind.set(kind);
+  rt.viewMode.set(defaultViewMode(kind));
+  rt.csvVersion.update((v) => v + 1);
+  rt.mdVersion.update((v) => v + 1);
+  rt.externalRevision.update((r) => r + 1);
+}
+
+/** What the system calls the place deleted files go to. */
+const TRASH_NAME = platform.os === "windows" ? "Recycle Bin" : "Trash";
 
 export async function deleteVaultFile(targetPath: string): Promise<boolean> {
   const name = getFileName(targetPath);
   const confirmed = await confirmAction({
     title: `Delete “${name}”?`,
-    description: "This removes the file from disk and cannot be undone.",
+    description: `The file moves to the ${TRASH_NAME}, where you can restore it.`,
     confirmLabel: "Delete",
     destructive: true,
   });
   if (!confirmed) return false;
 
   try {
-    await fs.unlink(targetPath);
-    const lower = targetPath.toLowerCase();
-    for (const [id, rt] of tabRuntimes.entries()) {
-      if (rt.path()?.toLowerCase() === lower) {
-        await closeTab(id, true);
-        break;
-      }
+    const identity = await fileIdentity(targetPath);
+    const rt = findTab((tab) => tab.identity === identity);
+    if (rt) {
+      // A save still to come would bring the file back.
+      cancelAutosave(rt.id);
+      if (rt.saving) await rt.saving;
     }
+    await SystemNative.trashFile(targetPath);
+    if (rt) await closeTab(rt.id, true);
+    forgetRecentFile(targetPath);
     await refreshVault();
-    showToast(`Deleted ${name}`, { tone: "info", timeout: 2200 });
+    showToast(`Moved ${name} to the ${TRASH_NAME}`, { tone: "info", timeout: 2200 });
     return true;
   } catch (err) {
     showToast("Could not delete file", {
@@ -1445,39 +1809,61 @@ export async function deleteVaultFile(targetPath: string): Promise<boolean> {
   }
 }
 
-/** Handles files or images dragged & dropped onto the window or editor. */
-export async function handleDroppedUris(uris: string[]): Promise<string[]> {
-  const insertedImageMarkdown: string[] = [];
+export async function revealFile(filePath: string): Promise<void> {
+  try {
+    await revealInExplorer(filePath);
+  } catch (err) {
+    showToast("Could not show the file", {
+      description: err instanceof Error ? err.message : String(err),
+      tone: "warning",
+    });
+  }
+}
+
+export async function copyFilePath(filePath: string): Promise<void> {
+  try {
+    await Clipboard.writeText(filePath);
+    showToast("Copied path", { description: filePath, timeout: 1800 });
+  } catch (err) {
+    showToast("Could not copy the path", {
+      description: err instanceof Error ? err.message : String(err),
+      tone: "warning",
+    });
+  }
+}
+
+/** Opens the folder and the documents among dropped or pasted files. The images go to the note at hand first. */
+export async function openDroppedFiles(
+  uris: string[],
+  takeImages: (imagePaths: string[]) => void | Promise<void>,
+): Promise<void> {
+  const images: string[] = [];
+  const documents: string[] = [];
+  const unsupported: string[] = [];
+  let folder: string | null = null;
   for (const uri of uris) {
     const filePath = fileUriToPath(uri);
-    try {
-      const st = await fs.stat(filePath);
-      if (st.isDirectory()) {
-        await openVaultFolder(filePath, { autoOpenFirst: true });
-        continue;
-      }
-      if (isImageFile(filePath)) {
-        const bytes = await fs.readFile(filePath);
-        const curId = _activeTabId();
-        const saved = await saveImageAsset(
-          _vaultRoot(),
-          curId ? tabPath(curId) : null,
-          bytes,
-          path.extname(filePath),
-          path.basename(filePath),
-        );
-        insertedImageMarkdown.push(`![${getFileName(filePath)}](${saved.markdownSrc})`);
-        await refreshVault();
-        continue;
-      }
-      if (isSupportedDocument(filePath)) {
-        await openFileFromDisk(filePath);
-      }
-    } catch {
-      // Skip unreadable entries
-    }
+    if (await isFolder(filePath)) folder = filePath;
+    else if (isImageFile(filePath)) images.push(filePath);
+    else if (isSupportedDocument(filePath)) documents.push(filePath);
+    else unsupported.push(getFileName(filePath));
   }
-  return insertedImageMarkdown;
+  if (images.length > 0) await takeImages(images);
+  await openFilesFromDisk(documents);
+  if (folder) await openVaultFolder(folder, { autoOpenFirst: true });
+  if (unsupported.length > 0) {
+    showToast("CommaHash can't open this file type", { description: unsupported.join(", "), tone: "warning" });
+  }
+}
+
+/** Files dropped where no editor takes them: images need a note open for editing. */
+export async function handleDroppedUris(uris: string[]): Promise<void> {
+  await openDroppedFiles(uris, () => {
+    showToast("Drop images into a note", {
+      description: "Open the note in Live or Source, then drop the image where it belongs.",
+      tone: "info",
+    });
+  });
 }
 
 /* ── Shell & Preference Setters ── */
@@ -1487,8 +1873,20 @@ export function toggleSidebar(): void {
   _sidebarOpen.update((v) => !v);
 }
 
+function clampSidebarWidth(w: number): number {
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
+}
+
+let sidebarWidthTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function setSidebarWidth(w: number): void {
-  _sidebarWidth.set(Math.max(200, Math.min(420, Math.round(w))));
+  const width = clampSidebarWidth(w);
+  if (width === _sidebarWidth()) return;
+  _sidebarWidth.set(width);
+  if (sidebarWidthTimer) clearTimeout(sidebarWidthTimer);
+  sidebarWidthTimer = setTimeout(() => {
+    void Storage.setItem(STORAGE_SIDEBAR_WIDTH_KEY, String(width)).catch(() => {});
+  }, 400);
 }
 
 export function setThemePreference(pref: ThemePreference): void {
@@ -1506,6 +1904,10 @@ export function cycleThemePreference(): void {
 export function setAutosaveEnabled(enabled: boolean): void {
   _autosaveEnabled.set(enabled);
   void Storage.setItem(STORAGE_AUTOSAVE_KEY, String(enabled)).catch(() => {});
+  for (const rt of tabRuntimes.values()) {
+    if (enabled && rt.dirty()) scheduleAutosave(rt.id);
+    if (!enabled) cancelAutosave(rt.id);
+  }
 }
 
 export function setA4MarginPreset(preset: A4MarginPreset): void {
@@ -1540,8 +1942,13 @@ export function closeCommandPalette(): void {
 export function setOpenFolderDialogOpen(open: boolean): void {
   _openFolderDialogOpen.set(open);
 }
-export function setNewFileDialogOpen(open: boolean): void {
-  _newFileDialogOpen.set(open);
+export function setNewFileDialogOpen(open: boolean, folderPath?: string): void {
+  const root = _vaultRoot();
+  batch(() => {
+    const inVault = open && folderPath && root && isInsideFolder(root, folderPath);
+    _newFileFolder.set(inVault ? relativeMarkdownPath(root, folderPath) : "");
+    _newFileDialogOpen.set(open);
+  });
 }
 export function setRenameTargetPath(filePath: string | null): void {
   _renameTargetPath.set(filePath);

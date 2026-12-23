@@ -65,6 +65,12 @@ export function getBaseNameWithoutExt(filePath: string): string {
   return ext ? base.slice(0, -ext.length) : base;
 }
 
+/** Whether `filePath` lies in `folder` or a folder under it. */
+export function isInsideFolder(folder: string, filePath: string): boolean {
+  const key = (p: string) => path.normalize(p).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return key(filePath).startsWith(`${key(folder)}/`);
+}
+
 /** Converts a local filesystem path to a proper `file:///` URI for NSH `<Image>`. */
 export function pathToFileUri(filePath: string): string {
   if (/^(https?:|data:|blob:|file:|asset:)/i.test(filePath)) return filePath;
@@ -73,15 +79,19 @@ export function pathToFileUri(filePath: string): string {
     .split("/")
     .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
     .join("/");
+  // A network share (`\\server\share`) names its server as the host.
+  if (encoded.startsWith("//")) return `file:${encoded}`;
   return normalized.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
 }
 
 /** Converts a `file:///` URI back into a local filesystem path (Windows-safe). */
 export function fileUriToPath(uri: string): string {
   if (!uri.startsWith("file:")) return uri;
-  let stripped = uri.replace(/^file:\/\//i, "");
+  let stripped = uri.replace(/^file:\/\/(localhost(?=\/))?/i, "");
   if (/^\/[A-Za-z]:/.test(stripped)) {
     stripped = stripped.slice(1);
+  } else if (path.sep === "\\" && /^[^/]/.test(stripped) && !/^[A-Za-z]:/.test(stripped)) {
+    stripped = `//${stripped}`;
   }
   try {
     stripped = decodeURIComponent(stripped);
@@ -91,9 +101,9 @@ export function fileUriToPath(uri: string): string {
   return stripped.replace(/\//g, path.sep);
 }
 
-/** Sanitizes a filename without breaking Unicode characters. */
+/** Sanitizes a filename without breaking Unicode characters. Windows takes no dots or spaces at the end. */
 export function sanitizeFileName(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").trim();
+  return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").trim().replace(/[. ]+$/, "");
 }
 
 /** Computes a clean relative path between two paths using forward slashes for Markdown portability. */
@@ -104,10 +114,24 @@ export function relativeMarkdownPath(fromDir: string, targetPath: string): strin
   while (common < a.length && common < b.length && a[common].toLowerCase() === b[common].toLowerCase()) {
     common++;
   }
+  if (common === 0) return b.join("/");
   const up = a.slice(common).map(() => "..");
   const down = b.slice(common);
   const combined = [...up, ...down].join("/");
   return combined || path.basename(targetPath);
+}
+
+/** Escapes what would end a Markdown link's destination: spaces and parentheses. */
+export function encodeMarkdownPath(relativePath: string): string {
+  return relativePath.replace(/[%\s()<>]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+}
+
+function decodeMarkdownPath(source: string): string {
+  try {
+    return decodeURIComponent(source);
+  } catch {
+    return source; // A bare `%` in a file name
+  }
 }
 
 /** Resolves an image source (relative to docPath or vaultRoot) to an Image-loadable URI. */
@@ -121,21 +145,22 @@ export function resolveImageSource(
   if (!trimmed) return "";
   if (/^(https?:|data:|blob:|file:|asset:)/i.test(trimmed)) return trimmed;
 
-  // Check vault asset index first (supports Obsidian ![[image.png]] shorthand).
+  const target = decodeMarkdownPath(trimmed);
+  if (/^([A-Za-z]:|\\\\)/.test(target)) return pathToFileUri(target);
+
+  const besideDoc = docPath ? path.resolve(path.dirname(docPath), target) : null;
   if (vaultAssetMap) {
-    const byName = vaultAssetMap.get(trimmed.toLowerCase()) ?? vaultAssetMap.get(path.basename(trimmed).toLowerCase());
-    if (byName) return pathToFileUri(byName);
+    // The path the note gives comes first; the bare name (Obsidian's ![[image.png]]) finds it anywhere in the vault.
+    const inVault = besideDoc && vaultRoot ? relativeMarkdownPath(vaultRoot, besideDoc) : target;
+    const key = (p: string) => p.replace(/\\/g, "/").replace(/^(\.?\/)+/, "").toLowerCase();
+    const found =
+      vaultAssetMap.get(key(inVault)) ?? vaultAssetMap.get(key(target)) ?? vaultAssetMap.get(key(path.basename(target)));
+    if (found) return pathToFileUri(found);
   }
 
-  if (path.isAbsolute(trimmed)) {
-    return pathToFileUri(trimmed);
-  }
-  if (docPath) {
-    return pathToFileUri(path.resolve(path.dirname(docPath), trimmed));
-  }
-  if (vaultRoot) {
-    return pathToFileUri(path.resolve(vaultRoot, trimmed));
-  }
+  if (path.isAbsolute(target)) return pathToFileUri(target);
+  if (besideDoc) return pathToFileUri(besideDoc);
+  if (vaultRoot) return pathToFileUri(path.resolve(vaultRoot, target));
   return trimmed;
 }
 

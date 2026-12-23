@@ -1,0 +1,80 @@
+import { cleanup, effect, keymap, Text, View, type InputRef, type JSX } from "nsh";
+import { dialogOpen } from "../../store";
+import { IconButton, Input } from "../../ui";
+
+/** Runs `find` on Ctrl+F while `showing()`: a view of a tab stays mounted while another one covers it. */
+export function bindFindKey(showing: () => boolean, find: () => void): void {
+  effect(() => {
+    if (!showing()) return;
+    // The Live editor binds every Ctrl and Cmd key while it has the focus.
+    return keymap.bind("mod+f", () => !dialogOpen() && find(), { overFocused: true });
+  });
+}
+
+/** The bar that finds text in the view under it. It has the focus when it opens. */
+export function FindBar(props: {
+  query: string;
+  onQueryChange: (query: string) => void;
+  placeholder: string;
+  count: number;
+  /** Which match the user is at, from 0, or null before the first step to one. */
+  current?: number | null;
+  onNext: () => void;
+  onPrevious: () => void;
+  onClose: () => void;
+  ref?: (input: InputRef) => void;
+  /** More controls, after the arrows. */
+  children?: JSX.Element;
+}) {
+  const keys: [string, () => void][] = [
+    ["escape", () => props.onClose()],
+    ["f3", () => props.onNext()],
+    ["shift+f3", () => props.onPrevious()],
+    ["shift+enter", () => props.onPrevious()],
+  ];
+  for (const [key, run] of keys) cleanup(keymap.bind(key, run, { when: "always" }));
+
+  return (
+    <View class="mx-4 mb-2 flex-row flex-wrap items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-2">
+      <Input
+        ref={(input) => props.ref?.(input)}
+        variant="soft"
+        value={props.query}
+        onChange={props.onQueryChange}
+        onSubmit={props.onNext}
+        leadingIcon="search"
+        placeholder={props.placeholder}
+        accessibilityLabel="Find text"
+        size="xs"
+        autoFocus
+        autoCorrect={false}
+        class="w-52"
+      />
+      <IconButton
+        icon="arrowUp"
+        size="xs"
+        accessibilityLabel="Previous match"
+        tooltip={`Previous match (${keymap.label("shift+f3")})`}
+        disabled={props.count === 0}
+        onPress={props.onPrevious}
+      />
+      <IconButton
+        icon="arrowDown"
+        size="xs"
+        accessibilityLabel="Next match"
+        tooltip={`Next match (${keymap.label("f3")})`}
+        disabled={props.count === 0}
+        onPress={props.onNext}
+      />
+      {props.children}
+      <Text class="font-mono text-xs tabular-nums text-muted-foreground">
+        {props.current != null && props.count > 0
+          ? `${props.current + 1} / ${props.count}`
+          : props.query.trim()
+            ? `${props.count} ${props.count === 1 ? "match" : "matches"}`
+            : ""}
+      </Text>
+      <IconButton icon="x" size="xs" accessibilityLabel="Close find bar" onPress={props.onClose} />
+    </View>
+  );
+}

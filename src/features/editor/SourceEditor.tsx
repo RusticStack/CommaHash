@@ -1,36 +1,35 @@
-import { effect, keymap, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, effect, keymap, signal, View, type InputRef } from "nsh";
 import { Editor, type EditorRef, type EditorSearchResult } from "nsh/base";
 import { fileUriToPath, isImageFile } from "../../lib/files";
-import { saveImageAsset } from "../../lib/vaultFs";
 import {
-  refreshVault,
+  handleDroppedUris,
+  openDroppedFiles,
+  setFileDragOver,
   tabContent,
-  tabIds,
   tabKind,
-  tabPath,
   tabTitle,
   updateTabContent,
-  vaultRoot,
 } from "../../store";
 import {
   Button,
-  IconButton,
   Input,
   Menu,
   MenuItem,
   MenuSeparator,
-  showToast,
   Toggle,
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
+import { bindFindKey, FindBar } from "./FindBar";
 import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
+import { addClipboardImage, addImageFiles, type InsertableImage } from "./noteImages";
 
 /**
- * Pooled native virtualized syntax-highlighted Source Editor.
- * Kept mounted (hidden via `display: "none"` when inactive) so switching modes leaks zero nodes.
+ * Native virtualized syntax-highlighted Source Editor of one tab, with that tab's undo history.
+ * Kept mounted (hidden via `display: "none"` when inactive) so mode and tab switches are instant.
  */
-export function SourceEditor(props: { tabId: string | null; active: boolean }) {
+export function SourceEditor(props: { tabId: string; active: boolean }) {
   let editorRef: EditorRef | undefined;
+  let findInput: InputRef | undefined;
   const softWrap = signal(true);
   const showSearch = signal(false);
   const searchQuery = signal("");
@@ -39,67 +38,81 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
   const imageDialogOpen = signal(false);
   const linkDialogOpen = signal(false);
 
-  const initialId = props.active && props.tabId ? props.tabId : null;
-  const cachedValue = signal(initialId ? tabContent(initialId) : "");
-  const cachedLanguage = signal<"csv" | "markdown">(
-    initialId && tabKind(initialId) === "csv" ? "csv" : "markdown",
-  );
-  let cachedTabId: string | null = initialId;
+  const text = signal(tabContent(props.tabId));
+  const isCsv = () => tabKind(props.tabId) === "csv";
 
-  keymap.bind("mod+f", () => {
-    if (props.active) showSearch.set(true);
-  });
-
-  // Sync Editor buffer ONLY while active (preserving buffer on hide eliminates 1,900+ ops on Ctrl+E round-trips)
+  // The text follows the tab only while it shows: a hidden editor has nothing to redraw.
   effect(() => {
-    const id = props.tabId;
-    if (props.active && id) {
-      cachedTabId = id;
-      cachedValue.set(tabContent(id));
-      cachedLanguage.set(tabKind(id) === "csv" ? "csv" : "markdown");
+    if (props.active) {
+      text.set(tabContent(props.tabId));
     } else {
       showSearch.set(false);
       searchQuery.set("");
-      if (cachedTabId && !tabIds().includes(cachedTabId)) {
-        cachedTabId = null;
-        cachedValue.set("");
-      }
     }
   });
 
-  const currentKind = () => (props.tabId ? tabKind(props.tabId) : "markdown");
-  const currentTitle = () => (props.tabId ? tabTitle(props.tabId) : "");
-  const currentPath = () => (props.tabId ? tabPath(props.tabId) : null);
+  const openSearch = () => {
+    showSearch.set(true);
+    findInput?.focus();
+  };
+  const closeSearch = () => {
+    showSearch.set(false);
+    searchQuery.set("");
+    editorRef?.focus();
+  };
+  bindFindKey(() => props.active, openSearch);
 
   const insertSnippet = (snippet: string) => {
     editorRef?.insert(snippet);
     editorRef?.focus();
   };
 
-  const handleDrop = async (uris: string[]) => {
-    if (!props.active || !props.tabId) return;
-    const fs = await import("fs/promises");
-    for (const uri of uris) {
-      const localPath = fileUriToPath(uri);
-      if (!isImageFile(localPath)) continue;
-      try {
-        const bytes = await fs.readFile(localPath);
-        const name = localPath.split(/[\\/]/).pop() ?? "image.png";
-        const ext = name.includes(".") ? `.${name.split(".").pop()}` : ".png";
-        const saved = await saveImageAsset(vaultRoot(), currentPath(), bytes, ext, name);
-        await refreshVault();
-        insertSnippet(`\n![${name.replace(/\.[^.]+$/, "")}](${saved.markdownSrc})\n`);
-        showToast("Inserted image link", { description: saved.markdownSrc, tone: "success", timeout: 2000 });
-      } catch {
-        // Ignore
-      }
-    }
+  const insertImages = (images: InsertableImage[]) => {
+    if (images.length > 0) insertSnippet(images.map((image) => `![${image.alt}](${image.src})`).join("\n\n"));
   };
+
+  const handleDrop = async (uris: string[]) => {
+    if (isCsv()) {
+      await handleDroppedUris(uris);
+      return;
+    }
+    await openDroppedFiles(uris, async (images) => insertImages(await addImageFiles(props.tabId, images)));
+  };
+
+  // The editor pastes text only: images and copied image files are the app's to add.
+  const paste = async () => {
+    const files = (await Clipboard.readFiles().catch(() => [])).map(fileUriToPath).filter(isImageFile);
+    if (files.length > 0) {
+      insertImages(await addImageFiles(props.tabId, files));
+      return;
+    }
+    const hasText = (await Clipboard.readText().catch(() => "")) !== "";
+    if (!hasText && (await Clipboard.readImage().catch(() => null))) {
+      const image = await addClipboardImage(props.tabId);
+      if (image) insertImages([image]);
+      return;
+    }
+    editorRef?.run("paste");
+  };
+
+  let unbindPaste: (() => void) | null = null;
+  const releasePaste = () => {
+    unbindPaste?.();
+    unbindPaste = null;
+  };
+  const takePaste = () => {
+    releasePaste();
+    if (isCsv()) return;
+    unbindPaste = keymap.bind("mod+v", () => void paste(), { when: "always", overFocused: true });
+  };
+
+  cleanup(releasePaste);
 
   return (
     <View
       class="flex-1 min-h-0 bg-background"
       onFileDrop={(e) => {
+        setFileDragOver(false);
         if (e.uris.length > 0) void handleDrop(e.uris);
       }}
     >
@@ -115,14 +128,14 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
           />
           <Toggle
             pressed={showSearch()}
-            onChange={showSearch.set}
+            onChange={(on) => (on ? openSearch() : closeSearch())}
             icon="search"
             label="Find"
             size="xs"
             accessibilityLabel="Find and replace"
-            tooltip="Find & Replace (Ctrl+F)"
+            tooltip={`Find & Replace (${keymap.label("mod+f")})`}
           />
-          <If when={currentKind() !== "csv"}>
+          <If when={!isCsv()}>
             <Menu
               trigger={
                 <Button variant="ghost" size="xs" icon="plus" label="Snippet" />
@@ -145,26 +158,21 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
           </If>
         </View>
 
-        <If when={props.tabId}>
-          {(id) => <DocumentModeControls tabId={id()} />}
-        </If>
+        <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      {/* Soft Inline Find & Replace pill bar (only shown when active) */}
       <If when={showSearch()}>
-        <View class="mx-4 mb-2 flex-row flex-wrap items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-2">
-          <Input
-            variant="soft"
-            value={searchQuery()}
-            onChange={searchQuery.set}
-            onSubmit={() => editorRef?.run("findNext")}
-            leadingIcon="search"
-            placeholder="Find in source…"
-            accessibilityLabel="Find text"
-            size="xs"
-            autoFocus
-            class="w-52"
-          />
+        <FindBar
+          ref={(input) => (findInput = input)}
+          query={searchQuery()}
+          onQueryChange={searchQuery.set}
+          placeholder="Find in source…"
+          count={searchResult().count}
+          current={searchResult().current}
+          onNext={() => editorRef?.run("findNext")}
+          onPrevious={() => editorRef?.run("findPrevious")}
+          onClose={closeSearch}
+        >
           <Input
             variant="soft"
             value={replaceDraft()}
@@ -173,18 +181,6 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
             accessibilityLabel="Replace text"
             size="xs"
             class="w-44"
-          />
-          <IconButton
-            icon="arrowUp"
-            size="xs"
-            accessibilityLabel="Previous match"
-            onPress={() => editorRef?.run("findPrevious")}
-          />
-          <IconButton
-            icon="arrowDown"
-            size="xs"
-            accessibilityLabel="Next match"
-            onPress={() => editorRef?.run("findNext")}
           />
           <Button
             variant="secondary"
@@ -200,30 +196,14 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
             disabled={searchResult().count === 0}
             onPress={() => void editorRef?.replaceAll(replaceDraft())}
           />
-          <Text class="text-xs font-mono tabular-nums text-muted-foreground">
-            {searchResult().count > 0
-              ? `${(searchResult().current ?? 0) + 1} / ${searchResult().count}`
-              : searchQuery().trim()
-                ? "0 matches"
-                : ""}
-          </Text>
-          <IconButton
-            icon="x"
-            size="xs"
-            accessibilityLabel="Close find bar"
-            onPress={() => {
-              showSearch.set(false);
-              searchQuery.set("");
-            }}
-          />
-        </View>
+        </FindBar>
       </If>
 
       {/* Virtualized Code / Source Editor */}
       <Editor
         ref={(r) => (editorRef = r)}
-        value={cachedValue()}
-        language={cachedLanguage()}
+        value={text()}
+        language={isCsv() ? "csv" : "markdown"}
         softWrap={softWrap()}
         lineNumbers
         folding
@@ -231,7 +211,7 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
         fontSize={13}
         lineHeight={22}
         search={props.active && searchQuery().trim() ? { query: searchQuery() } : null}
-        accessibilityLabel={`Source editor for ${currentTitle()}`}
+        accessibilityLabel={`Source editor for ${tabTitle(props.tabId)}`}
         classes={{
           gutter: "bg-background px-3",
           lineNumber: "text-muted-foreground/50 font-mono text-xs tabular-nums",
@@ -239,17 +219,19 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
           content: "px-5 py-3 bg-background",
           activeLine: "bg-muted/35",
           selection: "bg-primary/20",
+          searchMatch: "bg-find-match",
+          currentSearchMatch: "bg-find-current",
         }}
         onChange={({ value }) => {
-          if (props.active && props.tabId) {
-            updateTabContent(props.tabId, value);
-          }
+          if (props.active) updateTabContent(props.tabId, value);
         }}
+        onFocus={takePaste}
+        onBlur={releasePaste}
         onSearchChange={({ result }) => searchResult.set(result)}
         onFindWithSelection={({ query }) => {
           if (props.active) {
             searchQuery.set(query);
-            showSearch.set(true);
+            openSearch();
           }
         }}
         class="flex-1 min-h-0"
@@ -257,6 +239,7 @@ export function SourceEditor(props: { tabId: string | null; active: boolean }) {
 
       <If when={imageDialogOpen()}>
         <InsertImageDialog
+          tabId={props.tabId}
           open={imageDialogOpen()}
           onOpenChange={imageDialogOpen.set}
           onInsert={(img) => {

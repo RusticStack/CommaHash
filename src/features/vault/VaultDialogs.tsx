@@ -1,10 +1,12 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import fs from "fs/promises";
+import { effect, resource, Scroll, signal, Text, View } from "nsh";
 import path from "path";
 import type { DocumentKind } from "../../lib/files";
 import { listSubdirectories, pickNativeFolder, safeHomeDir } from "../../lib/vaultFs";
 import {
   createNewDocument,
   newFileDialogOpen,
+  newFileFolder,
   openFolderDialogOpen,
   openVaultFolder,
   renameTargetPath,
@@ -22,6 +24,9 @@ export function OpenFolderDialog() {
   const subdirs = signal<{ name: string; path: string }[]>([]);
   const error = signal<string | null>(null);
   const browsingNative = signal(false);
+  // Comes with the source code, not with the installed app.
+  const sampleVault = path.resolve("sample-vault");
+  const hasSampleVault = resource(() => fs.exists(sampleVault));
 
   const loadSubdirs = async (dir: string) => {
     const entries = await listSubdirectories(dir);
@@ -126,17 +131,18 @@ export function OpenFolderDialog() {
               void loadSubdirs(home);
             }}
           />
-          <Button
-            variant="ghost"
-            size="xs"
-            label="Sample vault"
-            icon="bookOpen"
-            onPress={() => {
-              const sample = path.resolve("sample-vault");
-              pathDraft.set(sample);
-              void loadSubdirs(sample);
-            }}
-          />
+          <If when={hasSampleVault()}>
+            <Button
+              variant="ghost"
+              size="xs"
+              label="Sample vault"
+              icon="bookOpen"
+              onPress={() => {
+                pathDraft.set(sampleVault);
+                void loadSubdirs(sampleVault);
+              }}
+            />
+          </If>
         </View>
 
         <Surface variant="card" class="h-44 overflow-hidden">
@@ -191,8 +197,9 @@ export function NewFileDialog() {
   const submit = async () => {
     tried.set(true);
     if (!nameDraft().trim()) return;
+    const folder = newFileFolder();
     setNewFileDialogOpen(false);
-    await createNewDocument(nameDraft().trim(), kind());
+    await createNewDocument(folder ? `${folder}/${nameDraft().trim()}` : nameDraft().trim(), kind());
   };
 
   return (
@@ -200,7 +207,11 @@ export function NewFileDialog() {
       open={newFileDialogOpen()}
       onOpenChange={setNewFileDialogOpen}
       title="New document"
-      description="Create a new note or data sheet in the current vault."
+      description={
+        newFileFolder()
+          ? `Create a new note or data sheet in “${newFileFolder()}”.`
+          : "Create a new note or data sheet in the current vault."
+      }
       width="sm"
       testID="new-file-dialog"
       footer={

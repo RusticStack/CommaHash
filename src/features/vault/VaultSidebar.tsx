@@ -1,16 +1,22 @@
 import { computed, keymap, signal, Text, View } from "nsh";
 import type { TreeItem } from "nsh/base";
-import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
+import {
+  isAvailable as desktopAvailable,
+  Menu as DesktopMenu,
+  type MenuItem as DesktopMenuItem,
+} from "nsh/desktop";
 import path from "path";
 import type { DocumentKind } from "../../lib/files";
-import type { VaultNode } from "../../lib/vaultFs";
+import { revealActionLabel, type VaultNode } from "../../lib/vaultFs";
 import {
+  copyFilePath,
   deleteVaultFile,
   expandedFolders,
   openCommandPalette,
   openFileFromDisk,
   recentFiles,
   refreshVault,
+  revealFile,
   selectedTreeId,
   setExpandedFolders,
   setNewFileDialogOpen,
@@ -23,7 +29,6 @@ import {
   vaultLoading,
   vaultNodes,
   vaultRoot,
-  workspaceReady,
 } from "../../store";
 import {
   animateLayoutChange,
@@ -106,6 +111,49 @@ export function VaultSidebar() {
     }
   };
 
+  const openNode = (id: string) => {
+    const node = nodeLookup().get(id);
+    if (node && !node.isDirectory) void openFileFromDisk(node.path);
+  };
+
+  // A press opens a file. The arrow keys only move the selection, and Return opens what they reached:
+  // the tree reports both as a new selection, so the pointer tells them apart.
+  let pressing = false;
+  let releasedAt = 0;
+  const isPress = () => pressing || Date.now() - releasedAt < 300;
+  const release = () => {
+    pressing = false;
+    releasedAt = Date.now();
+  };
+
+  const showNodeMenu = (node: VaultNode, position: { x: number; y: number }) => {
+    const locate: DesktopMenuItem[] = [
+      { label: revealActionLabel(), onSelect: () => void revealFile(node.path) },
+      { label: "Copy path", onSelect: () => void copyFilePath(node.path) },
+    ];
+    void DesktopMenu.popup(
+      node.isDirectory
+        ? [
+            { label: "New file here…", onSelect: () => setNewFileDialogOpen(true, node.path) },
+            { type: "separator" },
+            ...locate,
+          ]
+        : [
+            { label: "Open", onSelect: () => void openFileFromDisk(node.path) },
+            { label: "Rename…", onSelect: () => setRenameTargetPath(node.path) },
+            { type: "separator" },
+            ...locate,
+            { type: "separator" },
+            {
+              label: "Delete…",
+              destructive: true,
+              onSelect: () => void deleteVaultFile(node.path),
+            },
+          ],
+      position,
+    );
+  };
+
   return (
     <View class="flex-1 min-h-0 bg-sidebar pt-1">
       {/* Quiet Vault Header */}
@@ -120,7 +168,7 @@ export function VaultSidebar() {
           onPress={() => setOpenFolderDialogOpen(true)}
           class="flex-1 min-w-0 justify-start px-2"
         >
-          <Text class="truncate text-xs font-medium text-sidebar-foreground">
+          <Text class="min-w-0 shrink truncate text-xs font-medium text-sidebar-foreground">
             {vaultName()}
           </Text>
         </Button>
@@ -139,7 +187,7 @@ export function VaultSidebar() {
             icon="command"
             size="xs"
             accessibilityLabel="Open command palette"
-            tooltip={`Command palette (${keymap.label("mod+p")})`}
+            tooltip={`Command palette (${keymap.label("mod+shift+p")})`}
             testID="sidebar-command-btn"
             onPress={() => openCommandPalette("all")}
           />
@@ -203,49 +251,34 @@ export function VaultSidebar() {
         )}
       </If>
 
-      <If when={workspaceReady() && !vaultLoading() && !vaultError()}>
+      <If when={vaultRoot() !== null && !vaultLoading() && !vaultError()}>
         <Tree
           items={treeItems()}
           expanded={expandedFolders()}
           selected={selectedTreeId()}
           accessibilityLabel="Vault files"
           onExpandedChange={setExpandedFolders}
+          onTouchStart={() => (pressing = true)}
+          onTouchEnd={release}
+          onTouchCancel={release}
           onSelectedChange={(id) => {
             setSelectedTreeId(id);
-            const node = nodeLookup().get(id);
-            if (node && !node.isDirectory) {
-              void openFileFromDisk(node.path);
-            }
+            if (isPress()) openNode(id);
           }}
-          onAction={(id) => {
-            const node = nodeLookup().get(id);
-            if (node && !node.isDirectory) {
-              void openFileFromDisk(node.path);
-            }
-          }}
+          onAction={openNode}
           renderItem={(entry) => {
             const node = () => nodeLookup().get(entry.id);
             const indentPx = entry.depth * 14;
             return (
               <View
                 style={{ paddingLeft: indentPx }}
+                // The tree reports no new selection for the row that has it already.
+                onTouchEnd={() => {
+                  if (selectedTreeId() === entry.id) openNode(entry.id);
+                }}
                 onContextMenu={(e) => {
-                  if (entry.folder || !desktopAvailable) return;
-                  const n = node();
-                  if (!n) return;
-                  void DesktopMenu.popup(
-                    [
-                      { label: "Open", onSelect: () => void openFileFromDisk(n.path) },
-                      { label: "Rename…", onSelect: () => setRenameTargetPath(n.path) },
-                      { type: "separator" },
-                      {
-                        label: "Delete…",
-                        destructive: true,
-                        onSelect: () => void deleteVaultFile(n.path),
-                      },
-                    ],
-                    e.pagePosition,
-                  );
+                  const target = node();
+                  if (target && desktopAvailable) showNodeMenu(target, e.pagePosition);
                 }}
                 class="flex-row flex-1 min-w-0 items-center gap-2"
               >
@@ -273,7 +306,7 @@ export function VaultSidebar() {
           empty={
             <EmptyState
               icon="folder"
-              title="No matching files"
+              title={vaultFilter().trim() ? "No matching files" : "No documents yet"}
               description={
                 vaultFilter().trim()
                   ? "Try clearing the filter or creating a new note."

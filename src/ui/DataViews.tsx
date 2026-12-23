@@ -82,25 +82,36 @@ export function Tree(props: {
   onExpandedChange?: (expanded: string[]) => void;
   onSelectedChange?: (selected: string) => void;
   onAction?: (id: string) => void;
+  /** The pointer went down in the tree, and up again. */
+  onTouchStart?: () => void;
+  onTouchEnd?: () => void;
+  onTouchCancel?: () => void;
   class?: string;
 }) {
   return (
-    <BaseTree
-      ref={props.ref}
-      items={props.items}
-      expanded={props.expanded}
-      selected={props.selected}
-      reveal={!reduceMotion()}
-      accessibilityLabel={props.accessibilityLabel}
-      listClass="px-2 py-1 gap-0.5"
-      itemClass={`group min-h-8 flex-row items-center rounded-(--radius) px-2.5 py-1.5 text-xs text-sidebar-foreground hover:bg-sidebar-accent/65 active:bg-sidebar-accent selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
-      renderItem={props.renderItem}
-      empty={props.empty}
-      onExpandedChange={({ expanded }) => props.onExpandedChange?.(expanded)}
-      onSelectedChange={({ selected }) => props.onSelectedChange?.(selected)}
-      onAction={({ id }) => props.onAction?.(id)}
+    <View
+      onTouchStart={() => props.onTouchStart?.()}
+      onTouchEnd={() => props.onTouchEnd?.()}
+      onTouchCancel={() => props.onTouchCancel?.()}
       class={`flex-1 min-h-0 ${props.class ?? ""}`}
-    />
+    >
+      <BaseTree
+        ref={props.ref}
+        items={props.items}
+        expanded={props.expanded}
+        selected={props.selected}
+        reveal={!reduceMotion()}
+        accessibilityLabel={props.accessibilityLabel}
+        listClass="px-2 py-1 gap-0.5"
+        itemClass={`group min-h-8 flex-row items-center rounded-(--radius) px-2.5 py-1.5 text-xs text-sidebar-foreground hover:bg-sidebar-accent/65 active:bg-sidebar-accent selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 ${motionClass.row}`}
+        renderItem={props.renderItem}
+        empty={props.empty}
+        onExpandedChange={({ expanded }) => props.onExpandedChange?.(expanded)}
+        onSelectedChange={({ selected }) => props.onSelectedChange?.(selected)}
+        onAction={({ id }) => props.onAction?.(id)}
+        class="flex-1 min-h-0"
+      />
+    </View>
   );
 }
 

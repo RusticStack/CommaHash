@@ -18,6 +18,7 @@ use crate::markdown::{
     NativeExportBlock, NativeFrontmatterProp, NativeInlineRun, callout_tone,
     parse_markdown_blocks_internal,
 };
+use crate::textio::write_file;
 
 #[inline]
 fn export_workers(max_workers: usize) -> usize {
@@ -38,15 +39,7 @@ pub struct NativeAssetPair {
 
 /// Writes `bytes` to `out_path`, creating parent directories as needed. Returns byte count.
 pub(crate) fn write_bytes_to_file(out_path: &str, bytes: &[u8]) -> Result<u64, String> {
-    let target = Path::new(out_path);
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create export directory for `{out_path}`: {e}"))?;
-    }
-    std::fs::write(target, bytes)
-        .map_err(|e| format!("Failed to write export file `{out_path}`: {e}"))?;
+    write_file(out_path, |w| w.write_all(bytes))?;
     Ok(bytes.len() as u64)
 }
 
@@ -166,11 +159,17 @@ fn push_xml_escaped(out: &mut String, text: &str) {
     }
 }
 
+/// Compares bytes: the text may hold a character of several bytes where the prefix would end.
+fn has_prefix_ignore_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn is_external_link(url: &str) -> bool {
-    let lower_prefix = url.as_bytes();
-    (lower_prefix.len() >= 5 && url[..5].eq_ignore_ascii_case("http:"))
-        || (lower_prefix.len() >= 6 && url[..6].eq_ignore_ascii_case("https:"))
-        || (lower_prefix.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:"))
+    ["http:", "https:", "mailto:"]
+        .iter()
+        .any(|scheme| has_prefix_ignore_case(url, scheme))
 }
 
 fn format_prop_value(prop: &NativeFrontmatterProp) -> String {
@@ -2065,6 +2064,10 @@ fn file_uri_to_local_path(uri: &str) -> PathBuf {
         .or_else(|| uri.strip_prefix("file:"))
         .unwrap_or(uri);
     let decoded = percent_decode_path(stripped);
+    // A host names a network share: `file://server/share/a.png`.
+    if cfg!(windows) && uri.starts_with("file://") && !uri.starts_with("file:///") {
+        return PathBuf::from(format!(r"\\{}", decoded.replace('/', "\\")));
+    }
     // Windows drive form `C:/...` vs POSIX `/Users/...`
     let b = decoded.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
@@ -2143,43 +2146,41 @@ fn load_raster_image_rust(
         let bytes = decode_base64(&trimmed[comma + 1..])?;
         return inspect_raster_bytes(bytes);
     }
-    if trimmed.len() >= 5
-        && (trimmed[..5].eq_ignore_ascii_case("http:")
-            || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("https:")))
-    {
+    if has_prefix_ignore_case(trimmed, "http:") || has_prefix_ignore_case(trimmed, "https:") {
         return None;
     }
+    let path = if has_prefix_ignore_case(trimmed, "file:") {
+        file_uri_to_local_path(trimmed)
+    } else {
+        resolve_image_path(trimmed, doc_path, vault_root, vault_assets)?
+    };
+    inspect_raster_bytes(std::fs::read(path).ok()?)
+}
 
-    let mut local_path: Option<PathBuf> = None;
-    if trimmed.starts_with("file:") {
-        local_path = Some(file_uri_to_local_path(trimmed));
-    } else if !vault_assets.is_empty() {
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(p) = vault_assets.get(&lower) {
-            local_path = Some(PathBuf::from(p));
-        } else if let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str())
-            && let Some(p) = vault_assets.get(&base.to_ascii_lowercase())
-        {
-            local_path = Some(PathBuf::from(p));
-        }
+/// The file an image of the note names: from the note's folder first, then anywhere in the vault by its path
+/// or bare name (Obsidian's `![[image.png]]`).
+fn resolve_image_path(
+    src: &str,
+    doc_path: Option<&str>,
+    vault_root: Option<&str>,
+    vault_assets: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let decoded = percent_decode_path(src);
+    let target = Path::new(&decoded);
+    let beside_note = doc_path
+        .and_then(|doc| Path::new(doc).parent())
+        .map(|folder| folder.join(target))
+        .filter(|path| path.is_file());
+    if beside_note.is_some() {
+        return beside_note;
     }
-
-    if local_path.is_none() {
-        let candidate = Path::new(trimmed);
-        if candidate.is_absolute() {
-            local_path = Some(candidate.to_path_buf());
-        } else if let Some(dp) = doc_path
-            && let Some(parent) = Path::new(dp).parent()
-        {
-            local_path = Some(parent.join(candidate));
-        } else if let Some(vr) = vault_root {
-            local_path = Some(Path::new(vr).join(candidate));
-        }
+    let key = decoded.replace('\\', "/").to_lowercase();
+    let key = key.trim_start_matches("./").trim_start_matches('/');
+    let name = key.rsplit('/').next().unwrap_or(key);
+    if let Some(asset) = vault_assets.get(key).or_else(|| vault_assets.get(name)) {
+        return Some(PathBuf::from(asset));
     }
-
-    let path = local_path?;
-    let bytes = std::fs::read(path).ok()?;
-    inspect_raster_bytes(bytes)
+    vault_root.map(|root| Path::new(root).join(target))
 }
 
 /* ── Native Rust ZIP Archive Writer (flate2 DeflateEncoder + IEEE CRC-32) ── */
@@ -2486,7 +2487,7 @@ pub(crate) fn build_markdown_docx_bytes(
     let (_, blocks) = parse_markdown_blocks_internal(source, include_frontmatter, true);
     let asset_map: HashMap<String, String> = vault_assets
         .iter()
-        .map(|a| (a.key.to_ascii_lowercase(), a.path.clone()))
+        .map(|a| (a.key.to_lowercase(), a.path.clone()))
         .collect();
 
     let mut rel_counter = 3u32;
@@ -3047,7 +3048,7 @@ pub(crate) fn build_markdown_pdf_bytes(
     let (_, blocks) = parse_markdown_blocks_internal(source, include_frontmatter, true);
     let asset_map: HashMap<String, String> = vault_assets
         .iter()
-        .map(|a| (a.key.to_ascii_lowercase(), a.path.clone()))
+        .map(|a| (a.key.to_lowercase(), a.path.clone()))
         .collect();
 
     let mut seen_src = std::collections::HashSet::new();
@@ -3364,5 +3365,39 @@ mod tests {
         assert_eq!(pdf.len(), 1);
         assert!(pdf[0].contains("/Im1 Do"));
         assert!(pdf[0].contains("(Page 1 of 1) Tj"));
+    }
+
+    #[test]
+    fn image_and_link_targets_in_any_script() {
+        assert!(is_external_link("HTTPS://example.com"));
+        assert!(!is_external_link("日本語.md"));
+
+        let dir = std::env::temp_dir().join(format!("commahash-images-{}", std::process::id()));
+        let notes = dir.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let mut png = vec![0u8; 24];
+        png[..4].copy_from_slice(&[0x89, 0x50, 0x4e, 0x47]);
+        png[19] = 7;
+        png[23] = 5;
+        for name in ["日本.png", "my pic (1).png"] {
+            std::fs::write(notes.join(name), &png).unwrap();
+        }
+        // The same name elsewhere in the vault: the one beside the note wins.
+        let other = dir.join("日本.png");
+        png[19] = 9;
+        std::fs::write(&other, &png).unwrap();
+
+        let doc = notes.join("Note.md").to_string_lossy().into_owned();
+        let assets = HashMap::from([
+            ("日本.png".to_owned(), other.to_string_lossy().into_owned()),
+            ("élan.png".to_owned(), other.to_string_lossy().into_owned()),
+        ]);
+        let width =
+            |src: &str| load_raster_image_rust(src, Some(&doc), None, &assets).map(|img| img.width);
+        assert_eq!(width("日本.png"), Some(7));
+        assert_eq!(width("my%20pic%20%281%29.png"), Some(7));
+        assert_eq!(width("Élan.png"), Some(9));
+        assert_eq!(width("missing.png"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

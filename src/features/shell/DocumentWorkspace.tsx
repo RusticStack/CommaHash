@@ -1,4 +1,4 @@
-import { computed, effect, keymap, signal, View } from "nsh";
+import { computed, effect, keymap, signal, untracked, View } from "nsh";
 import {
   activeTabId,
   createNewDocument,
@@ -10,6 +10,7 @@ import {
   setOpenFolderDialogOpen,
   setTabViewMode,
   tabDirty,
+  tabIds,
   tabKind,
   tabViewMode,
   workspaceReady,
@@ -130,11 +131,11 @@ function MountedDocumentSurface(props: { tabId: string; mode: DocumentViewMode }
 
 /**
  * Central floating document canvas hosting the active surface.
- * Pools a single lazy-mounted `<SourceEditor>` (hidden via `display: "none"` when inactive)
- * to eliminate native Editor unmount node leaks and make Ctrl+E toggles near-instant.
+ * A tab's `<SourceEditor>` is made when Source mode first shows it and stays (hidden via `display: "none"`)
+ * until the tab closes: Ctrl+E is near-instant, and no tab can undo into another one's text.
  */
 export function DocumentWorkspace() {
-  const sourceEverMounted = signal(false);
+  const sourceTabs = signal<string[]>([]);
 
   const isSourceActive = computed(() => {
     const id = activeTabId();
@@ -142,9 +143,12 @@ export function DocumentWorkspace() {
   });
 
   effect(() => {
-    if (isSourceActive() && !sourceEverMounted()) {
-      sourceEverMounted.set(true);
-    }
+    const open = tabIds();
+    const showing = isSourceActive() ? activeTabId() : null;
+    const mounted = untracked(sourceTabs);
+    const next = mounted.filter((id) => open.includes(id));
+    if (showing && !next.includes(showing)) next.push(showing);
+    if (next.length !== mounted.length || next.some((id, i) => id !== mounted[i])) sourceTabs.set(next);
   });
 
   // Keep the active tab's last non-source surface mounted (hidden via display:"none") while peeking
@@ -183,7 +187,7 @@ export function DocumentWorkspace() {
               <EmptyState
                 icon="commaHash"
                 title="Welcome to CommaHash"
-                description="Open a Markdown note, MDX document, or CSV sheet from the sidebar — or press Ctrl+P to jump anywhere."
+                description={`Open a Markdown note, MDX document, or CSV sheet from the sidebar, or press ${keymap.label("mod+p")} to find one by name.`}
                 action={
                   <>
                     <Button
@@ -212,7 +216,7 @@ export function DocumentWorkspace() {
                       size="sm"
                       icon="command"
                       label={keymap.label("mod+p")}
-                      onPress={() => openCommandPalette("all")}
+                      onPress={() => openCommandPalette("files")}
                     />
                   </>
                 }
@@ -247,15 +251,16 @@ export function DocumentWorkspace() {
               })()}
             </View>
 
-            {/* Persistent lazy-mounted SourceEditor (prevents Editor unmount leaks & instant Ctrl+E) */}
-            <If when={sourceEverMounted()}>
-              <View
-                style={{ display: isSourceActive() ? "flex" : "none" }}
-                class="flex-1 min-h-0 flex-col"
-              >
-                <SourceEditor tabId={activeTabId()} active={isSourceActive()} />
-              </View>
-            </If>
+            <Each of={sourceTabs()} key={(id: string) => id}>
+              {(id) => {
+                const showing = () => isSourceActive() && activeTabId() === id();
+                return (
+                  <View style={{ display: showing() ? "flex" : "none" }} class="flex-1 min-h-0 flex-col">
+                    <SourceEditor tabId={id()} active={showing()} />
+                  </View>
+                );
+              }}
+            </Each>
           </View>
         )}
       </If>

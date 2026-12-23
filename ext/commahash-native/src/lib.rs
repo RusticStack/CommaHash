@@ -7,6 +7,7 @@ mod csv;
 mod export;
 mod markdown;
 mod system;
+mod textio;
 mod vault;
 
 use nsh_core::prelude::*;
@@ -24,6 +25,7 @@ pub use markdown::{
 pub use system::{
     NativeDefaultAppsStatus, NativeFileFormatStatus, NativeRegisterResult, SystemNative,
 };
+pub use textio::{NativeTextFormat, TextNative};
 pub use vault::{
     NativeSubdirEntry, NativeVaultAsset, NativeVaultFile, NativeVaultNode, NativeVaultScanResult,
     VaultNative,
@@ -39,6 +41,7 @@ fn native(registry: &mut Registry) {
         .module::<MarkdownNative>()
         .module::<ExportNative>()
         .module::<SystemNative>()
+        .module::<TextNative>()
         .module::<VaultNative>();
 }
 
@@ -151,7 +154,7 @@ mod bench_tests {
             assert_eq!(s10.query_view(String::new(), 2, true), 10_000);
         });
         run_bench("csv10k serialize", || {
-            assert!(!s10.serialize().is_empty());
+            assert!(!s10.serialize().unwrap().is_empty());
         });
 
         let mut s25 = CsvSheet::new(String::new(), None, None);
@@ -165,7 +168,7 @@ mod bench_tests {
             assert_eq!(s25.query_view("Europe".to_owned(), -1, true), 5_000);
         });
         run_bench("csv25k serialize", || {
-            assert!(!s25.serialize().is_empty());
+            assert!(!s25.serialize().unwrap().is_empty());
         });
 
         let mut s50 = CsvSheet::new(String::new(), None, None);
@@ -217,9 +220,12 @@ mod bench_tests {
         });
         let direct_save_path = std::env::temp_dir().join("commahash-bench-csv50k.csv");
         run_bench("csv50k direct-to-disk Rust BufWriter save", || {
-            let written =
-                csv::write_csv_data_to_file(s50.data_ref(), &direct_save_path.to_string_lossy())
-                    .expect("write csv50k");
+            let written = csv::write_csv_data_to_file(
+                s50.data_ref(),
+                &direct_save_path.to_string_lossy(),
+                &NativeTextFormat::default(),
+            )
+            .expect("write csv50k");
             assert!(written > 4_000_000);
         });
         let _ = std::fs::remove_file(&direct_save_path);

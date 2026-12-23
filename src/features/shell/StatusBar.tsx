@@ -94,7 +94,7 @@ export function StatusBar() {
           class="px-1.5"
         >
           <Text class="font-mono text-xs text-muted-foreground/70">
-            {keymap.label("mod+p")}
+            {keymap.label("mod+shift+p")}
           </Text>
         </Button>
       </View>

@@ -26,6 +26,7 @@ export { Icon, iconDataUri, type ColorToken, type IconName, type IconProps, type
 export { Field, Input, Textarea, type FieldProps, type InputProps, type TextareaProps } from "./Input";
 export { animateLayoutChange, motionClass, motionDuration } from "./motion";
 export {
+  chooseAction,
   confirmAction,
   ContextMenu,
   Dialog,

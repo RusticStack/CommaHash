@@ -1,12 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
-import {
-  combineFrontmatter,
-  extractFrontmatter,
-  parseYamlProperties,
-  serializeFrontmatter,
-  type FrontmatterProperty,
-} from "../../lib/obsidian";
-import { tabContent, tabRawFrontmatterYaml } from "../../store";
+import { parseYamlProperties, type FrontmatterProperty } from "../../lib/obsidian";
+import { tabRawFrontmatterYaml } from "../../store";
 import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
 
@@ -16,7 +10,8 @@ import { motionClass } from "../../ui/motion";
  */
 export function FrontmatterBar(props: {
   tabId: string;
-  onUpdateSource: (nextSource: string) => void;
+  /** Sets a property, or removes it with `null`. */
+  onEditProperty: (key: string, value: FrontmatterProperty["value"] | null) => void;
 }) {
   const expanded = signal(false);
   const adding = signal(false);
@@ -29,13 +24,6 @@ export function FrontmatterBar(props: {
     return y ? parseYamlProperties(y) : [];
   });
 
-  const commitProperties = (nextProps: FrontmatterProperty[]) => {
-    const yaml = serializeFrontmatter(nextProps);
-    const { body } = extractFrontmatter(tabContent(props.tabId));
-    const updated = combineFrontmatter(yaml || null, body);
-    props.onUpdateSource(updated);
-  };
-
   const addProperty = () => {
     const k = newKey().trim().replace(/[^A-Za-z0-9_.-]/g, "-");
     const v = newVal().trim();
@@ -47,15 +35,10 @@ export function FrontmatterBar(props: {
             .map((s) => s.trim())
             .filter(Boolean)
         : v;
-    const existing = properties().filter((p) => p.key !== k);
-    commitProperties([...existing, { key: k, value }]);
+    props.onEditProperty(k, value);
     newKey.set("");
     newVal.set("");
     adding.set(false);
-  };
-
-  const removeProperty = (key: string) => {
-    commitProperties(properties().filter((p) => p.key !== key));
   };
 
   return (
@@ -144,7 +127,7 @@ export function FrontmatterBar(props: {
                       icon="x"
                       size="xs"
                       accessibilityLabel={`Remove property ${prop().key}`}
-                      onPress={() => removeProperty(prop().key)}
+                      onPress={() => props.onEditProperty(prop().key, null)}
                     />
                   </View>
                 )}

@@ -1,37 +1,55 @@
-import { cleanup, Clipboard, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, effect, keymap, Scroll, signal, Text, untracked, View, type InputRef } from "nsh";
 import {
   addColumnAfter,
   addRowAfter,
   chain,
   command,
   createRichEditor,
+  defineExtension,
   deleteColumn,
+  deleteRange,
   deleteRow,
   deleteTable,
   Details,
   extendMarkRange,
   insertContent,
+  insertContentAt,
   insertTable,
+  insertText,
   markdown,
   redo,
   RichEditor,
+  RichEditorPlugin,
+  setTextSelection,
   StarterKit,
   TableKit,
   undo,
   type RichEditorPastedFiles,
   type RichEditorRef,
+  type RichEditorSession,
+  type RichNodeJSON,
+  type RichRange,
 } from "nsh/base";
-import { fileUriToPath, isImageFile, resolveImageSource } from "../../lib/files";
-import { combineFrontmatter, extractFrontmatter } from "../../lib/obsidian";
-import { saveImageAsset } from "../../lib/vaultFs";
+import { resolveImageSource } from "../../lib/files";
+import { findMatches } from "../../lib/find";
+import { LiveMarkdownBridge } from "../../lib/liveMarkdown";
 import {
+  extractFrontmatter,
+  withProperty,
+  type FrontmatterProperty,
+} from "../../lib/obsidian";
+import {
+  activeTabId,
+  dialogOpen,
   markTabDirty,
-  refreshVault,
+  openDroppedFiles,
   registerTabFlush,
+  setFileDragOver,
   tabContent,
   tabExternalRevision,
   tabPath,
   tabTitle,
+  tabViewMode,
   updateTabContent,
   vaultAssetIndex,
   vaultRoot,
@@ -51,8 +69,61 @@ import {
   ToolbarSeparator,
 } from "../../ui";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
+import { bindFindKey, FindBar } from "./FindBar";
 import { FrontmatterBar } from "./FrontmatterBar";
 import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
+import {
+  addClipboardImage,
+  addImageData,
+  addImageFiles,
+  type InsertableImage,
+} from "./noteImages";
+
+interface TextLine {
+  from: number;
+  text: string;
+  /** A line of a code block. */
+  inCode: boolean;
+  /** The pieces of code in the line. */
+  code: RichRange[];
+}
+
+interface Match extends RichRange {
+  /** What is marked for it. */
+  marked: RichRange;
+}
+
+/** Every line of text in the document and where it starts: images and line breaks end one. */
+function textLines(doc: RichNodeJSON): TextLine[] {
+  const lines: TextLine[] = [];
+  // Gives back the position after the node, which starts at `at`.
+  const visit = (node: RichNodeJSON, at: number): number => {
+    if (node.type === "image" || node.type === "hardBreak" || node.type === "horizontalRule") return at + 1;
+    const inCode = node.type === "codeBlock";
+    let next = at + 1;
+    let open = false;
+    for (const child of node.content ?? []) {
+      if (child.type !== "text") {
+        next = visit(child, next);
+        open = false;
+        continue;
+      }
+      (child.text ?? "").split("\n").forEach((text, i) => {
+        if (i > 0) next++;
+        if (open && i === 0) lines[lines.length - 1].text += text;
+        else lines.push({ from: next, text, inCode, code: [] });
+        if (child.marks?.some((mark) => mark.type === "code")) {
+          lines[lines.length - 1].code.push({ from: next, to: next + text.length });
+        }
+        next += text.length;
+      });
+      open = true;
+    }
+    return next + 1;
+  };
+  visit(doc, -1);
+  return lines;
+}
 
 /**
  * Calm, content-first rich-text / live-preview Markdown editor.
@@ -60,25 +131,53 @@ import { InsertImageDialog, InsertLinkDialog } from "./ImageDialogs";
  * while text selection reveals the contextual floating bubble menu automatically.
  */
 export function MarkdownLiveEditor(props: { tabId: string }) {
-  const initial = extractFrontmatter(tabContent(props.tabId));
-  let lastRawYaml: string | null = initial.rawYaml;
-  let lastAppliedBody: string = initial.body;
+  const extensions = [
+    StarterKit.configure({
+      heading: { levels: [1, 2, 3, 4] },
+    }),
+    TableKit.configure({
+      table: { resizable: true, fullWidth: true },
+    }),
+    Details,
+    // The properties are in the document without showing in it: undo takes their changes back in turn with the text's.
+    defineExtension({
+      name: "properties",
+      addGlobalAttributes: () => [{ types: ["doc"], attributes: { properties: { default: null } } }],
+    }),
+  ];
+
+  // A second document, never shown: it tells how the editor writes a piece of Markdown.
+  let scratch: RichEditorSession | null = null;
+  const canonicalize = (text: string) => {
+    scratch ??= createRichEditor({ extensions, content: "", format: "markdown", editable: true });
+    scratch.setContent(text, "markdown");
+    return scratch.getMarkdown();
+  };
+
+  const resolveImage = (src: string) => {
+    const resolved = resolveImageSource(src, tabPath(props.tabId), vaultRoot(), vaultAssetIndex());
+    return resolved && resolved !== src ? resolved : null;
+  };
+
+  /** The source's properties block with the blank lines under it, exactly as written, and the body from its first text on. */
+  const splitSource = (source: string) => {
+    const body = extractFrontmatter(source).body.replace(/^(\r?\n)+/, "");
+    return { head: source.slice(0, source.length - body.length), body };
+  };
+
+  const opened = splitSource(tabContent(props.tabId));
+  let { head, body: lastAppliedBody } = opened;
+  // What the editor cannot hold (callouts, wikilinks, comments, the way lists are written) stays in the bridge.
+  let bridge = new LiveMarkdownBridge(lastAppliedBody, { canonicalize, resolveImage });
   let lastSyncedRevision = tabExternalRevision(props.tabId);
   let suppressOutgoing = false;
   let pendingSync = false;
+  let historyMoved = false;
+  let closed = false;
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
-  let editorRef: RichEditorRef | undefined;
 
   const session = createRichEditor({
-    extensions: [
-      StarterKit.configure({
-        heading: { levels: [1, 2, 3, 4] },
-      }),
-      TableKit.configure({
-        table: { resizable: true, fullWidth: true },
-      }),
-      Details,
-    ],
+    extensions,
     plugins: [
       markdown({
         blockRules: true,
@@ -86,11 +185,13 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         paste: true,
         copyAsMarkdown: true,
       }),
+      new RichEditorPlugin("find"),
     ],
-    content: initial.body,
+    content: bridge.editorText,
     format: "markdown",
     editable: true,
   });
+  bridge.setBaseline(session.getMarkdown());
 
   const rev = signal(session.revision);
   const formatBarOpen = signal(false);
@@ -105,10 +206,12 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     }
     if (!pendingSync) return;
     pendingSync = false;
-    const mdBody = session.getMarkdown();
-    lastAppliedBody = mdBody;
-    const combined = combineFrontmatter(lastRawYaml, mdBody);
-    updateTabContent(props.tabId, combined, { external: false, recordUndo: false });
+    if (historyMoved) {
+      historyMoved = false;
+      head = (session.doc.attrs?.properties as string | null) ?? opened.head;
+    }
+    lastAppliedBody = bridge.merge(session.getMarkdown());
+    updateTabContent(props.tabId, head + lastAppliedBody, { external: false, recordUndo: false });
   };
 
   registerTabFlush(props.tabId, flushMarkdownToStore);
@@ -117,8 +220,20 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     rev.set(revision);
   });
 
+  const stopHistory = session.on("transaction", (tr) => {
+    if ((tr as { origin?: string }).origin === "history") historyMoved = true;
+  });
+
+  /** Puts the properties block into the document: one step of its history. */
+  const setHead = (next: string) => {
+    if (next === head) return;
+    head = next;
+    session.dispatch({ steps: [{ stepType: "docAttr", attr: "properties", value: next }] });
+  };
+
   // Debounce full-document Markdown serialization during rapid typing (flushed synchronously on save/mode-switch/close)
   const stopUpdate = session.on("update", () => {
+    if (findOpen()) findAgainSoon();
     if (suppressOutgoing) return;
     pendingSync = true;
     markTabDirty(props.tabId);
@@ -136,13 +251,15 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       syncTimer = null;
     }
     pendingSync = false;
-    const parsed = extractFrontmatter(tabContent(props.tabId));
-    lastRawYaml = parsed.rawYaml;
-    if (parsed.body === lastAppliedBody) return;
-    lastAppliedBody = parsed.body;
+    const next = splitSource(tabContent(props.tabId));
+    setHead(next.head);
+    if (next.body === lastAppliedBody) return;
+    lastAppliedBody = next.body;
+    bridge = new LiveMarkdownBridge(next.body, { canonicalize, resolveImage });
     suppressOutgoing = true;
     try {
-      session.setContent(parsed.body, "markdown");
+      session.setContent(bridge.editorText, "markdown");
+      bridge.setBaseline(session.getMarkdown());
     } finally {
       suppressOutgoing = false;
     }
@@ -150,11 +267,15 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   });
 
   cleanup(() => {
+    closed = true;
     flushMarkdownToStore();
     registerTabFlush(props.tabId, null);
     stopRev();
+    stopHistory();
     stopUpdate();
+    if (findTimer) clearTimeout(findTimer);
     session.dispose();
+    scratch?.dispose();
   });
 
   const isMarkOrNodeActive = (name: string, attrs?: Record<string, unknown>) => {
@@ -176,83 +297,228 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   };
   const inTable = () => isMarkOrNodeActive("table");
 
-  const hasTextSelection = () => {
+  const hasSelectedText = () => {
     rev();
-    try {
-      const sel = session.selection;
-      return sel && typeof sel.from === "number" && typeof sel.to === "number" && sel.to > sel.from;
-    } catch {
-      return false;
-    }
+    const { type, anchor, head: end } = session.selection;
+    return type === "all" ? !session.isEmpty : type === "text" && anchor !== end;
+  };
+
+  /** The selected text of every line the selection touches, without the spaces around it and a callout's `[!type]`. */
+  const selectedRuns = (): { from: number; to: number; text: string }[] => {
+    if (!hasSelectedText()) return [];
+    const { type, anchor = 0, head: end = 0 } = session.selection;
+    const [first, last] = type === "all" ? [0, Infinity] : [Math.min(anchor, end), Math.max(anchor, end)];
+    // Code blocks take no marks.
+    const lines = textLines(session.doc).filter((line) => !line.inCode);
+    return lines.flatMap((line) => {
+      const callout = /^\s*\[![\w-]+\][+-]?/.exec(line.text)?.[0].length ?? 0;
+      const start = Math.max(first - line.from, callout);
+      const selected = line.text.slice(start, Math.max(start, last - line.from));
+      const text = selected.trim();
+      if (text === "") return [];
+      const from = line.from + start + (selected.length - selected.trimStart().length);
+      return [{ from, to: from + text.length, text }];
+    });
   };
 
   const insertImageAtCaret = (src: string, alt: string, width?: number) => {
-    const resolved = resolveImageSource(src, tabPath(props.tabId), vaultRoot(), vaultAssetIndex());
-    const attrs: Record<string, unknown> = { src: resolved || src, alt };
-    if (width) attrs.width = width;
-    session.run(command("setImage", attrs));
+    const uri = resolveImage(src);
+    // The note keeps the path as it is written; the editor needs a URI it can load.
+    if (uri) bridge.registerImage(uri, src);
+    session.run(command("setImage", { src: uri ?? src, alt: width ? `${alt}|${width}` : alt }));
     session.focus();
   };
 
-  const handlePasteFiles = async (paste: RichEditorPastedFiles) => {
-    for (const file of paste.files) {
-      if (!file.mime.startsWith("image/")) continue;
-      try {
-        const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), file.data, file.mime, file.name);
-        await refreshVault();
-        insertImageAtCaret(saved.markdownSrc, file.name.replace(/\.[^.]+$/, "") || "Pasted image");
-        showToast("Pasted image saved to assets", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
-      } catch (err) {
-        showToast("Could not save pasted image", {
-          description: err instanceof Error ? err.message : String(err),
-          tone: "danger",
-        });
-      }
-    }
-    if (paste.uris.length > 0) {
-      await handleDroppedImages(paste.uris);
-    }
+  const insertImages = (images: InsertableImage[]) => {
+    if (closed) return; // Another tab came up while the image was copied.
+    for (const image of images) insertImageAtCaret(image.src, image.alt);
   };
 
-  const handleDroppedImages = async (uris: string[]) => {
-    const fs = await import("fs/promises");
-    for (const uri of uris) {
-      const localPath = fileUriToPath(uri);
-      if (!isImageFile(localPath)) continue;
-      try {
-        const bytes = await fs.readFile(localPath);
-        const name = localPath.split(/[\\/]/).pop() ?? "image.png";
-        const ext = name.includes(".") ? `.${name.split(".").pop()}` : ".png";
-        const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), bytes, ext, name);
-        await refreshVault();
-        insertImageAtCaret(saved.markdownSrc, name.replace(/\.[^.]+$/, ""));
-        showToast("Inserted dropped image", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
-      } catch {
-        // Ignore unreadable image
-      }
+  const handleFiles = (uris: string[]) =>
+    openDroppedFiles(uris, async (images) => insertImages(await addImageFiles(props.tabId, images)));
+
+  const handlePasteFiles = async (paste: RichEditorPastedFiles) => {
+    // Office copies a picture of the text along with the text.
+    if (paste.uris.length === 0 && paste.text.trim()) {
+      session.run(insertContent(paste.text, "markdown"));
+      return;
     }
+    for (const pasted of paste.files) {
+      if (!pasted.mime.startsWith("image/")) continue;
+      const image = await addImageData(props.tabId, pasted.data, pasted.mime, pasted.name);
+      if (image) insertImages([image]);
+    }
+    for (const file of paste.tooLarge) {
+      showToast("The pasted file is too large", { description: file.name, tone: "warning" });
+    }
+    if (paste.uris.length > 0) await handleFiles(paste.uris);
   };
 
   const pasteClipboardImageCommand = async () => {
-    try {
-      const clip = await Clipboard.readImage();
-      if (!clip) {
-        showToast("Clipboard has no image", { tone: "warning", timeout: 2200 });
-        return;
-      }
-      const resp = await fetch(clip.url);
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      const saved = await saveImageAsset(vaultRoot(), tabPath(props.tabId), bytes, "image/png", "pasted");
-      await refreshVault();
-      insertImageAtCaret(saved.markdownSrc, "Pasted image");
-      showToast("Pasted image into document", { description: saved.markdownSrc, tone: "success", timeout: 2200 });
-    } catch (err) {
-      showToast("Clipboard paste failed", {
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-    }
+    const image = await addClipboardImage(props.tabId);
+    if (image) insertImages([image]);
   };
+
+  /** Puts Markdown marks the editor has no style of its own for around the selected text, or takes them away. */
+  const toggleMarkup = (open: string, close: string) => {
+    if (!hasSelectedText()) {
+      const { head: caret } = session.selection;
+      session.run(insertText(open + close));
+      if (typeof caret === "number") session.run(setTextSelection(caret + open.length));
+      session.focus();
+      return;
+    }
+    // Marks end with their line, so each one gets its own. The last goes first: it moves no other.
+    const runs = selectedRuns().reverse();
+    if (runs.length === 0) return;
+    const inner = (text: string) => text.slice(open.length, text.length - close.length);
+    const isMarked = ({ text }: { text: string }) =>
+      text.length > open.length + close.length &&
+      text.startsWith(open) &&
+      text.endsWith(close) &&
+      !inner(text).includes(open);
+    const marking = !runs.every(isMarked);
+    let grown = 0;
+    const steps = runs.flatMap((run) => {
+      if (marking && isMarked(run)) return [];
+      // Marks do not nest: those within the text go.
+      const old = [...run.text.matchAll(open === close ? new RegExp(open, "g") : new RegExp(`${open}|${close}`, "g"))];
+      const removed = old.reverse().map(([mark], i) => {
+        const from = run.from + (old[i].index ?? 0);
+        grown -= mark.length;
+        return deleteRange({ from, to: from + mark.length });
+      });
+      if (!marking) return removed;
+      grown += open.length + close.length;
+      return [
+        insertContentAt(run.to, close, { updateSelection: false }),
+        ...removed,
+        insertContentAt(run.from, open, { updateSelection: false }),
+      ];
+    });
+    session.run(chain([...steps, setTextSelection(runs[runs.length - 1].from, runs[0].to + grown)]));
+    session.focus();
+  };
+
+  const editProperty = (key: string, value: FrontmatterProperty["value"] | null) => {
+    flushMarkdownToStore();
+    setHead(splitSource(withProperty(tabContent(props.tabId), key, value)).head);
+    pendingSync = true;
+    flushMarkdownToStore();
+  };
+
+  /* ── Find ── */
+
+  const showing = () => activeTabId() === props.tabId && tabViewMode(props.tabId) === "live";
+  let editorRef: RichEditorRef | undefined;
+  let findInput: InputRef | undefined;
+  let findTimer: ReturnType<typeof setTimeout> | null = null;
+  const findOpen = signal(false);
+  const findQuery = signal("");
+  const matches = signal<Match[]>([]);
+  const currentMatch = signal<number | null>(null);
+
+  const drawMatches = () => {
+    const at = currentMatch() ?? 0;
+    const current = matches()[at];
+    // A letter can be in a long note ten thousand times: those around the current match are drawn.
+    const near = matches().slice(Math.max(0, at - 500), at + 500);
+    session.setDecorations(
+      "find",
+      near
+        // The same piece of code can hold more matches than the current one.
+        .filter((match) => match === current || match.marked.from !== current.marked.from)
+        .map((match) => ({
+          ...match.marked,
+          kind: "inline",
+          attrs: { class: match === current ? "bg-find-current text-highlight-foreground" : "bg-find-match" },
+        })),
+    );
+  };
+
+  /** Finds the query in the note as it is now. The match at or after `near` becomes the current one. */
+  const findAgain = (near: number) => {
+    const query = findQuery();
+    const found =
+      query.trim() === ""
+        ? []
+        : textLines(session.doc).flatMap((line) =>
+            findMatches(line.text, query).map((at) => {
+              const from = line.from + at;
+              const to = from + query.length;
+              // Code in a line is marked as a whole: its box would come apart otherwise.
+              const code = line.code.filter((piece) => piece.from < to && piece.to > from);
+              const marked = {
+                from: Math.min(from, ...code.map((piece) => piece.from)),
+                to: Math.max(to, ...code.map((piece) => piece.to)),
+              };
+              return { from, to, marked };
+            }),
+          );
+    matches.set(found);
+    currentMatch.set(found.length > 0 ? Math.max(0, found.findIndex((match) => match.from >= near)) : null);
+    drawMatches();
+  };
+
+  const placeOfFind = () => matches()[currentMatch() ?? 0]?.from ?? Math.min(session.selection.anchor ?? 0, session.selection.head ?? 0);
+
+  const findAgainSoon = () => {
+    if (findTimer) clearTimeout(findTimer);
+    findTimer = setTimeout(() => findAgain(placeOfFind()), 150);
+  };
+
+  const showCurrentMatch = () => {
+    const match = matches()[currentMatch() ?? -1];
+    if (match) editorRef?.scrollToPosition(match.from, { block: "center" });
+  };
+
+  const setFindQuery = (query: string) => {
+    findQuery.set(query);
+    findAgain(placeOfFind());
+    showCurrentMatch();
+  };
+
+  const stepMatch = (by: 1 | -1) => {
+    const count = matches().length;
+    if (count === 0) return;
+    currentMatch.update((at) => ((at ?? 0) + by + count) % count);
+    drawMatches();
+    showCurrentMatch();
+  };
+
+  const openFind = () => {
+    findOpen.set(true);
+    findInput?.focus();
+  };
+
+  /** Leaves the match the user got to selected. */
+  const closeFind = () => {
+    const match = matches()[currentMatch() ?? -1];
+    if (findTimer) clearTimeout(findTimer);
+    findOpen.set(false);
+    findQuery.set("");
+    matches.set([]);
+    currentMatch.set(null);
+    session.setDecorations("find", []);
+    if (match) session.run(setTextSelection(match.from, match.to));
+    session.focus();
+  };
+
+  bindFindKey(showing, openFind);
+
+  // While the editor has the focus it takes these keys itself. A press on a property leaves the focus elsewhere.
+  effect(() => {
+    if (!showing()) return;
+    const step = (command: typeof undo) => () => {
+      if (!untracked(dialogOpen)) session.run(command());
+    };
+    const unbind = [
+      keymap.bind("mod+z", step(undo), { when: "notEditing" }),
+      keymap.bind("mod+y", step(redo), { when: "notEditing" }),
+      keymap.bind("mod+shift+z", step(redo), { when: "notEditing" }),
+    ];
+    return () => unbind.forEach((stop) => stop());
+  });
 
   const applyLink = (link: { href: string; label?: string }) => {
     if (link.label) {
@@ -289,6 +555,15 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
             accessibilityLabel="Toggle formatting toolbar"
             tooltip="Show or hide formatting controls"
             testID="toggle-format-bar"
+          />
+          <Toggle
+            pressed={findOpen()}
+            onChange={(on) => (on ? openFind() : closeFind())}
+            icon="search"
+            label="Find"
+            size="xs"
+            accessibilityLabel="Find in note"
+            tooltip={`Find (${keymap.label("mod+f")})`}
           />
 
           <Menu
@@ -382,6 +657,20 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
+      <If when={findOpen()}>
+        <FindBar
+          ref={(input) => (findInput = input)}
+          query={findQuery()}
+          onQueryChange={setFindQuery}
+          placeholder="Find in note…"
+          count={matches().length}
+          current={currentMatch()}
+          onNext={() => stepMatch(1)}
+          onPrevious={() => stepMatch(-1)}
+          onClose={closeFind}
+        />
+      </If>
+
       {/* Collapsible Contextual Formatting Drawer (hidden by default to maximize calm writing space) */}
       <If when={formatBarOpen()}>
         <View class="mx-4 mb-2 rounded-(--radius) bg-card/80 px-2 py-1">
@@ -428,9 +717,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                   size="xs"
                   accessibilityLabel="Italic"
                 />
-                <Toggle
-                  pressed={isMarkOrNodeActive("underline")}
-                  onChange={() => session.run(command("toggleUnderline"))}
+                <IconButton
+                  onPress={() => toggleMarkup("<u>", "</u>")}
                   icon="underline"
                   size="xs"
                   accessibilityLabel="Underline"
@@ -442,9 +730,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                   size="xs"
                   accessibilityLabel="Strikethrough"
                 />
-                <Toggle
-                  pressed={isMarkOrNodeActive("highlight")}
-                  onChange={() => session.run(command("toggleHighlight"))}
+                <IconButton
+                  onPress={() => toggleMarkup("==", "==")}
                   icon="highlighter"
                   size="xs"
                   accessibilityLabel="Highlight"
@@ -509,19 +796,17 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         onFileDragLeave={() => dropActive.set(false)}
         onFileDrop={(e) => {
           dropActive.set(false);
-          if (e.uris.length > 0) void handleDroppedImages(e.uris);
+          setFileDragOver(false);
+          if (e.uris.length > 0) void handleFiles(e.uris);
         }}
       >
         <FrontmatterBar
           tabId={props.tabId}
-          onUpdateSource={(next) => {
-            flushMarkdownToStore();
-            updateTabContent(props.tabId, next, { external: true });
-          }}
+          onEditProperty={editProperty}
         />
 
         <RichEditor
-          ref={(r) => (editorRef = r)}
+          ref={(ref) => (editorRef = ref)}
           editor={session}
           autoCorrect
           autoCapitalize="sentences"
@@ -529,14 +814,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
           accessibilityLabel={`Rich editor for ${tabTitle(props.tabId)}`}
           scrollMargin={{ top: 28, bottom: 32 }}
           onPasteFiles={({ paste }) => void handlePasteFiles(paste)}
-          onFileDragEnter={() => dropActive.set(true)}
-          onFileDragLeave={() => dropActive.set(false)}
-          onFileDrop={(e) => {
-            dropActive.set(false);
-            if (e.uris.length > 0) void handleDroppedImages(e.uris);
-          }}
           bubbleMenu={
-            hasTextSelection() ? (
+            hasSelectedText() ? (
               <View class="flex-row items-center gap-0.5 rounded-(--radius-lg) border border-border/65 bg-popover p-1 shadow-xl">
                 <Toggle
                   pressed={isMarkOrNodeActive("bold")}
@@ -559,9 +838,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                   size="xs"
                   accessibilityLabel="Code"
                 />
-                <Toggle
-                  pressed={isMarkOrNodeActive("highlight")}
-                  onChange={() => session.run(command("toggleHighlight"))}
+                <IconButton
+                  onPress={() => toggleMarkup("==", "==")}
                   icon="highlighter"
                   size="xs"
                   accessibilityLabel="Highlight"
@@ -631,7 +909,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         <If when={dropActive()}>
           <View class="pointer-events-none absolute inset-4 items-center justify-center rounded-(--radius-lg) border-2 border-dashed border-primary/70 bg-accent/20">
             <Text class="text-sm font-medium text-accent-foreground">
-              Drop image to embed into document
+              Drop an image to add it here, or a document to open it
             </Text>
           </View>
         </If>
@@ -639,6 +917,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
       <If when={imageDialogOpen()}>
         <InsertImageDialog
+          tabId={props.tabId}
           open={imageDialogOpen()}
           onOpenChange={imageDialogOpen.set}
           onInsert={(img) => insertImageAtCaret(img.src, img.alt, img.width)}

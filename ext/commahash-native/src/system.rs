@@ -9,8 +9,11 @@
 //! - **macOS:** LaunchServices registration (`lsregister`) + LaunchServices preference inspection.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use nsh_core::prelude::*;
+
+use crate::vault::classify_doc_ext;
 
 /// Supported format metadata entry.
 struct FormatDef {
@@ -48,6 +51,12 @@ const FORMAT_DEFS: &[FormatDef] = &[
     FormatDef {
         ext: ".mkd",
         label: "Markdown (.mkd)",
+        group: "markdown",
+        default_checked: true,
+    },
+    FormatDef {
+        ext: ".mkdn",
+        label: "Markdown (.mkdn)",
         group: "markdown",
         default_checked: true,
     },
@@ -160,47 +169,235 @@ fn find_format_def(ext: &str) -> Option<&'static FormatDef> {
 }
 
 fn is_supported_launch_doc(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let dotted = format!(".{}", ext.to_ascii_lowercase());
-    FORMAT_DEFS.iter().any(|d| d.ext == dotted)
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| classify_doc_ext(name).is_some())
+}
+
+/// Drops the verbatim prefix Windows' `canonicalize` adds (`\\?\C:\a`, `\\?\UNC\server\share`), which other
+/// programs do not take.
+fn without_verbatim_prefix(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
+}
+
+/// The one path of the file `path` names, through links, junctions, mapped drives and letter case; the
+/// absolute path itself when there is no such file.
+fn canonical_path(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    without_verbatim_prefix(&resolved.to_string_lossy())
+}
+
+/// The documents among the command-line arguments, as absolute paths written the way they were given
+/// (the host reports the same launch with these paths), each file once.
+fn launch_documents(args: impl Iterator<Item = String>, cwd: Option<&Path>) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for arg in args {
+        let arg = arg.trim();
+        if arg.is_empty() || arg.starts_with('-') {
+            continue;
+        }
+        let path = cwd.map_or_else(|| PathBuf::from(arg), |base| base.join(arg));
+        if !path.is_file() || !is_supported_launch_doc(&path) {
+            continue;
+        }
+        let identity = canonical_path(&path);
+        if seen.contains(&identity) {
+            continue;
+        }
+        seen.push(identity);
+        let absolute = std::path::absolute(&path).unwrap_or(path);
+        out.push(absolute.to_string_lossy().into_owned());
+    }
+    out
 }
 
 /// Returns supported document file paths passed on cold launch via OS command-line arguments.
 fn collect_launch_file_args() -> Vec<String> {
-    let cwd = std::env::current_dir().ok();
-    let mut out = Vec::new();
-    for raw in std::env::args_os().skip(1) {
-        let Some(s) = raw.to_str() else {
-            continue;
-        };
-        let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.starts_with('-') {
-            continue;
-        }
-        let candidate = PathBuf::from(trimmed);
-        let resolved = if candidate.is_absolute() {
-            candidate
-        } else if let Some(ref base) = cwd {
-            base.join(candidate)
+    let args = std::env::args_os()
+        .skip(1)
+        .filter_map(|arg| arg.into_string().ok());
+    launch_documents(args, std::env::current_dir().ok().as_deref())
+}
+
+/* ── File Manager & Recycle Bin ── */
+
+fn run_quietly(command: &mut Command) -> Result<(), String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if message.is_empty() {
+        format!("the system command ended with {}", output.status)
+    } else {
+        message
+    })
+}
+
+/// Shows the file in the system's file manager, selected in its folder.
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("The file no longer exists.".to_owned());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // Explorer reads its command line itself: the quotes go around the path, not around the
+        // whole `/select,` argument as `arg` would put them. A Windows path has no quotes in it.
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_quietly(Command::new("open").arg("-R").arg(path))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let uri = format!("file://{}", percent_encode_path(&path.to_string_lossy()));
+        let shown = run_quietly(Command::new("dbus-send").args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{uri}"),
+            "string:",
+        ]));
+        shown.or_else(|_| run_quietly(Command::new("xdg-open").arg(path.parent().unwrap_or(path))))
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "windows", target_os = "macos"))))]
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(char::from(b));
         } else {
-            candidate
-        };
-        if resolved.is_file() && is_supported_launch_doc(&resolved) {
-            let final_path = resolved.canonicalize().unwrap_or(resolved);
-            // Strip Windows verbatim `\\?\` prefix so paths stay clean in tabs and sidebar
-            let display = final_path.to_string_lossy();
-            let clean = display.strip_prefix(r"\\?\").unwrap_or(&display).to_owned();
-            if !out
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
-            {
-                out.push(clean);
-            }
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
+}
+
+/// Moves the file to the Recycle Bin (the Trash), from where it can be restored.
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("The file no longer exists.".to_owned());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The path goes through the environment, so no character in it is read as PowerShell.
+        run_quietly(
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; \
+                     [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:COMMAHASH_TRASH_PATH, \
+                     'OnlyErrorDialogs', 'SendToRecycleBin')",
+                ])
+                .env("COMMAHASH_TRASH_PATH", path)
+                .creation_flags(CREATE_NO_WINDOW),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_quietly(Command::new("osascript").args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)",
+            "-e",
+            "end run",
+            &path.to_string_lossy(),
+        ]))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        run_quietly(Command::new("gio").args(["trash", "--"]).arg(path))
+    }
+}
+
+/* ── Native File Dialogs ── */
+
+/// A file dialog of the system, which knows the paths of what is picked.
+#[cfg(target_os = "windows")]
+fn file_dialog(title: &str, directory: &str) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().set_title(title);
+    if Path::new(directory).is_dir() {
+        dialog.set_directory(directory)
+    } else {
+        dialog
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_documents(directory: &str) -> Vec<String> {
+    let extensions = |group: &str| -> Vec<&str> {
+        FORMAT_DEFS
+            .iter()
+            .filter(|d| group.is_empty() || d.group == group)
+            .map(|d| d.ext.trim_start_matches('.'))
+            .collect()
+    };
+    file_dialog("Open files", directory)
+        .add_filter("Documents and tables", &extensions(""))
+        .add_filter("Markdown", &extensions("markdown"))
+        .add_filter("CSV and TSV", &extensions("csv"))
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder(directory: &str) -> Option<String> {
+    file_dialog("Open vault folder", directory)
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn pick_save_path(directory: &str, file_name: &str, extension: &str) -> Option<String> {
+    file_dialog("Save as", directory)
+        .set_file_name(file_name)
+        .add_filter(extension.to_ascii_uppercase(), &[extension])
+        .add_filter("All files", &["*"])
+        .save_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_documents(_directory: &str) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_folder(_directory: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_save_path(_directory: &str, _file_name: &str, _extension: &str) -> Option<String> {
+    None
 }
 
 /* ── Windows Implementation (instant in-process HKCU via winreg — zero subprocess spawns) ── */
@@ -1016,6 +1213,79 @@ impl SystemNative {
             .await
             .map_err(|err| format!("Failed to open OS settings: {err}"))
     }
+
+    /// The one path of the file `path` names, through links, mapped drives and letter case, so that two
+    /// ways to write a path can be told to be the same file.
+    pub async fn canonical_path_async(path: String) -> Result<String, String> {
+        blocking(move || canonical_path(Path::new(&path)))
+            .await
+            .map_err(|err| format!("Failed to resolve the path: {err}"))
+    }
+
+    /// Shows a file in Explorer, Finder or the Linux file manager, selected in its folder.
+    pub async fn reveal_file(path: String) -> Result<(), String> {
+        blocking(move || reveal_in_file_manager(Path::new(&path)))
+            .await
+            .map_err(|err| format!("Failed to show the file: {err}"))?
+    }
+
+    /// Copies a file of any size. Fails when `target` exists.
+    pub async fn copy_file(source: String, target: String) -> Result<(), String> {
+        blocking(move || {
+            let mut from = std::fs::File::open(&source)?;
+            let mut to = std::fs::File::create_new(&target)?;
+            std::io::copy(&mut from, &mut to).map(|_| ())
+        })
+        .await
+        .map_err(|err| format!("Failed to copy the file: {err}"))?
+        .map_err(|err| format!("Failed to copy the file: {err}"))
+    }
+
+    /// Whether two files hold the same bytes.
+    pub async fn same_contents(first: String, second: String) -> Result<bool, String> {
+        blocking(move || Ok(std::fs::read(&first)? == std::fs::read(&second)?))
+            .await
+            .map_err(|err| format!("Failed to compare the files: {err}"))?
+            .map_err(|err: std::io::Error| format!("Failed to compare the files: {err}"))
+    }
+
+    /// Moves a file to the Recycle Bin or Trash.
+    pub async fn trash_file(path: String) -> Result<(), String> {
+        blocking(move || move_to_trash(Path::new(&path)))
+            .await
+            .map_err(|err| format!("Failed to delete the file: {err}"))?
+    }
+
+    /// Whether `pickDocuments`, `pickFolder` and `pickSavePath` show a dialog on this system.
+    pub fn has_native_dialogs() -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    /// Asks for documents to open. Resolves with their paths, none when the dialog is cancelled.
+    pub async fn pick_documents(directory: String) -> Result<Vec<String>, String> {
+        blocking(move || pick_documents(&directory))
+            .await
+            .map_err(|err| format!("Failed to show the dialog: {err}"))
+    }
+
+    /// Asks for a folder. Resolves with `null` when the dialog is cancelled.
+    pub async fn pick_folder(directory: String) -> Result<Option<String>, String> {
+        blocking(move || pick_folder(&directory))
+            .await
+            .map_err(|err| format!("Failed to show the dialog: {err}"))
+    }
+
+    /// Asks where to save a file; the dialog itself asks before a file is replaced. Resolves with
+    /// `null` when it is cancelled.
+    pub async fn pick_save_path(
+        directory: String,
+        file_name: String,
+        extension: String,
+    ) -> Result<Option<String>, String> {
+        blocking(move || pick_save_path(&directory, &file_name, &extension))
+            .await
+            .map_err(|err| format!("Failed to show the dialog: {err}"))
+    }
 }
 
 #[cfg(test)]
@@ -1024,7 +1294,6 @@ mod tests {
 
     #[test]
     fn recognizes_all_supported_format_defs_and_safely_guards_dev_runtime() {
-        assert_eq!(FORMAT_DEFS.len(), 8);
         assert!(find_format_def(".md").is_some());
         assert!(find_format_def("CSV").is_some());
         assert!(find_format_def(".exe").is_none());
@@ -1038,11 +1307,49 @@ mod tests {
         };
         let status = os_impl::get_status();
         assert_eq!(status.platform, expected_os);
-        assert_eq!(status.formats.len(), 8);
+        assert_eq!(status.formats.len(), FORMAT_DEFS.len());
         // Unit test binary must be classified as dev/test runtime so tests never touch HKCU
         assert!(status.is_dev_runtime);
         let res = os_impl::set_defaults(&[".md".to_owned()]);
         assert!(!res.ok);
+    }
+
+    #[test]
+    fn launch_arguments_name_each_document_once() {
+        let dir = std::env::temp_dir().join(format!("commahash-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("My Note.md");
+        std::fs::write(&note, "# Hi").unwrap();
+        std::fs::write(dir.join("program.exe"), "").unwrap();
+
+        let absolute = note.to_string_lossy().into_owned();
+        let args = [
+            "--flag",
+            "My Note.md",
+            absolute.as_str(),
+            "missing.md",
+            "program.exe",
+        ];
+        let found = launch_documents(args.into_iter().map(str::to_owned), Some(&dir));
+        assert_eq!(found, vec![absolute.clone()]);
+        assert!(!canonical_path(&note).starts_with(r"\\?\"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            canonical_path(&note),
+            canonical_path(Path::new(&absolute.to_ascii_uppercase()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_are_written_the_way_other_programs_take_them() {
+        assert_eq!(without_verbatim_prefix(r"\\?\C:\a\b.md"), r"C:\a\b.md");
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\server\share\b.md"),
+            r"\\server\share\b.md"
+        );
+        assert_eq!(without_verbatim_prefix("/home/a/b.md"), "/home/a/b.md");
+        assert_eq!(percent_encode_path("/a b/ç.md"), "/a%20b/%C3%A7.md");
     }
 
     #[test]

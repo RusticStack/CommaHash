@@ -39,6 +39,8 @@ export interface InputProps {
   multiline?: boolean;
   /** Focus immediately when mounted (e.g. search bar). */
   autoFocus?: boolean;
+  /** Whether the system checks and corrects the spelling (default true). */
+  autoCorrect?: boolean;
   /** Monospace font for paths / code inputs. */
   mono?: boolean;
   /** Optional test ID. */
@@ -81,6 +83,7 @@ export function Input(props: InputProps) {
         disabled={props.disabled}
         readonly={props.readOnly}
         autoFocus={props.autoFocus}
+        autoCorrect={props.autoCorrect}
         testID={props.testID}
         class={`flex-1 min-w-0 text-foreground placeholder:text-muted-foreground ${
           props.mono ? "font-mono text-xs" : size() === "xs" || size() === "sm" ? "text-xs" : "text-sm"

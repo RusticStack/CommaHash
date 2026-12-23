@@ -130,15 +130,30 @@ export function serializeFrontmatter(properties: FrontmatterProperty[]): string 
   return lines.join("\n");
 }
 
-export function combineFrontmatter(rawYaml: string | null, body: string): string {
-  if (rawYaml === null || rawYaml.trim() === "") return body;
-  const cleanBody =
-    body.length > 0 && body.charCodeAt(0) === 13 && body.charCodeAt(1) === 10
-      ? body.slice(2)
-      : body.length > 0 && body.charCodeAt(0) === 10
-        ? body.slice(1)
-        : body;
-  return `---\n${rawYaml.trim()}\n---\n\n${cleanBody}`;
+/** Sets one property in YAML text, or takes it out with `null`. Every other line stays as the user wrote it. */
+export function editYamlProperty(yaml: string, key: string, value: FrontmatterProperty["value"] | null): string {
+  const lines = yaml === "" ? [] : yaml.split("\n");
+  const isKey = (line: string) => [key, `"${key}"`, `'${key}'`].some((k) => line.startsWith(k) && /^\s*:(\s|$)/.test(line.slice(k.length)));
+  const start = lines.findIndex(isKey);
+  const next = value === null ? [] : serializeFrontmatter([{ key, value }]).split("\n");
+  if (start < 0) return [...lines, ...next].join("\n");
+
+  // Its value goes on over the indented lines and list items below it.
+  let end = start + 1;
+  while (end < lines.length && /^(\s|-(\s|$)|$)/.test(lines[end])) end++;
+  while (end > start + 1 && lines[end - 1].trim() === "") end--;
+  lines.splice(start, end - start, ...next);
+  return lines.join("\n");
+}
+
+/** The document with one property set, or taken out with `null`. */
+export function withProperty(source: string, key: string, value: FrontmatterProperty["value"] | null): string {
+  const { rawYaml, body } = extractFrontmatter(source);
+  const yaml = editYamlProperty(rawYaml ?? "", key, value);
+  if (yaml.trim() === "") return rawYaml === null ? source : body.replace(/^\n/, "");
+  if (rawYaml === null || rawYaml.trim() === "") return `---\n${yaml}\n---\n${body.startsWith("\n") ? "" : "\n"}${body}`;
+  const at = source.indexOf(rawYaml);
+  return source.slice(0, at) + yaml + source.slice(at + rawYaml.length);
 }
 
 /* ── Obsidian Markdown Preprocessing & Task Toggling (Native Rust) ── */
