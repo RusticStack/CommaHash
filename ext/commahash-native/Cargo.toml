@@ -21,7 +21,7 @@ zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.18"
-winreg = "0.55"
+winreg = "0.56"
 
 [lints.rust]
 unsafe_code = "forbid"
