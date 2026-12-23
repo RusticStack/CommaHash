@@ -853,7 +853,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
               orderedList: "mb-2.5 pl-6",
               taskList: "mb-2.5 pl-1",
               horizontalRule: "my-4 border-t border-page-border/50",
-              table: "my-3 rounded-(--radius-lg) bg-page-card/35 overflow-hidden",
+              table: "my-3 rounded-(--radius-lg) border-page-border bg-page-card/35 overflow-hidden",
               // The paragraph in a cell has its own space below.
               tableHeader: "bg-page-card/85 px-3.5 pt-2.5 text-xs font-medium text-page-muted-foreground border-b border-page-border/50",
               tableCell: "px-3.5 pt-2.5 text-xs text-page-foreground border-b border-page-border/35",

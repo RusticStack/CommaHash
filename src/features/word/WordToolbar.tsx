@@ -107,7 +107,7 @@ export function WordToolbar(props: {
   const styles = () => {
     const names = new Set<string>();
     return props.styleList
-      .filter((style) => style.kind !== "character" && (style.quickStyle || style.kind === "default" || style.id === paragraph().style.id))
+      .filter((style) => (style.kind === "paragraph" || style.kind === "default") && (style.quickStyle || style.kind === "default" || style.id === paragraph().style.id))
       .filter(({ name }) => !names.has(name) && names.add(name));
   };
   const font = () => text().fontFamily || paragraph().style.fontFamily;

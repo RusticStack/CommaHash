@@ -48,7 +48,7 @@ const WordAttributes = defineExtension({
         "src",
       ),
     },
-    { types: ["table"], attributes: unset("src") },
+    { types: ["table"], attributes: unset("src", "styleId") },
     { types: ["tableRow"], attributes: unset("height") },
     { types: ["tableCell", "tableHeader"], attributes: unset("background") },
     { types: ["image"], attributes: unset("embedId") },

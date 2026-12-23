@@ -188,11 +188,14 @@ fn main_part(bytes: &[u8]) -> String {
 
 /// The document without what only says where things came from.
 fn plain(value: &Value) -> Value {
+    // The style of a table is the file's, whatever the editor says.
+    let is_table = value["type"] == "table";
     match value {
         Value::Object(object) => Value::Object(
             object
                 .iter()
                 .filter(|(key, _)| !matches!(key.as_str(), "src" | "id" | "embedId" | "number"))
+                .filter(|(key, _)| !(is_table && *key == "attrs"))
                 .map(|(key, value)| (key.clone(), plain(value)))
                 .filter(|(key, value)| {
                     key != "attrs" || value.as_object().is_some_and(|attrs| !attrs.is_empty())
@@ -1291,6 +1294,18 @@ fn styles_tell_how_text_looks() {
     assert_eq!(heading.color.as_deref(), Some("#2f5496"));
     assert!(heading.bold && heading.quick_style);
     assert_eq!((heading.space_before, heading.space_after), (12.0, 8.0));
+}
+
+#[test]
+fn styles_tell_the_space_in_lists_and_tables() {
+    let styles = WordDocument::create().unwrap().styles();
+    let named = |name: &str| styles.iter().find(|style| style.name == name).unwrap();
+    assert!(named("List Paragraph").contextual_spacing);
+    assert!(!styles[0].contextual_spacing);
+    // Text is closer together in a table than around it.
+    let grid = named("Table Grid");
+    assert_eq!(grid.kind, "table");
+    assert_eq!((grid.space_after, grid.line_height), (0.0, 1.0));
 }
 
 #[test]

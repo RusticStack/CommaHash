@@ -232,7 +232,7 @@ export function NewFileDialog() {
       onOpenChange={setNewFileDialogOpen}
       title="New document"
       description={`In “${path.basename(newFileFolder() ?? vaultRoot(activePath()) ?? "") || "an unsaved tab"}”.`}
-      width="sm"
+      width="md"
       testID="new-file-dialog"
       footer={
         <>

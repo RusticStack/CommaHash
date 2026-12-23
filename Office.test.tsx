@@ -78,6 +78,36 @@ test("a Word document opens on its pages, is edited, saved and opened again", as
   await app.waitFor("9 words", SLOW);
 });
 
+test("the page setup changes the paper, the header and the pages", async () => {
+  const dir = await makeFolder("word-setup");
+  const file = path.join(dir, "Setup.docx");
+  await writeWord(file, [paragraph("One page.")]);
+  const app = await openFolder(dir, ["Setup.docx"]);
+  await app.waitFor("Page 1 of 1", SLOW);
+  await app.press("label:Insert");
+  await app.press("text:Link…");
+  await app.waitFor("Insert link");
+  await app.press("Cancel");
+  await app.waitUntil(() => app.count("Insert link") === 0);
+
+  await app.press("label:Page setup");
+  await app.waitFor("id:word-page-setup");
+  await app.press("label:Orientation");
+  await app.press("Landscape");
+  await app.type("label:Header", "Board letter");
+  await app.press("Apply");
+  await app.waitUntil(() => app.count("id:word-page-setup") === 0);
+  await app.waitFor("Board letter");
+  await app.waitFor("label:Save document", SLOW);
+  await app.keyboard.press("mod+s");
+  await app.waitFor("Saved", SLOW);
+  const saved = await WordDocument.fromFileAsync(file);
+  const { widthPt, heightPt, headerText } = saved.page();
+  saved.dispose();
+  expect(widthPt > heightPt).toBe(true);
+  expect(headerText).toBe("Board letter");
+});
+
 test("a new Word document is made in the folder and closing it unsaved asks", async () => {
   const dir = await makeFolder("word-new");
   const app = await openFolder(dir);

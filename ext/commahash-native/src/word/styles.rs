@@ -854,6 +854,20 @@ impl Styles {
         out
     }
 
+    /// What the style of a table gives every cell, whatever its place.
+    pub(super) fn whole_cell(&self, table: Option<&str>) -> CellStyle {
+        // In the middle of a table without bands no other part of the style applies.
+        let look = TableLook {
+            first_row: false,
+            last_row: false,
+            first_col: false,
+            last_col: false,
+            h_bands: false,
+            v_bands: false,
+        };
+        self.cell_style(table, look, (1, 1), (3, 3))
+    }
+
     /// What the style of a table gives the cell at a place of its grid.
     pub(super) fn cell_style(
         &self,

@@ -16,6 +16,7 @@ All notable changes to **CommaHash** are documented in this file.
 - Typing `=` suggests functions and explains their arguments; pressing or selecting cells puts them into the formula.
 - Sheets are added, renamed, moved, colored, hidden and deleted by their tabs.
 - Column, bar, line, area, pie and scatter charts are made from the selected cells.
+- Rows grow with larger, wrapped and multi-line text. A height you set stays, unless text would be cut off.
 - Sum, sort, fill, copy and paste with formulas, find and replace, undo and redo, and PDF export of a sheet.
 - **Open as Excel workbook** turns a CSV table into one, so that its formulas count.
 
@@ -38,6 +39,9 @@ All notable changes to **CommaHash** are documented in this file.
 ### Fixed
 
 - Escape goes to what is being edited while a message shows. It used to close the message.
+- Letters with accents, the euro sign and typographic quotes are right in PDFs of notes and CSV tables.
+- Columns aligned to the right end where they should in those PDFs, and lists have real bullets.
+- The app no longer closes when the cursor is on a link in Live mode.
 
 ---
 

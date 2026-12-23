@@ -202,8 +202,8 @@ export function WordPages(props: {
             paragraph: "text-page-foreground",
             heading: "text-page-foreground",
             table: "border border-page-foreground/60",
-            tableCell: "border border-page-foreground/60 px-2 py-1",
-            tableHeader: "border border-page-foreground/60 px-2 py-1",
+            tableCell: "border border-page-foreground/60 px-[7px]",
+            tableHeader: "border border-page-foreground/60 px-[7px]",
           },
           marks: { bold: "font-bold", italic: "italic", underline: "underline", strike: "line-through", link: "text-page-primary underline" },
         }}

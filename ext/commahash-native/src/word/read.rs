@@ -1175,6 +1175,7 @@ impl<'a> Loader<'a> {
             theme,
         ));
         table.src = Some(Document::src(self.defs.salt, self.sources.len()));
+        table.style = style.map(str::to_owned);
         let source = self.add(
             el.range.clone(),
             What::Table(Box::new(SourceTable {

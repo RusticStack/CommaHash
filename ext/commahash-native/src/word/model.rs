@@ -223,6 +223,8 @@ pub(super) struct Row {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Table {
     pub(super) src: Option<u64>,
+    /// The style of the file; for the editor to show, as it cannot change it.
+    pub(super) style: Option<String>,
     pub(super) rows: Vec<Row>,
 }
 
@@ -527,8 +529,10 @@ fn table_from(node: &Value) -> Table {
         .and_then(Value::as_array)
         .into_iter()
         .flatten();
+    let attrs = node.get("attrs").unwrap_or(&Value::Null);
     Table {
-        src: src_attr(node.get("attrs").unwrap_or(&Value::Null)),
+        src: src_attr(attrs),
+        style: str_attr(attrs, "styleId").map(str::to_owned),
         rows: rows
             .map(|row| Row {
                 height: row.get("attrs").and_then(|attrs| px_attr(attrs, "height")),
@@ -808,6 +812,9 @@ fn table_to(table: &Table) -> Value {
     let mut attrs = Map::new();
     if let Some(src) = table.src {
         attrs.insert("src".into(), src.into());
+    }
+    if let Some(style) = &table.style {
+        attrs.insert("styleId".into(), style.as_str().into());
     }
     node("table", attrs, Some(rows.collect()))
 }

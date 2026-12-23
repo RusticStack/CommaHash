@@ -302,7 +302,8 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(prepared!.height).toBeGreaterThan(0);
 
   const defaultApps = await SystemNative.getDefaultAppsStatus();
-  expect(defaultApps.formats.length).toBe(9);
+  expect(defaultApps.formats.length).toBe(13);
+  expect([".docx", ".xlsx"].every((ext) => defaultApps.formats.some((f) => f.ext === ext))).toBe(true);
   expect(defaultApps.formats.some((f) => f.ext === ".md")).toBe(true);
   expect(defaultApps.formats.some((f) => f.ext === ".csv")).toBe(true);
   expect(defaultApps.isDevRuntime).toBe(true);

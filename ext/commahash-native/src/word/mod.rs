@@ -45,7 +45,8 @@ pub struct NativeWordStyle {
     pub id: String,
     /// Its name for people (`heading 1`, `List Paragraph`).
     pub name: String,
-    /// `"default"` for text without a style, `"paragraph"` or `"character"`.
+    /// `"default"` for text without a style, `"paragraph"`, `"character"` or `"table"`. A table's says how
+    /// text without a style is set in its cells.
     pub kind: String,
     /// 1 to 6 for a heading, else 0.
     pub heading_level: u32,
@@ -69,6 +70,8 @@ pub struct NativeWordStyle {
     pub space_before: f64,
     /// Space below a paragraph.
     pub space_after: f64,
+    /// Whether paragraphs of this style that follow each other have no space between them.
+    pub contextual_spacing: bool,
     /// Height of a line as a multiple of the font's own.
     pub line_height: f64,
     /// How far paragraphs are set in from the left.
@@ -209,13 +212,14 @@ fn notes(doc: &Document) -> Vec<String> {
 fn styles_of(doc: &Document) -> Vec<NativeWordStyle> {
     let styles = &doc.defs.styles;
     let entry = |id: Option<&str>, name: &str, kind: &str, quick: bool| {
-        let (para, character) = if kind == "character" {
-            (None, id)
-        } else {
-            (id, None)
+        let (para, character) = match kind {
+            "character" => (None, id),
+            "table" => (None, None),
+            _ => (id, None),
         };
+        let cell = (kind == "table").then(|| styles.whole_cell(id));
         let look = styles.look(para, None, character, &RunProps::default());
-        let set = styles.para_look(para, None);
+        let set = styles.para_look(para, cell.as_ref().map(|cell| &cell.para));
         let size = f64::from(look.size) / 2.0;
         NativeWordStyle {
             id: id.unwrap_or_default().to_owned(),
@@ -235,6 +239,7 @@ fn styles_of(doc: &Document) -> Vec<NativeWordStyle> {
             text_align: set.visible_align().unwrap_or(Align::Left).name().to_owned(),
             space_before: points(set.before.unwrap_or(0)),
             space_after: points(set.after.unwrap_or(0)),
+            contextual_spacing: set.contextual == Some(true),
             line_height: match set.line {
                 Some(Line::Multiple(n)) => f64::from(n) / 240.0,
                 // A font's own line is about a fifth more than its size.
@@ -260,7 +265,8 @@ fn styles_of(doc: &Document) -> Vec<NativeWordStyle> {
         let kind = match style.kind {
             StyleKind::Paragraph => "paragraph",
             StyleKind::Character => "character",
-            _ => continue,
+            StyleKind::Table => "table",
+            StyleKind::Other => continue,
         };
         out.push(entry(Some(&style.id), &style.name, kind, style.quick));
     }

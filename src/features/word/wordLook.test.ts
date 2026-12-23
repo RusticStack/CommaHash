@@ -64,6 +64,32 @@ test("two paragraphs share the larger of the spaces between them", async () => {
   ]);
 });
 
+test("items of a list and lines of a table lie as close as in the file", async () => {
+  const styles = indexStyles((await WordDocument.createAsync()).styles());
+  const item = (text: string) => ({ type: "listItem", content: [line(text)] });
+  const doc = {
+    type: "doc",
+    content: [
+      line("before"),
+      { type: "bulletList", content: [item("one"), item("two")] },
+      { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [line("cell")] }] }] },
+      line("after"),
+    ],
+  } as RichNodeJSON;
+  const spaces = wordDecorations(doc, styles)
+    .map(({ attrs }) => attrs!.class as string)
+    .filter((look) => look.includes("leading-"))
+    .map((look) => ["mt", "mb"].map((side) => Number(new RegExp(`${side}-\\[([\\d.]+)px\\]`).exec(look)![1])));
+  const usual = paragraphLook(styles, line("a")).marginBottom;
+  expect(spaces).toEqual([
+    [0, usual],
+    [0, 0],
+    [0, usual],
+    [0, 0],
+    [0, usual],
+  ]);
+});
+
 test("a run shows the font, size and colors it sets", async () => {
   const styles = indexStyles((await WordDocument.createAsync()).styles());
   const run = (text: string, ...marks: object[]) => ({ type: "text", text, marks });

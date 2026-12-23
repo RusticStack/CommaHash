@@ -10,17 +10,25 @@ export interface WordStyles {
   base: NativeWordStyle;
   byId: Map<string, NativeWordStyle>;
   headings: Map<number, NativeWordStyle>;
+  /** How text without a style is set in the cells of a table, by the style of the table. */
+  tables: Map<string, NativeWordStyle>;
+  /** What saving gives a list and a table made here. */
+  newList?: NativeWordStyle;
+  newTable?: NativeWordStyle;
 }
 
 export function indexStyles(styles: NativeWordStyle[]): WordStyles {
   const byId = new Map<string, NativeWordStyle>();
   const headings = new Map<number, NativeWordStyle>();
+  const tables = new Map<string, NativeWordStyle>();
+  const named = (kind: string, name: string) => styles.find((style) => style.kind === kind && style.name.toLowerCase() === name);
   for (const style of styles) {
-    if (style.kind === "character") continue;
+    if (style.kind === "table") tables.set(style.id, style);
+    if (style.kind === "character" || style.kind === "table") continue;
     if (style.id) byId.set(style.id, style);
     if (style.headingLevel > 0 && !headings.has(style.headingLevel)) headings.set(style.headingLevel, style);
   }
-  return { base: styles[0], byId, headings };
+  return { base: styles[0], byId, headings, tables, newList: named("paragraph", "list paragraph"), newTable: named("table", "table grid") };
 }
 
 /** The style a paragraph has: the one it names, a heading's own, else the document's normal text. */
@@ -64,8 +72,7 @@ export interface ParagraphLook {
 const rounded = (value: number) => Math.round(value * 100) / 100;
 
 /** What its style says, and over it what the paragraph itself sets. */
-export function paragraphLook(styles: WordStyles, node: RichNodeJSON): ParagraphLook {
-  const style = styleOf(styles, node);
+export function paragraphLook(styles: WordStyles, node: RichNodeJSON, style = styleOf(styles, node)): ParagraphLook {
   const own = (node.attrs ?? {}) as WordParagraphAttrs;
   const scaled = (points: number) => rounded(points * SCREEN_PER_PRINT);
   return {
@@ -150,6 +157,32 @@ function runClasses(node: RichNodeJSON, paragraphSize: number): string {
   return classes.join(" ");
 }
 
+/** What a paragraph is in: the indent of its list, and how its table sets text. */
+interface Inside {
+  listIndent: number | null;
+  table: NativeWordStyle | undefined;
+}
+const OUTSIDE: Inside = { listIndent: null, table: undefined };
+
+/** What paragraphs follow each other through, as if nothing were there. */
+const THROUGH = new Set(["doc", "listItem", "taskItem", ...LISTS]);
+const INLINE = new Set(["image", "hardBreak", "docxInline"]);
+
+function tableStyle(styles: WordStyles, table: RichNodeJSON): NativeWordStyle | undefined {
+  const { src, styleId } = (table.attrs ?? {}) as { src?: number | null; styleId?: string | null };
+  if (styleId) return styles.tables.get(styleId);
+  return src == null ? styles.newTable : undefined;
+}
+
+/** The style of a paragraph where it is: a table sets text without one, and a new list has its own. */
+function styleInside(styles: WordStyles, node: RichNodeJSON, inside: Inside): NativeWordStyle {
+  const style = styleOf(styles, node);
+  if (style !== styles.base) return style;
+  const isNew = (node.attrs as WordParagraphAttrs | undefined)?.src == null;
+  if (inside.listIndent !== null && isNew && styles.newList) return styles.newList;
+  return inside.table ?? style;
+}
+
 /**
  * The look of every paragraph of the document, wherever it is (in the text, a list or a table), and of the runs with
  * one of their own. Between two paragraphs lies the larger of the space below the one and above the other, as Word
@@ -162,8 +195,10 @@ export function wordDecorations(
 ): RichDecoration[] {
   const paragraphs: { from: number; to: number; look: ParagraphLook }[] = [];
   const drawn: RichDecoration[] = [];
+  /** The paragraph right above, with nothing but the text's own space between the two. */
+  let above: { look: ParagraphLook; style: NativeWordStyle } | null = null;
   // Gives back the position after the node, which starts at `at`.
-  const visit = (node: RichNodeJSON, at: number, textSize: number, listIndent: number | null = null): number => {
+  const visit = (node: RichNodeJSON, at: number, textSize: number, inside: Inside = OUTSIDE): number => {
     if (node.type === "text") {
       const to = at + (node.text?.length ?? 0);
       const own = runClasses(node, textSize);
@@ -172,30 +207,36 @@ export function wordDecorations(
     }
     const isParagraph = node.type === "paragraph" || node.type === "heading";
     // Without content it is a leaf (an image, a break), which counts one, or a line of text that is empty.
-    if (!node.content && !isParagraph && node.type !== "codeBlock") return at + 1;
-    const look = isParagraph ? paragraphLook(styles, node) : null;
-    // The marker stands in the list's own indent, and its lines have none on top of that.
-    if (look && listIndent !== null) look.marginLeft = look.textIndent = 0;
-    const isList = LISTS.has(node.type);
-    const indent = isList ? listLook(styles, node) : null;
-    let next = at + 1;
-    let below = 0;
-    for (const child of node.content ?? []) {
-      const from = next;
-      next = visit(child, next, look?.fontSize ?? textSize, node.type === "tableCell" ? null : (indent ?? listIndent));
-      const last = paragraphs[paragraphs.length - 1];
-      if ((child.type !== "paragraph" && child.type !== "heading") || last?.from !== from) {
-        below = 0;
-        continue;
-      }
-      last.look.marginTop = Math.max(0, rounded(last.look.marginTop - below));
-      below = last.look.marginBottom;
+    if (!node.content && !isParagraph && node.type !== "codeBlock") {
+      if (!INLINE.has(node.type)) above = null;
+      return at + 1;
     }
-    if (look) paragraphs.push({ from: at, to: next + 1, look });
+    const style = isParagraph ? styleInside(styles, node, inside) : null;
+    const look = style && paragraphLook(styles, node, style);
+    if (style && look) {
+      // The marker stands in the list's own indent, and its lines have none on top of that.
+      if (inside.listIndent !== null) look.marginLeft = look.textIndent = 0;
+      if (above && above.style.id === style.id && above.style.kind === style.kind) {
+        if (above.style.contextualSpacing) above.look.marginBottom = 0;
+        if (style.contextualSpacing) look.marginTop = 0;
+      }
+      look.marginTop = Math.max(0, rounded(look.marginTop - (above?.look.marginBottom ?? 0)));
+      above = { look, style };
+      paragraphs.push({ from: at, to: 0, look });
+    } else if (!THROUGH.has(node.type)) above = null;
+    const drawnAt = paragraphs.length - 1;
+    const indent = LISTS.has(node.type) ? listLook(styles, node) : null;
+    let within = inside;
+    if (indent !== null) within = { ...inside, listIndent: indent };
+    if (node.type === "table") within = { listIndent: null, table: tableStyle(styles, node) };
+    let next = at + 1;
+    for (const child of node.content ?? []) next = visit(child, next, look?.fontSize ?? textSize, within);
+    if (look) paragraphs[drawnAt].to = next + 1;
+    else if (!THROUGH.has(node.type)) above = null;
     const room = look ? 0 : (rooms.get(at) ?? 0);
     const own = [
       ...(room ? [`mt-[${rounded(room)}px]`] : []),
-      ...(indent === null ? [] : [`pl-[${rounded(Math.max(MARKER_ROOM, indent - (listIndent ?? 0)))}px]`]),
+      ...(indent === null ? [] : [`pl-[${rounded(Math.max(MARKER_ROOM, indent - (inside.listIndent ?? 0)))}px]`]),
     ];
     if (own.length) drawn.push({ from: at, to: next + 1, kind: "node", attrs: { class: own.join(" ") } });
     return next + 1;
