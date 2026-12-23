@@ -12,12 +12,11 @@
 //! - Direct-to-disk buffered Rust CSV writer (`saveToFileAsync`) lifting QuickJS's 8 MiB limit
 
 use std::cmp::Ordering;
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
-use std::path::Path;
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
+
+use crate::textio::{NativeTextFormat, encode, is_utf8, read_text_file, write_file};
 
 /// Column metadata inferred from CSV headers and sampled rows.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -85,6 +84,20 @@ pub(crate) struct CsvData {
     pub(crate) col_count: usize,
     pub(crate) columns: Vec<NativeCsvColumnMeta>,
     pub(crate) is_ascii: bool,
+    /// Raw byte bounds of the header record inside `arena`, while it still says what `headers` do.
+    header_raw: Option<(u32, u32)>,
+    /// Whether the last record ends with a line break.
+    final_newline: bool,
+    /// Lines the table does not show, because nothing is on them: see [`BlankLine`].
+    blank_lines: Vec<BlankLine>,
+}
+
+/// A line with nothing on it: the row it stands above (the row count for those after the last row), and its
+/// raw byte bounds inside `arena`. They are kept in the order of the file.
+#[derive(Clone, Copy)]
+struct BlankLine {
+    above: usize,
+    raw: (u32, u32),
 }
 
 impl CsvData {
@@ -135,13 +148,53 @@ fn worker_thread_count(max_workers: usize) -> usize {
         .clamp(1, max_workers)
 }
 
+/// A cell in quotes at the start of `text`, and what follows it. `None` for text that only starts with a quote.
+fn quoted_clipboard_cell(text: &str) -> Option<(String, &str)> {
+    let mut rest = text.strip_prefix('"')?;
+    let mut cell = String::new();
+    loop {
+        let (inside, after) = rest.split_once('"')?;
+        cell.push_str(inside);
+        if let Some(more) = after.strip_prefix('"') {
+            cell.push('"');
+            rest = more;
+        } else if after.is_empty() || after.starts_with(['\t', '\n']) || after.starts_with("\r\n") {
+            return Some((cell.replace("\r\n", "\n"), after));
+        } else {
+            return None;
+        }
+    }
+}
+
+fn parse_clipboard_text(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let mut rest = text.strip_suffix('\r').unwrap_or(text);
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    loop {
+        let (cell, after) = quoted_clipboard_cell(rest).unwrap_or_else(|| {
+            let (cell, after) = rest.split_at(rest.find(['\t', '\n']).unwrap_or(rest.len()));
+            (cell.strip_suffix('\r').unwrap_or(cell).to_owned(), after)
+        });
+        row.push(cell);
+        if let Some(next) = after.strip_prefix('\t') {
+            rest = next;
+            continue;
+        }
+        rows.push(std::mem::take(&mut row));
+        let Some((_, next)) = after.split_once('\n') else {
+            return rows;
+        };
+        rest = next;
+    }
+}
+
 /// Detects whether a CSV/TSV file uses comma, tab, or semicolon delimiter in O(1) time
 /// by inspecting at most the first 5 non-empty lines outside quotes.
 #[must_use]
 pub fn detect_delimiter_byte(text: &str, file_path: Option<&str>) -> u8 {
     if let Some(p) = file_path
-        && p.len() >= 4
-        && p[p.len() - 4..].eq_ignore_ascii_case(".tsv")
+        && p.to_ascii_lowercase().ends_with(".tsv")
     {
         return b'\t';
     }
@@ -462,55 +515,84 @@ fn write_escaped_csv_cell_io<W: std::io::Write>(
     Ok(written)
 }
 
-/// Streams a [`CsvData`] arena directly to disk as RFC 4180 CSV/TSV via a 256 KiB `BufWriter`.
-/// Allocates 0 bytes in QuickJS and lifts QuickJS's 8 MiB `fs.writeFile` limit.
-pub(crate) fn write_csv_data_to_file(data: &CsvData, file_path: &str) -> Result<u64, String> {
-    let target = Path::new(file_path);
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directory for `{file_path}`: {e}"))?;
-    }
-    let file = File::create(target)
-        .map_err(|e| format!("Failed to create CSV file `{file_path}`: {e}"))?;
-    let mut w = BufWriter::with_capacity(256 * 1024, file);
-    let delim_slice = [data.delimiter];
-    let mut total = 0u64;
+/// Writes a [`CsvData`] arena as RFC 4180 CSV/TSV. A record nobody edited keeps its own text, so saving
+/// one changed cell does not requote the rest of the file.
+fn write_csv<W: std::io::Write>(data: &CsvData, w: &mut W, newline: &str) -> std::io::Result<()> {
+    let delimiter = [data.delimiter];
+    let raw = |(start, end): (u32, u32)| &data.arena.as_bytes()[start as usize..end as usize];
 
-    for (c, hdr) in data.headers.iter().enumerate() {
-        if c > 0 {
-            w.write_all(&delim_slice)
-                .map_err(|e| format!("Failed writing CSV header: {e}"))?;
-            total += 1;
+    if let Some(range) = data.header_raw {
+        w.write_all(raw(range))?;
+    } else {
+        for (c, header) in data.headers.iter().enumerate() {
+            if c > 0 {
+                w.write_all(&delimiter)?;
+            }
+            write_escaped_csv_cell_io(w, header, data.delimiter)?;
         }
-        total += write_escaped_csv_cell_io(&mut w, hdr, data.delimiter)
-            .map_err(|e| format!("Failed writing CSV header cell: {e}"))?;
     }
-    w.write_all(b"\n")
-        .map_err(|e| format!("Failed writing CSV newline: {e}"))?;
-    total += 1;
 
-    for r in 0..data.row_count {
+    let mut blank_lines = data.blank_lines.iter().peekable();
+    for r in 0..=data.row_count {
+        while let Some(line) = blank_lines.next_if(|line| line.above <= r) {
+            w.write_all(newline.as_bytes())?;
+            w.write_all(raw(line.raw))?;
+        }
+        if r == data.row_count {
+            break;
+        }
+        w.write_all(newline.as_bytes())?;
+        let range = data.row_raw_ranges[r];
+        if range.0 != RAW_RANGE_INVALID {
+            w.write_all(raw(range))?;
+            continue;
+        }
         let base = r * data.col_count;
         for c in 0..data.col_count {
             if c > 0 {
-                w.write_all(&delim_slice)
-                    .map_err(|e| format!("Failed writing CSV delimiter: {e}"))?;
-                total += 1;
+                w.write_all(&delimiter)?;
             }
             let cell = data.spans[base + c].as_str(&data.arena);
-            total += write_escaped_csv_cell_io(&mut w, cell, data.delimiter)
-                .map_err(|e| format!("Failed writing CSV cell: {e}"))?;
+            // An empty cell alone in its record would read as a blank line.
+            if cell.is_empty() && data.col_count == 1 {
+                w.write_all(b"\"\"")?;
+            }
+            write_escaped_csv_cell_io(w, cell, data.delimiter)?;
         }
-        w.write_all(b"\n")
-            .map_err(|e| format!("Failed writing CSV row newline: {e}"))?;
-        total += 1;
     }
+    if data.final_newline {
+        w.write_all(newline.as_bytes())?;
+    }
+    Ok(())
+}
 
-    w.flush()
-        .map_err(|e| format!("Failed flushing CSV file `{file_path}`: {e}"))?;
-    Ok(total)
+/// Streams a [`CsvData`] arena directly to disk, stored as `format` says. Returns the byte count.
+pub(crate) fn write_csv_data_to_file(
+    data: &CsvData,
+    file_path: &str,
+    format: &NativeTextFormat,
+) -> Result<u64, String> {
+    let newline = if format.crlf { "\r\n" } else { "\n" };
+    if is_utf8(format) {
+        write_file(file_path, |w| {
+            if format.bom {
+                std::io::Write::write_all(w, "\u{FEFF}".as_bytes())?;
+            }
+            write_csv(data, w, newline)
+        })?;
+    } else {
+        let bytes = encode(&csv_text(data, newline)?, format);
+        write_file(file_path, |w| std::io::Write::write_all(w, &bytes))?;
+    }
+    std::fs::metadata(file_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("Could not read `{file_path}` back: {e}"))
+}
+
+fn csv_text(data: &CsvData, newline: &str) -> Result<String, String> {
+    let mut out = Vec::with_capacity(data.arena.len() + data.row_count * data.col_count + 64);
+    write_csv(data, &mut out, newline).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
 }
 
 /* ── Single-Pass & Multi-Core Parallel RFC 4180 Arena Parser ── */
@@ -524,6 +606,8 @@ struct ParsedArena {
     row_count: usize,
     col_count: usize,
     is_ascii: bool,
+    header_raw: Option<(u32, u32)>,
+    blank_lines: Vec<BlankLine>,
 }
 
 /// Output produced by scanning a contiguous byte slice `[start..end)` of `arena`.
@@ -734,25 +818,34 @@ fn parse_chunk(
     }
 }
 
+/// `text_len` is the length of the file's text, which the unescaped cells follow in `arena`.
 fn finalize_parsed_arena(
     mut arena: String,
+    text_len: usize,
     delimiter: u8,
-    mut raw_spans: Vec<CellSpan>,
-    mut record_starts: Vec<usize>,
-    mut row_raw_ranges: Vec<(u32, u32)>,
-    max_cols: usize,
-    is_ascii: bool,
+    records: ChunkParseOut,
 ) -> ParsedArena {
-    // Pop trailing empty records (`[""]`)
+    let ChunkParseOut {
+        spans: mut raw_spans,
+        mut record_starts,
+        mut row_raw_ranges,
+        max_cols,
+        is_ascii,
+        ..
+    } = records;
+
+    // The lines after the last record have nothing on them. What follows the final line break is not a line.
+    let mut blank_lines: Vec<BlankLine> = Vec::new();
+    let mut lines_after: Vec<(u32, u32)> = Vec::new();
     while record_starts.len() > 1 {
-        let last_start = *record_starts.last().unwrap();
-        let last_len = raw_spans.len() - last_start;
-        if last_len == 1 && raw_spans[last_start].len == 0 {
-            record_starts.pop();
-            row_raw_ranges.pop();
-            raw_spans.truncate(last_start);
-        } else {
+        let raw = *row_raw_ranges.last().unwrap();
+        if raw.0 != raw.1 {
             break;
+        }
+        raw_spans.truncate(record_starts.pop().unwrap());
+        row_raw_ranges.pop();
+        if (raw.0 as usize) < text_len {
+            lines_after.push(raw);
         }
     }
 
@@ -767,10 +860,16 @@ fn finalize_parsed_arena(
             row_count: 0,
             col_count: 1,
             is_ascii: true,
+            header_raw: None,
+            blank_lines,
         };
     }
 
     // Extract headers from record 0
+    let header_raw = row_raw_ranges
+        .first()
+        .copied()
+        .filter(|range| range.0 != RAW_RANGE_INVALID);
     let hdr_start = record_starts[0];
     let hdr_end = if total_records > 1 {
         record_starts[1]
@@ -826,7 +925,16 @@ fn finalize_parsed_arena(
                 raw_spans.len()
             };
             let r_len = e - s;
-            if r_len == 1 && max_cols > 1 && raw_spans[s].as_str(&arena).trim().is_empty() {
+            let raw = row_raw_ranges[r];
+            if r_len == 1
+                && max_cols > 1
+                && raw.0 != RAW_RANGE_INVALID
+                && raw_spans[s].as_str(&arena).trim().is_empty()
+            {
+                blank_lines.push(BlankLine {
+                    above: rows_kept,
+                    raw,
+                });
                 continue;
             }
             let copy_len = r_len.min(max_cols);
@@ -834,11 +942,16 @@ fn finalize_parsed_arena(
             for _ in copy_len..max_cols {
                 flat.push(CellSpan::EMPTY);
             }
-            ranges.push(row_raw_ranges[r]);
+            ranges.push(raw);
             rows_kept += 1;
         }
         (flat, ranges, rows_kept)
     };
+
+    blank_lines.extend(lines_after.into_iter().rev().map(|raw| BlankLine {
+        above: row_count,
+        raw,
+    }));
 
     if arena.is_empty() {
         arena.shrink_to_fit();
@@ -853,30 +966,25 @@ fn finalize_parsed_arena(
         row_count,
         col_count: max_cols,
         is_ascii,
+        header_raw,
+        blank_lines,
     }
 }
 
 fn parse_into_arena_sequential(mut arena: String, bom_offset: usize, delimiter: u8) -> ParsedArena {
+    let text_len = arena.len();
     let mut chunk = parse_chunk(&arena, bom_offset, arena.len(), delimiter, true, bom_offset);
     if !chunk.unescaped.is_empty() {
         let base_len = arena.len() as u32;
         arena.push_str(&chunk.unescaped);
-        for (span_idx, local_off, len) in chunk.unescaped_fixups {
+        for (span_idx, local_off, len) in std::mem::take(&mut chunk.unescaped_fixups) {
             chunk.spans[span_idx] = CellSpan {
                 start: base_len + local_off,
                 len,
             };
         }
     }
-    finalize_parsed_arena(
-        arena,
-        delimiter,
-        chunk.spans,
-        chunk.record_starts,
-        chunk.row_raw_ranges,
-        chunk.max_cols,
-        chunk.is_ascii,
-    )
+    finalize_parsed_arena(arena, text_len, delimiter, chunk)
 }
 
 fn parse_into_arena_parallel(mut arena: String, bom_offset: usize, delimiter: u8) -> ParsedArena {
@@ -970,15 +1078,17 @@ fn parse_into_arena_parallel(mut arena: String, bom_offset: usize, delimiter: u8
         all_raw_ranges.extend(chunk.row_raw_ranges);
     }
 
-    finalize_parsed_arena(
-        arena,
-        delimiter,
-        all_spans,
-        all_rec_starts,
-        all_raw_ranges,
+    let records = ChunkParseOut {
+        spans: all_spans,
+        record_starts: all_rec_starts,
+        row_raw_ranges: all_raw_ranges,
+        unescaped: String::new(),
+        unescaped_fixups: Vec::new(),
         max_cols,
+        ended_in_open_quote: false,
         is_ascii,
-    )
+    };
+    finalize_parsed_arena(arena, len, delimiter, records)
 }
 
 fn parse_into_arena(
@@ -1000,6 +1110,8 @@ fn parse_into_arena(
             row_count: 0,
             col_count: 1,
             is_ascii: true,
+            header_raw: None,
+            blank_lines: Vec::new(),
         };
     }
 
@@ -1252,6 +1364,7 @@ struct CachedNumericColumn {
 #[class]
 pub struct CsvSheet {
     data: Arc<CsvData>,
+    format: NativeTextFormat,
     numeric_cache: Vec<Option<CachedNumericColumn>>,
     cached_query: String,
     cached_filter_rows: Vec<u32>,
@@ -1595,6 +1708,7 @@ impl CsvSheet {
         explicit_delimiter: Option<String>,
         file_path: Option<String>,
     ) -> Self {
+        let final_newline = raw_text.is_empty() || raw_text.ends_with('\n');
         let parsed = parse_into_arena(
             raw_text,
             parse_explicit_delimiter(explicit_delimiter.as_deref()),
@@ -1620,9 +1734,13 @@ impl CsvSheet {
             col_count,
             columns,
             is_ascii: parsed.is_ascii,
+            header_raw: parsed.header_raw,
+            final_newline,
+            blank_lines: parsed.blank_lines,
         });
         Self {
             data,
+            format: NativeTextFormat::default(),
             numeric_cache,
             cached_query: String::new(),
             cached_filter_rows: Vec::new(),
@@ -1635,9 +1753,11 @@ impl CsvSheet {
 
     /// Reads and parses a CSV/TSV file directly from disk in Rust without allocating the full file string in QuickJS.
     pub fn from_file(file_path: String) -> Result<Self, String> {
-        let raw_text = std::fs::read_to_string(&file_path)
+        let (raw_text, format) = read_text_file(&file_path)
             .map_err(|err| format!("Failed to read CSV file `{file_path}`: {err}"))?;
-        Ok(Self::new(raw_text, None, Some(file_path)))
+        let mut sheet = Self::new(raw_text, None, Some(file_path));
+        sheet.format = format;
+        Ok(sheet)
     }
 
     /// Reads and parses a CSV/TSV file asynchronously on a background OS thread (0 ms UI stall on large CSVs).
@@ -1647,14 +1767,21 @@ impl CsvSheet {
             .map_err(|err| format!("Background CSV load failed: {err}"))?
     }
 
-    /// Streams this sheet directly to disk as RFC 4180 CSV/TSV on a background OS thread.
+    /// How the file it was read from is stored (its encoding, byte order mark and line endings).
+    pub fn format(&self) -> NativeTextFormat {
+        self.format.clone()
+    }
+
+    /// Streams this sheet directly to disk as RFC 4180 CSV/TSV on a background OS thread, stored as
+    /// `format` says (UTF-8 with `\n` line endings when left out).
     /// Zero QuickJS string allocation, 0 ms UI stall, and no 8 MiB file-size limit.
     pub async fn save_to_file_async(
         this: Instance<Self>,
         file_path: String,
+        format: Option<NativeTextFormat>,
     ) -> Result<u64, String> {
         let data = this.with(|s| Arc::clone(&s.data));
-        blocking(move || write_csv_data_to_file(&data, &file_path))
+        blocking(move || write_csv_data_to_file(&data, &file_path, &format.unwrap_or_default()))
             .await
             .map_err(|err| format!("Background CSV save failed: {err}"))?
     }
@@ -1766,6 +1893,34 @@ impl CsvSheet {
         out
     }
 
+    /// Rows `[start, end)` of the view and `columns` of them as spreadsheets put a selection on the
+    /// clipboard: tabs between cells, line breaks between rows, quotes around cells that hold either.
+    pub fn copy_text(&self, start: u32, end: u32, columns: Vec<u32>) -> String {
+        let mut out = String::new();
+        for pos in start..end {
+            let Ok(row) = usize::try_from(self.source_row_index(pos)) else {
+                break;
+            };
+            if pos > start {
+                out.push('\n');
+            }
+            for (i, &col) in columns.iter().enumerate() {
+                if i > 0 {
+                    out.push('\t');
+                }
+                let cell = self.cell_str(row, col as usize);
+                if cell.contains(['\t', '\n', '\r']) || cell.starts_with('"') {
+                    out.push('"');
+                    out.push_str(&cell.replace('"', "\"\""));
+                    out.push('"');
+                } else {
+                    out.push_str(cell);
+                }
+            }
+        }
+        out
+    }
+
     /// Returns a raw (unfiltered/unsorted) slice of source rows `[start, end)` for A4 Preview sheets.
     pub fn raw_rows_range(&self, start: u32, end: u32) -> Vec<Vec<String>> {
         let s = (start as usize).min(self.data.row_count);
@@ -1817,13 +1972,27 @@ impl CsvSheet {
         data.spans
             .resize(data.spans.len() + data.col_count, CellSpan::EMPTY);
         data.row_raw_ranges.push((RAW_RANGE_INVALID, 0));
+        for line in &mut data.blank_lines {
+            if line.above == data.row_count {
+                line.above += 1;
+            }
+        }
         data.row_count += 1;
         self.invalidate_caches();
         idx
     }
 
-    /// Inserts a row at `index` (clamped to `row_count`), used for undo/redo restoration.
-    pub fn insert_row(&mut self, index: u32, values: Vec<String>) {
+    /// How many blank lines of the file stand right above a row. The table shows none of them.
+    pub fn blank_lines_above(&self, source_row: u32) -> u32 {
+        let lines = self.data.blank_lines.iter();
+        lines
+            .filter(|line| line.above == source_row as usize)
+            .count() as u32
+    }
+
+    /// Inserts a row at `index` (clamped to `row_count`), used for undo/redo restoration. Of the blank lines
+    /// there, the first `blank_above` stay above the row and the others go below it.
+    pub fn insert_row(&mut self, index: u32, values: Vec<String>, blank_above: u32) {
         let data = Arc::make_mut(&mut self.data);
         let idx = (index as usize).min(data.row_count);
         let col_count = data.col_count;
@@ -1835,6 +2004,14 @@ impl CsvSheet {
         let insert_pos = idx * col_count;
         data.spans.splice(insert_pos..insert_pos, row_spans);
         data.row_raw_ranges.insert(idx, (RAW_RANGE_INVALID, 0));
+        let mut staying = blank_above;
+        for line in &mut data.blank_lines {
+            if line.above == idx && staying > 0 {
+                staying -= 1;
+            } else if line.above >= idx {
+                line.above += 1;
+            }
+        }
         data.row_count += 1;
         self.invalidate_caches();
     }
@@ -1850,6 +2027,11 @@ impl CsvSheet {
         let start = r * data.col_count;
         data.spans.drain(start..start + data.col_count);
         data.row_raw_ranges.remove(r);
+        for line in &mut data.blank_lines {
+            if line.above > r {
+                line.above -= 1;
+            }
+        }
         data.row_count -= 1;
         self.invalidate_caches();
         Some(removed)
@@ -1866,6 +2048,7 @@ impl CsvSheet {
             next_spans.push(CellSpan::EMPTY);
         }
         data.spans = next_spans;
+        data.header_raw = None;
         data.headers.push(title);
         data.col_count = new_col_count;
         data.row_raw_ranges.fill((RAW_RANGE_INVALID, 0));
@@ -1894,6 +2077,7 @@ impl CsvSheet {
             next_spans.extend_from_slice(&data.spans[base..base + new_col_count]);
         }
         data.spans = next_spans;
+        data.header_raw = None;
         data.headers.pop();
         data.col_count = new_col_count;
         data.columns.pop();
@@ -1903,33 +2087,8 @@ impl CsvSheet {
     }
 
     /// Serializes the entire sheet back to RFC 4180 CSV/TSV text in a single native pass.
-    pub fn serialize(&self) -> String {
-        let data = &self.data;
-        let delim_char = data.delimiter as char;
-        let mut out =
-            String::with_capacity(data.arena.len() + data.row_count * data.col_count + 64);
-
-        for (c, hdr) in data.headers.iter().enumerate() {
-            if c > 0 {
-                out.push(delim_char);
-            }
-            push_escaped_csv_cell(&mut out, hdr, data.delimiter);
-        }
-        out.push('\n');
-
-        for r in 0..data.row_count {
-            let base = r * data.col_count;
-            for c in 0..data.col_count {
-                if c > 0 {
-                    out.push(delim_char);
-                }
-                let cell = data.spans[base + c].as_str(&data.arena);
-                push_escaped_csv_cell(&mut out, cell, data.delimiter);
-            }
-            out.push('\n');
-        }
-
-        out
+    pub fn serialize(&self) -> Result<String, String> {
+        csv_text(&self.data, "\n")
     }
 
     /// Renders a complete OOXML `word/document.xml` string for this CSV sheet natively in Rust.
@@ -2048,6 +2207,12 @@ impl CsvNative {
     /// Detects delimiter (`","`, `"\t"`, or `";"`) in O(1) time.
     pub fn detect_delimiter(text: String, file_path: Option<String>) -> String {
         delimiter_to_string(detect_delimiter_byte(&text, file_path.as_deref()))
+    }
+
+    /// The cells of text copied from a spreadsheet or a table: tabs between cells, line breaks between
+    /// rows. Text from elsewhere is one cell a line.
+    pub fn parse_clipboard(text: String) -> Vec<Vec<String>> {
+        parse_clipboard_text(&text)
     }
 
     /// Parses a numeric/currency/percentage CSV cell, or `null` if non-numeric.
@@ -2251,7 +2416,7 @@ mod tests {
             sheet.update_cell(1, 0, "Gamma, Ltd.".to_owned()),
             Some("Beta".to_owned())
         );
-        let serialized = sheet.serialize();
+        let serialized = sheet.serialize().unwrap();
         let reparsed = CsvSheet::new(serialized, None, None);
         assert_eq!(reparsed.cell_value(1, 0), "Gamma, Ltd.");
         assert_eq!(reparsed.cell_value(0, 2), "Line 1\nLine \"2\" here");
@@ -2396,7 +2561,9 @@ mod tests {
         // Verify direct-to-disk write round-trip
         let tmp = std::env::temp_dir().join("commahash-csv-direct-write-test.csv");
         let tmp_str = tmp.to_string_lossy().into_owned();
-        let written = write_csv_data_to_file(sheet.data_ref(), &tmp_str).expect("write CSV");
+        let written =
+            write_csv_data_to_file(sheet.data_ref(), &tmp_str, &NativeTextFormat::default())
+                .expect("write CSV");
         assert!(written > 1_000_000);
         let reloaded = CsvSheet::from_file(tmp_str).expect("reload CSV");
         assert_eq!(reloaded.row_count(), 22_000);
@@ -2423,6 +2590,104 @@ mod tests {
                 seq_m.spans[r * 2 + 1].as_str(&seq_m.arena)
             );
         }
+    }
+
+    #[test]
+    fn saving_one_cell_leaves_the_rest_of_the_file_alone() {
+        let dir = std::env::temp_dir().join(format!("commahash-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv").to_string_lossy().into_owned();
+        let raw = "\u{FEFF} Name ,\"Qty\",\r\n\"Ann\",1,x\r\nBob,2,y";
+        std::fs::write(&path, raw).unwrap();
+
+        let (text, format) = read_text_file(&path).unwrap();
+        let mut sheet = CsvSheet::new(text, None, None);
+        write_csv_data_to_file(sheet.data_ref(), &path, &format).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        sheet.update_cell(1, 1, "3".to_owned());
+        write_csv_data_to_file(sheet.data_ref(), &path, &format).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            raw.replace("Bob,2,y", "Bob,3,y")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blank_lines_stay_where_they_are() {
+        let raw = "A,B,C\n\n1,2,3\n  \n4,5\n\n\n6,7,8\n\n\n";
+        let mut sheet = CsvSheet::new(raw.to_owned(), None, None);
+        assert_eq!(sheet.row_count(), 3);
+        assert_eq!(sheet.serialize().unwrap(), raw);
+
+        sheet.update_cell(2, 0, "x".to_owned());
+        let edited = raw.replace("6,7,8", "x,7,8");
+        assert_eq!(sheet.serialize().unwrap(), edited);
+
+        // Deleting a row and taking that back.
+        let above = sheet.blank_lines_above(1);
+        assert_eq!(above, 1);
+        let row = sheet.delete_row(1).unwrap();
+        assert_eq!(
+            sheet.serialize().unwrap(),
+            "A,B,C\n\n1,2,3\n  \n\n\nx,7,8\n\n\n"
+        );
+        sheet.insert_row(1, row, above);
+        assert_eq!(
+            sheet.serialize().unwrap(),
+            edited.replace("4,5\n", "4,5,\n")
+        );
+
+        // A new row goes under the last one, not under the lines after it.
+        let added = sheet.append_empty_row();
+        sheet.update_cell(added, 0, "new".to_owned());
+        assert!(sheet.serialize().unwrap().ends_with("x,7,8\nnew,,\n\n\n"));
+        sheet.delete_row(added);
+        assert!(sheet.serialize().unwrap().ends_with("x,7,8\n\n\n"));
+
+        for text in [
+            "A,B\n",
+            "A,B\n\n\n",
+            "A,B\n1,2",
+            "A,B\n1,2\n ",
+            "A\n1\n\n2\n\n",
+            "A\n1\n\"\"\n",
+            "A,B\n\"\"\n1,2\n",
+        ] {
+            let sheet = CsvSheet::new(text.to_owned(), None, None);
+            assert_eq!(sheet.serialize().unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn copied_cells_paste_back_as_they_were() {
+        let raw = "A,B,C\n1,\"two\nlines\",\"say \"\"hi\"\"\"\n4,\"tab\there\",\n";
+        let mut sheet = CsvSheet::new(raw.to_owned(), None, None);
+        let text = sheet.copy_text(0, 2, vec![0, 1, 2]);
+        assert_eq!(text, "1\t\"two\nlines\"\tsay \"hi\"\n4\t\"tab\there\"\t");
+        assert_eq!(
+            parse_clipboard_text(&text),
+            vec![
+                vec!["1", "two\nlines", "say \"hi\""],
+                vec!["4", "tab\there", ""]
+            ]
+        );
+
+        // Excel ends rows with CRLF, the last one too.
+        assert_eq!(
+            parse_clipboard_text("a\tb\r\n\"c\nd\"\t\r\n"),
+            vec![vec!["a", "b"], vec!["c\nd", ""]]
+        );
+        // Plain text is not taken apart at its commas and quotes.
+        assert_eq!(
+            parse_clipboard_text("\"Hi\", she said, and left"),
+            vec![vec!["\"Hi\", she said, and left"]]
+        );
+
+        // The view's order, and only the rows it shows.
+        assert_eq!(sheet.query_view("tab".to_owned(), -1, true), 1);
+        assert_eq!(sheet.copy_text(0, 5, vec![2, 0]), "\t4");
     }
 
     #[test]

@@ -1,10 +1,12 @@
-import { Clipboard, effect, Picker, signal, Text, View } from "nsh";
-import { saveImageAsset } from "../../lib/vaultFs";
-import { activeTab, refreshVault, vaultRoot } from "../../store";
-import { Button, Dialog, Field, showToast } from "../../ui";
+import { effect, Picker, signal, Text, View } from "nsh";
+import { encodeMarkdownPath, fileUriToPath } from "../../lib/files";
+import { Button, Dialog, Field } from "../../ui";
+import { addClipboardImage, addImageData, addImageFiles, type InsertableImage } from "./noteImages";
 
 /** Dialog to insert an image via file picker, system clipboard, or direct URL/path. */
 export function InsertImageDialog(props: {
+  /** The note the image goes in. */
+  tabId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onInsert: (img: { src: string; alt: string; width?: number }) => void;
@@ -24,71 +26,44 @@ export function InsertImageDialog(props: {
     }
   });
 
-  const pickImageFile = async () => {
+  const add = async (source: () => Promise<InsertableImage | null>) => {
     busy.set(true);
     try {
-      const picked = await Picker.pickImages({ multiple: false });
-      if (picked.length === 0) return;
-      const img = picked[0];
-      const buf = new Uint8Array(await img.file.arrayBuffer());
-      const tab = activeTab();
-      const saved = await saveImageAsset(
-        vaultRoot(),
-        tab?.path ?? null,
-        buf,
-        img.file.type || "image/png",
-        img.file.name,
-      );
-      await refreshVault();
-      srcDraft.set(saved.markdownSrc);
-      if (!altDraft().trim()) {
-        altDraft.set(img.file.name.replace(/\.[^.]+$/, ""));
-      }
+      const image = await source();
+      if (!image) return;
+      srcDraft.set(image.src);
+      if (!altDraft().trim()) altDraft.set(image.alt);
       error.set(null);
     } catch (err) {
-      error.set(err instanceof Error ? err.message : "Could not load image from disk.");
+      error.set(err instanceof Error ? err.message : "Could not load the image.");
     } finally {
       busy.set(false);
     }
   };
 
-  const pasteFromClipboard = async () => {
-    busy.set(true);
-    try {
-      const clipImg = await Clipboard.readImage();
-      if (!clipImg) {
-        showToast("No image on clipboard", {
-          description: "Copy an image or screenshot first, then try pasting again.",
-          tone: "warning",
-        });
-        return;
-      }
-      const resp = await fetch(clipImg.url);
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      const tab = activeTab();
-      const saved = await saveImageAsset(
-        vaultRoot(),
-        tab?.path ?? null,
-        buf,
-        "image/png",
-        "clipboard-image",
-      );
-      await refreshVault();
-      srcDraft.set(saved.markdownSrc);
-      if (!altDraft().trim()) altDraft.set("Pasted image");
-      error.set(null);
-    } catch (err) {
-      error.set(err instanceof Error ? err.message : "Could not read clipboard image.");
-    } finally {
-      busy.set(false);
-    }
-  };
+  const pickImageFile = () =>
+    add(async () => {
+      const [picked] = await Picker.pickImages({ multiple: false });
+      if (!picked) return null;
+      const bytes = new Uint8Array(await picked.file.arrayBuffer());
+      return addImageData(props.tabId, bytes, picked.file.type || "image/png", picked.file.name);
+    });
 
-  const submit = () => {
-    const src = srcDraft().trim();
+  const pasteFromClipboard = () => add(() => addClipboardImage(props.tabId));
+
+  const submit = async () => {
+    let src = srcDraft().trim();
     if (!src) {
       error.set("Pick a file, paste from clipboard, or enter an image path or URL.");
       return;
+    }
+    if (/^([a-z]:[\\/]|\\\\|file:)/i.test(src)) {
+      // A file of this computer: the note links to it, or to its own copy.
+      const [image] = await addImageFiles(props.tabId, [/^file:/i.test(src) ? fileUriToPath(src) : src]);
+      if (!image) return;
+      src = image.src;
+    } else if (!/^[a-z][a-z0-9+.-]*:/i.test(src) && !/%[0-9a-f]{2}/i.test(src)) {
+      src = encodeMarkdownPath(src.replace(/\\/g, "/"));
     }
     const w = Number(widthDraft().trim());
     props.onInsert({
@@ -109,7 +84,7 @@ export function InsertImageDialog(props: {
       footer={
         <>
           <Button variant="secondary" label="Cancel" onPress={() => props.onOpenChange(false)} />
-          <Button variant="primary" label="Insert image" onPress={submit} />
+          <Button variant="primary" label="Insert image" onPress={() => void submit()} />
         </>
       }
     >

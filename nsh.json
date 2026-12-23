@@ -1,8 +1,8 @@
 {
   "name": "CommaHash",
   "id": "dev.commahash.desktop",
-  "version": "1.5.1",
-  "build": 8,
+  "version": "1.6.0",
+  "build": 9,
   "theme": "theme.json",
   "singleInstance": true,
   "dependencies": {
@@ -25,7 +25,7 @@
   "fileTypes": [
     {
       "name": "Markdown Document",
-      "extensions": ["md", "markdown", "mdx", "mdown", "mkd", "txt"],
+      "extensions": ["md", "markdown", "mdx", "mdown", "mkd", "mkdn", "txt"],
       "mimeTypes": ["text/markdown", "text/plain"]
     },
     {
@@ -60,13 +60,9 @@
     },
     "process": {
       "execute": [
-        "powershell.exe",
-        "explorer.exe",
         "osascript",
-        "open",
         "zenity",
-        "kdialog",
-        "xdg-open"
+        "kdialog"
       ]
     },
     "homeDir": true,

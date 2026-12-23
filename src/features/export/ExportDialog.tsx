@@ -4,7 +4,6 @@ import { getBaseNameWithoutExt } from "../../lib/files";
 import {
   pickNativeSaveFile,
   revealActionLabel,
-  revealInExplorer,
   safeHomeDir,
 } from "../../lib/vaultFs";
 import {
@@ -18,6 +17,7 @@ import {
   exportDefaultFormat,
   exportDialogOpen,
   flushTabEditorOnly,
+  revealFile,
   setA4IncludeFrontmatter,
   setA4MarginPreset,
   setA4ShowFooter,
@@ -164,7 +164,7 @@ export function ExportDialog() {
                 label={revealActionLabel()}
                 icon="externalLink"
                 testID="reveal-export-btn"
-                onPress={() => void revealInExplorer(saved())}
+                onPress={() => void revealFile(saved())}
               />
             )}
           </If>

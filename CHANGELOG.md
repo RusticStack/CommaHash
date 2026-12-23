@@ -2,6 +2,56 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.6.0] — 2026-12-23
+
+### Find in every view
+
+- `Ctrl+F` finds text in Live and Reading too, not only in Source. `Enter` or `F3` goes to the next match, with `Shift` to the one before, and `Esc` closes the bar.
+- Reading searches the text as it is shown: folded callouts open when the match is in them, and long notes are searched to the end.
+- Closing find in Live leaves the match selected, ready to edit.
+
+### Opening files and tabs
+
+- A file has one tab, however it is opened: double-clicked in the file manager, dropped, picked, or named through a link, a mapped drive or another letter case.
+- A press in the sidebar opens a file. The arrow keys only move the selection, and Return opens what they reached.
+- **Open file…** opens the files themselves. It used to open copies, which **Save** then wrote into the vault.
+- Opening a file from the file manager no longer replaces the stored vault.
+- Tabs close with a middle click, and their menu renames, shows and copies the path of the file.
+
+### Your text stays as you wrote it
+
+- Live mode rewrites only the lines you edit. Wikilinks, callouts, comments, footnotes, HTML, math and list styles elsewhere in the note stay as they were.
+- Files keep their encoding, byte order mark, line endings and final newline, and are written in one step.
+- Closing a tab, the window or the app asks about unsaved edits: save, don't save, or cancel.
+- A save asks first when another program has changed the file meanwhile.
+- Renaming and creating files never replace another file, and deleted files go to the Recycle Bin or Trash.
+- Source mode keeps a separate undo history for every tab.
+- Undo and redo in Live cover changes to the properties, in turn with changes to the text.
+- Saving a table keeps the blank lines of the file.
+
+### Copy, paste and drop
+
+- Tables cut, copy, paste, clear, undo and redo with the usual keys. A block copied from a spreadsheet fills the cells from the selected one on.
+- Images dropped or pasted into Live or Source are copied into `assets` under a name of their own and linked with a relative path. Images already in the vault are linked where they are.
+- Documents and folders dropped on an editor open.
+- **Highlight** and **Underline** work in Live mode.
+
+### Fixed
+
+- `Ctrl+S`, `Ctrl+W`, `Ctrl+P`, `Ctrl+E` and the other app shortcuts work while the cursor is in Live mode. `Ctrl+B` is bold there, and shows or hides the sidebar elsewhere.
+- The Windows app repairs its unpacked files when some are missing, and starting a new version leaves a running older one whole.
+- The sidebar no longer says a folder is empty while it is still being read.
+- File dialogs on Windows take names in every script and open at once.
+- Exporting a note with an image or link whose name starts in a non-Latin script no longer fails.
+- Links, images and highlights inside callouts work in Reading view.
+- Highlighted words in a heading have the size of the heading, and bold or italic text inside a highlight stays so.
+- Tables whose separator is written `:---` or `-` are tables in the A4 view and in PDF and DOCX files. They came out as plain text.
+- Images whose path has spaces or `%20` show and export.
+- Changing a property leaves the comments and nested values of the others alone.
+- `Ctrl+E` and `Ctrl+Shift+A` return to the view you came from.
+
+---
+
 ## [v1.5.1] — 2026-12-11
 
 ### Distinct Explorer File-Type Icons (Blue Markdown & Excel-Green CSV)

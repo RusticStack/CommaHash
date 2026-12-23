@@ -23,9 +23,10 @@ import {
   newFileDialogOpen,
   openCommandPalette,
   openExportDialog,
-  openFileFromDisk,
+  openFilesFromDisk,
   openFolderDialogOpen,
   pickAndOpenFiles,
+  refreshVault,
   renameTargetPath,
   saveActiveTab,
   setFileDragOver,
@@ -33,14 +34,16 @@ import {
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setSidebarWidth,
-  setTabViewMode,
+  settleAllEdits,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
   sidebarOpen,
   sidebarWidth,
+  syncTabsWithDisk,
   tabDirty,
-  tabKind,
   tabTitle,
-  tabViewMode,
   toggleSidebar,
+  toggleTabViewMode,
 } from "./src/store";
 import {
   Button,
@@ -53,44 +56,35 @@ import {
 function CommaHashShell() {
   useApplicationMenu();
 
-  // Bind desktop keyboard shortcuts once for the shell's lifetime
-  keymap.bind("mod+p", () => openCommandPalette("files"));
-  keymap.bind("mod+shift+p", () => openCommandPalette("all"));
-  keymap.bind("mod+k", () => openCommandPalette("all"));
-  keymap.bind("mod+b", toggleSidebar);
-  keymap.bind("mod+s", () => void saveActiveTab());
-  keymap.bind("mod+n", () => setNewFileDialogOpen(true));
-  keymap.bind("mod+o", () => void pickAndOpenFiles());
-  keymap.bind("mod+shift+o", () => setOpenFolderDialogOpen(true));
-  keymap.bind("mod+w", () => {
+  // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it.
+  const bindShortcut = (keys: string, run: () => void) => keymap.bind(keys, run, { overFocused: true });
+  bindShortcut("mod+p", () => openCommandPalette("files"));
+  bindShortcut("mod+shift+p", () => openCommandPalette("all"));
+  bindShortcut("mod+k", () => openCommandPalette("all"));
+  keymap.bind("mod+b", toggleSidebar); // Bold while writing in Live
+  bindShortcut("mod+s", () => void saveActiveTab());
+  bindShortcut("mod+n", () => setNewFileDialogOpen(true));
+  bindShortcut("mod+o", () => void pickAndOpenFiles());
+  bindShortcut("mod+shift+o", () => setOpenFolderDialogOpen(true));
+  bindShortcut("mod+w", () => {
     const id = activeTabId();
     if (id) void closeTab(id);
   });
-  keymap.bind("mod+e", () => {
+  bindShortcut("mod+e", () => {
     const id = activeTabId();
-    if (!id) return;
-    const mode = tabViewMode(id);
-    const kind = tabKind(id);
-    const next = mode === "source" ? (kind === "csv" ? "table" : "live") : "source";
-    setTabViewMode(id, next);
+    if (id) toggleTabViewMode(id, "source");
   });
-  keymap.bind("mod+shift+a", () => {
+  bindShortcut("mod+shift+a", () => {
     const id = activeTabId();
-    if (!id) return;
-    const mode = tabViewMode(id);
-    const kind = tabKind(id);
-    const next = mode === "a4" ? (kind === "csv" ? "table" : "live") : "a4";
-    setTabViewMode(id, next);
+    if (id) toggleTabViewMode(id, "a4");
   });
-  keymap.bind("mod+shift+e", () => {
+  bindShortcut("mod+shift+e", () => {
     if (activeTabId()) openExportDialog("pdf");
   });
 
   if (desktopAvailable) {
     const stopOpenFiles = Application.on("openFiles", ({ paths }) => {
-      for (const p of paths) {
-        void openFileFromDisk(p);
-      }
+      void openFilesFromDisk(paths);
     });
     cleanup(stopOpenFiles);
   }
@@ -116,8 +110,8 @@ function CommaHashShell() {
         <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
           <ResizablePanel
             size={sidebarWidth()}
-            minSize={196}
-            maxSize={380}
+            minSize={SIDEBAR_MIN_WIDTH}
+            maxSize={SIDEBAR_MAX_WIDTH}
             fixed
             visible={sidebarOpen()}
             onResize={setSidebarWidth}
@@ -206,19 +200,28 @@ function Root() {
       mainOpen.set(true);
       mainWindowRef?.show();
       mainWindowRef?.focus();
-      for (const arg of args) {
-        if (!arg || arg.startsWith("-")) continue;
-        const resolved = path.isAbsolute(arg) ? arg : path.resolve(cwd, arg);
-        if (isSupportedDocument(resolved)) {
-          void openFileFromDisk(resolved);
-        }
-      }
+      const files = args
+        .filter((arg) => arg && !arg.startsWith("-"))
+        .map((arg) => path.resolve(cwd, arg))
+        .filter(isSupportedDocument);
+      if (files.length > 0) void openFilesFromDisk(files);
+    });
+    // Exit, the quit key and the system shutting down all ask about unsaved edits first.
+    Application.setQuitRequestOptions({ system: true });
+    const stopQuitRequest = Application.on("quitRequest", async () => {
+      if (await settleAllEdits()) Application.quit();
+      else Application.cancelQuitRequest();
     });
     cleanup(() => {
       stopReopen();
       stopSecondInstance();
+      stopQuitRequest();
     });
   }
+
+  const closeWindow = async () => {
+    if (await settleAllEdits()) mainWindowRef?.close();
+  };
 
   return (
     <Window
@@ -226,6 +229,14 @@ function Root() {
       id="main"
       open={mainOpen()}
       onOpenChange={({ open }) => mainOpen.set(open)}
+      closeOnPress={false}
+      onClosePress={() => void closeWindow()}
+      onFocusChange={({ focused }) => {
+        if (!focused) return;
+        // Other programs may have changed the files meanwhile.
+        void syncTabsWithDisk();
+        void refreshVault();
+      }}
       title={windowTitle()}
       titleBar={{ style: "hidden", height: 42 }}
       backdrop="window"

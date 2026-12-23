@@ -11,6 +11,7 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 
 use crate::export::NativeAssetPair;
+use crate::textio::{NativeTextFormat, read_text_file, write_text_file};
 
 /// Document reading statistics computed in a single UTF-8 pass.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -708,34 +709,20 @@ fn is_table_separator(line: &str) -> bool {
     if !trimmed.contains('-') || !trimmed.contains('|') {
         return false;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
-    let mut cols = 0u32;
-    for seg in inner.split('|') {
-        let cell = seg.trim();
-        let core = cell
-            .strip_prefix(':')
-            .unwrap_or(cell)
-            .strip_suffix(':')
-            .unwrap_or(cell);
-        if core.len() < 2 || !core.bytes().all(|b| b == b'-') {
-            return false;
-        }
-        cols += 1;
-    }
-    cols >= 2
+    strip_ends(trimmed, '|').split('|').all(|cell| {
+        let dashes = strip_ends(cell.trim(), ':');
+        !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+    })
+}
+
+/// `text` without one `mark` at its start and one at its end, each where it is there.
+fn strip_ends(text: &str, mark: char) -> &str {
+    let text = text.strip_prefix(mark).unwrap_or(text);
+    text.strip_suffix(mark).unwrap_or(text)
 }
 
 fn split_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let inner = strip_ends(line.trim(), '|');
 
     if !inner.contains("\\|") {
         return inner.split('|').map(|c| c.trim().to_owned()).collect();
@@ -1712,6 +1699,7 @@ fn paginate_markdown_for_a4_str(
 #[class]
 pub struct MarkdownDoc {
     source: Arc<String>,
+    format: NativeTextFormat,
     stats_cache: Option<NativeDocumentStats>,
     raw_yaml_cache: Option<Option<String>>,
     chunks_cache: Option<(u32, Vec<NativeReadingChunk>)>,
@@ -1757,6 +1745,7 @@ impl MarkdownDoc {
     pub fn new(source: String) -> Self {
         Self {
             source: Arc::new(source),
+            format: NativeTextFormat::default(),
             stats_cache: None,
             raw_yaml_cache: None,
             chunks_cache: None,
@@ -1767,8 +1756,13 @@ impl MarkdownDoc {
 
     /// Reads a Markdown/MDX file from disk and precomputes stats, frontmatter, and (if >12 KB) Reading chunks.
     pub fn from_file(file_path: String) -> Result<Self, String> {
-        let source = std::fs::read_to_string(&file_path)
+        let (text, format) = read_text_file(&file_path)
             .map_err(|err| format!("Failed to read Markdown file `{file_path}`: {err}"))?;
+        let source = if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        };
         let stats = compute_document_stats_str(&source);
         let raw_yaml = extract_raw_frontmatter_yaml_str(&source);
         let chunks = if source.len() > 12_000 {
@@ -1778,6 +1772,7 @@ impl MarkdownDoc {
         };
         Ok(Self {
             source: Arc::new(source),
+            format,
             stats_cache: Some(stats),
             raw_yaml_cache: Some(raw_yaml),
             chunks_cache: chunks,
@@ -1791,6 +1786,11 @@ impl MarkdownDoc {
         blocking(move || Self::from_file(file_path))
             .await
             .map_err(|err| format!("Background Markdown load failed: {err}"))?
+    }
+
+    /// How the file it was read from is stored (its encoding, byte order mark and line endings).
+    pub fn format(&self) -> NativeTextFormat {
+        self.format.clone()
     }
 
     /// UTF-8 byte length of the Markdown document.
@@ -1904,13 +1904,15 @@ impl MarkdownDoc {
         }
     }
 
-    /// Writes this Markdown document directly to disk on a background OS thread (lifts 8 MiB JS limit).
+    /// Writes this Markdown document directly to disk on a background OS thread (lifts 8 MiB JS limit),
+    /// stored as `format` says (UTF-8 with `\n` line endings when left out).
     pub async fn save_to_file_async(
         this: Instance<Self>,
         file_path: String,
+        format: Option<NativeTextFormat>,
     ) -> Result<u64, String> {
         let src = this.with(|doc| Arc::clone(&doc.source));
-        blocking(move || crate::export::write_bytes_to_file(&file_path, src.as_bytes()))
+        blocking(move || write_text_file(&file_path, &src, &format.unwrap_or_default()))
             .await
             .map_err(|err| format!("Background Markdown save failed: {err}"))?
     }
@@ -2179,6 +2181,29 @@ impl MarkdownNative {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_are_read_however_their_separator_is_written() {
+        let table = |md: &str| {
+            let (_, blocks) = parse_markdown_blocks_internal(md, false, true);
+            let block = blocks.into_iter().next().unwrap();
+            (block.kind, block.headers, block.alignments, block.rows)
+        };
+        for md in [
+            "| a | b |\n| :-- | -: |\n| 1 | 2 |\n",
+            "| a | b |\n|:-|-:|\n| 1 | 2 |\n",
+            "| a | b\n| - | -:\n| 1 | 2\n",
+            "a | b\n--- | ---:\n1 | 2\n",
+        ] {
+            let (kind, headers, alignments, rows) = table(md);
+            assert_eq!(kind, "table", "{md}");
+            assert_eq!(headers, ["a", "b"], "{md}");
+            assert_eq!(alignments, ["left", "right"], "{md}");
+            assert_eq!(rows, [["1", "2"]], "{md}");
+        }
+        assert_eq!(table("| a |\n| - |\n| 1 |\n").1, ["a"]);
+        assert_ne!(table("a | b\n: | -\n").0, "table");
+    }
 
     #[test]
     fn computes_stats_frontmatter_callouts_and_tasks() {

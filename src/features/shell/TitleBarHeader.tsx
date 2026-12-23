@@ -27,6 +27,7 @@ import {
   tabViewMode,
   themePreference,
   toggleSidebar,
+  toggleTabViewMode,
   workspaceReady,
 } from "../../store";
 import { IconButton, Menu, MenuItem, MenuSeparator, Submenu, type IconName } from "../../ui";
@@ -162,9 +163,7 @@ export function useApplicationMenu(): void {
             disabled: !hasTab,
             checked: viewMode === "source",
             onSelect: () => {
-              if (!id || !kind) return;
-              const next = viewMode === "source" ? (kind === "csv" ? "table" : "live") : "source";
-              setTabViewMode(id, next);
+              if (id) toggleTabViewMode(id, "source");
             },
           },
           {
@@ -173,9 +172,7 @@ export function useApplicationMenu(): void {
             disabled: !hasTab,
             checked: viewMode === "a4",
             onSelect: () => {
-              if (!id || !kind) return;
-              const next = viewMode === "a4" ? (kind === "csv" ? "table" : "live") : "a4";
-              setTabViewMode(id, next);
+              if (id) toggleTabViewMode(id, "a4");
             },
           },
           { type: "separator" },
@@ -246,7 +243,7 @@ export function TitleBarHeader() {
             <MenuItem
               label="Command Palette…"
               icon="command"
-              shortcut={keymap.label("mod+p")}
+              shortcut={keymap.label("mod+shift+p")}
               onSelect={() => openCommandPalette("all")}
             />
             <MenuSeparator />

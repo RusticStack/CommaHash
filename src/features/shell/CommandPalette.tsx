@@ -1,29 +1,35 @@
 import { computed, effect, keymap, signal, Text, View } from "nsh";
 import type { CommandItem } from "nsh/base";
+import { revealActionLabel } from "../../lib/vaultFs";
 import {
   activeTabId,
   closeCommandPalette,
   closeTab,
   commandPaletteMode,
   commandPaletteOpen,
+  copyFilePath,
   createNewDocument,
   openExportDialog,
   openFileFromDisk,
   pickAndOpenFiles,
   recentFiles,
   refreshVault,
+  revealFile,
   saveActiveTab,
   setDefaultAppsDialogOpen,
   setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
+  setRenameTargetPath,
   setTabViewMode,
   setThemePreference,
   sidebarOpen,
   tabKind,
+  tabPath,
   tabTitle,
   tabViewMode,
   toggleSidebar,
+  toggleTabViewMode,
   vaultAllFiles,
 } from "../../store";
 import { Command, Icon, ModalSurface, type IconName } from "../../ui";
@@ -128,7 +134,7 @@ export function CommandPalette() {
           viewMode === "source" ? "Exit Source Mode" : "Switch to Source Mode",
           "View Mode",
           "code",
-          () => setTabViewMode(id, viewMode === "source" ? (kind === "csv" ? "table" : "live") : "source"),
+          () => toggleTabViewMode(id, "source"),
           keymap.label("mod+e"),
           ["raw", "markdown"],
         );
@@ -137,12 +143,18 @@ export function CommandPalette() {
           viewMode === "a4" ? "Exit A4 Page Preview" : "Open A4 Page Preview",
           "View Mode",
           "printer",
-          () => setTabViewMode(id, viewMode === "a4" ? (kind === "csv" ? "table" : "live") : "a4"),
+          () => toggleTabViewMode(id, "a4"),
           keymap.label("mod+shift+a"),
           ["print", "pages", "pdf"],
         );
         addCmd("cmd:export-pdf", "Export current document to PDF…", "Export", "printer", () => openExportDialog("pdf"), keymap.label("mod+shift+e"), ["print", "a4"]);
         addCmd("cmd:export-docx", "Export current document to DOCX…", "Export", "fileOutput", () => openExportDialog("docx"), undefined, ["word", "office"]);
+        const filePath = tabPath(id);
+        if (filePath) {
+          addCmd("cmd:rename", `Rename “${title}”…`, "Document", "edit", () => setRenameTargetPath(filePath), undefined, ["file", "name"]);
+          addCmd("cmd:reveal", revealActionLabel(), "Document", "externalLink", () => void revealFile(filePath), undefined, ["show", "folder", "explorer", "finder"]);
+          addCmd("cmd:copy-path", "Copy file path", "Document", "copy", () => void copyFilePath(filePath), undefined, ["clipboard", "location"]);
+        }
         addCmd("cmd:close-tab", `Close “${title}”`, "Document", "x", () => void closeTab(id), keymap.label("mod+w"));
       }
 

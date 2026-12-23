@@ -1,4 +1,5 @@
-import { computed, effect, signal, Text, View } from "nsh";
+import { CsvNative } from "commahash-native";
+import { cleanup, Clipboard, computed, keymap, signal, Text, View, type InputRef } from "nsh";
 import type {
   DataTableColumn,
   DataTableRange,
@@ -9,15 +10,22 @@ import type {
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import {
   appendCsvTabColumn,
+  activeTabId,
   appendCsvTabRow,
   deleteCsvTabRow,
+  dialogOpen,
   redoTabEdit,
+  registerTabFlush,
   tabCsvSheet,
+  tabIds,
   tabRedoDepth,
   tabTitle,
   tabUndoDepth,
+  tabViewMode,
   undoTabEdit,
   updateCsvTabCell,
+  updateCsvTabCells,
+  type CsvCellEdit,
 } from "../../store";
 import {
   animateLayoutChange,
@@ -47,13 +55,16 @@ const INITIAL_WINDOW_END = 96;
  */
 export function CsvTableView(props: { tabId: string }) {
   let tableRef: DataTableRef | undefined;
+  let filterRef: InputRef | undefined;
+  let cellRef: InputRef | undefined;
 
   const filterQuery = signal("");
   const sortState = signal<DataTableSort | null>(null);
   const selection = signal<DataTableSelection | null>(null);
   const columnWidths = signal<Record<string, number>>({});
   const columnOrder = signal<string[] | null>(null);
-  const editingDraft = signal("");
+  /** What was typed for a cell and not applied yet. */
+  const draft = signal<{ row: number; col: number; text: string } | null>(null);
   const addingCol = signal(false);
   const newColName = signal("");
   const density = signal<TableDensity>("comfortable");
@@ -196,25 +207,182 @@ export function CsvTableView(props: { tabId: string }) {
     };
   });
 
-  effect(() => {
+  const draftText = () => {
     const cell = activeCell();
-    editingDraft.set(cell ? cell.value : "");
-  });
-
-  const commitActiveCell = () => {
-    const cell = activeCell();
-    if (!cell) return;
-    const nextVal = editingDraft();
-    if (nextVal === cell.value) return;
-    updateCsvTabCell(props.tabId, cell.sourceRow, cell.sourceCol, nextVal);
+    const typed = draft();
+    if (!cell) return "";
+    return typed && typed.row === cell.sourceRow && typed.col === cell.sourceCol ? typed.text : cell.value;
   };
 
+  const applyDraft = () => {
+    const typed = draft();
+    if (!typed) return;
+    draft.set(null);
+    updateCsvTabCell(props.tabId, typed.row, typed.col, typed.text);
+  };
+
+  // Saving, closing and leaving the table take what was typed along.
+  registerTabFlush(props.tabId, applyDraft);
+  cleanup(() => {
+    if (tabIds().includes(props.tabId)) applyDraft();
+    registerTabFlush(props.tabId, null);
+  });
+
+  const select = (next: DataTableSelection | null) => {
+    const row = next?.row;
+    const sourceRow = draft() && typeof row === "number" ? sheet().sourceRowIndex(row) : -1;
+    applyDraft();
+    if (next && sourceRow >= 0) {
+      // What was typed can move the rows of a sorted or filtered table: the cell the user chose stays chosen.
+      const shown = matchedRowCount();
+      let at = row ?? 0;
+      if (sheet().sourceRowIndex(at) !== sourceRow) {
+        at = 0;
+        while (at < shown && sheet().sourceRowIndex(at) !== sourceRow) at++;
+        selection.set(at < shown ? { row: at, column: next.column } : null);
+        return;
+      }
+    }
+    selection.set(next);
+  };
+
+  /** The selected cells: the rows and columns the table shows them in, both ends included. */
+  const selectedArea = () => {
+    const sel = selection();
+    const lastRow = matchedRowCount() - 1;
+    const lastCol = orderedColIndices().length - 1;
+    if (!sel || lastCol < 0) return null;
+    if (sel.range) {
+      const { start, end } = sel.range;
+      return {
+        top: Math.min(start.row, end.row),
+        bottom: Math.min(lastRow, Math.max(start.row, end.row)),
+        left: Math.min(start.column, end.column),
+        right: Math.min(lastCol, Math.max(start.column, end.column)),
+      };
+    }
+    return {
+      top: sel.row ?? 0,
+      bottom: sel.row ?? lastRow,
+      left: sel.column ?? 0,
+      right: sel.column ?? lastCol,
+    };
+  };
+
+  const copySelection = async () => {
+    applyDraft();
+    const area = selectedArea();
+    if (!area || area.bottom < area.top) return false;
+    // The table itself holds the rows near the view only.
+    const text = sheet().copyText(area.top, area.bottom + 1, orderedColIndices().slice(area.left, area.right + 1));
+    await Clipboard.writeText(text);
+    return true;
+  };
+
+  const clearSelection = () => {
+    draft.set(null);
+    const area = selectedArea();
+    if (!area) return;
+    const columns = orderedColIndices().slice(area.left, area.right + 1);
+    const edits: CsvCellEdit[] = [];
+    for (let row = area.top; row <= area.bottom; row++) {
+      const sourceRow = sheet().sourceRowIndex(row);
+      if (sourceRow < 0) continue;
+      for (const col of columns) edits.push({ row: sourceRow, col, value: "" });
+    }
+    updateCsvTabCells(props.tabId, edits);
+  };
+
+  const cutSelection = async () => {
+    if (await copySelection()) clearSelection();
+  };
+
+  /** Pastes as spreadsheets do: from the selection's first cell on, or one value into every selected cell. */
+  const pasteIntoSelection = async () => {
+    applyDraft();
+    const area = selectedArea();
+    if (!area) {
+      showToast("Select a cell to paste into", { tone: "info", timeout: 2200 });
+      return;
+    }
+    const text = await Clipboard.readText();
+    if (!text) return;
+    const cells = CsvNative.parseClipboard(text);
+    const single = cells.length === 1 && cells[0].length === 1;
+    const height = single ? area.bottom - area.top + 1 : cells.length;
+    const width = single ? area.right - area.left + 1 : Math.max(...cells.map((row) => row.length));
+    const columns = orderedColIndices().slice(area.left, area.left + width);
+    const shown = matchedRowCount();
+    const edits: CsvCellEdit[] = [];
+    for (let i = 0; i < height; i++) {
+      const at = area.top + i;
+      // Rows below the last one shown are new.
+      const row = at < shown ? sheet().sourceRowIndex(at) : sheet().rowCount + (at - shown);
+      columns.forEach((col, j) => {
+        const value = single ? cells[0][0] : cells[i][j];
+        if (value !== undefined) edits.push({ row, col, value });
+      });
+    }
+    updateCsvTabCells(props.tabId, edits);
+    if (columns.length < width) {
+      showToast("Some pasted columns did not fit", {
+        description: `The table ends ${width - columns.length} column(s) short. Add columns and paste again.`,
+        tone: "warning",
+      });
+    }
+  };
+
+  const editSelectedCell = () => {
+    if (activeCell()) setTimeout(() => cellRef?.focus(), 0);
+  };
+
+  const commitCell = () => {
+    applyDraft();
+    tableRef?.focus();
+  };
+
+  const replay = (step: (tabId: string) => boolean) => {
+    applyDraft();
+    step(props.tabId);
+  };
+
+  const showing = () =>
+    activeTabId() === props.tabId && tabViewMode(props.tabId) === "table" && !dialogOpen();
+  // The table has the keys while no text input does. It copies by itself, but only the rows near the view.
+  const bindKeys = (keys: string[], run: () => void, needsSelection = true) => {
+    for (const key of keys) {
+      keymap.bind(
+        key,
+        () => {
+          if (showing() && (!needsSelection || selection())) run();
+        },
+        { when: "notEditing", overFocused: key !== "enter" },
+      );
+    }
+  };
+  bindKeys(["mod+c"], () => void copySelection());
+  bindKeys(["mod+x"], () => void cutSelection());
+  bindKeys(["mod+v"], () => void pasteIntoSelection());
+  bindKeys(["delete", "backspace"], clearSelection);
+  bindKeys(["enter", "f2"], editSelectedCell);
+  bindKeys(["mod+z"], () => replay(undoTabEdit), false);
+  bindKeys(["mod+y", "mod+shift+z"], () => replay(redoTabEdit), false);
+  bindKeys(["mod+f"], () => filterRef?.focus(), false);
+
   const addRow = () => {
+    applyDraft();
     appendCsvTabRow(props.tabId);
-    showToast("Added empty row", { tone: "info", timeout: 1800 });
+    if (sortState() || filterQuery().trim()) {
+      showToast("Added an empty row at the end of the file", { tone: "info", timeout: 1800 });
+      return;
+    }
+    const row = matchedRowCount() - 1;
+    selection.set({ row, column: 0 });
+    tableRef?.scrollToRow(row);
   };
 
   const deleteSelectedRow = (sourceRowIndex?: number) => {
+    applyDraft();
     const targetRow = sourceRowIndex ?? activeCell()?.sourceRow;
     if (targetRow === undefined || targetRow < 0) return;
     deleteCsvTabRow(props.tabId, targetRow);
@@ -224,10 +392,17 @@ export function CsvTableView(props: { tabId: string }) {
   const commitNewColumn = () => {
     const title = newColName().trim();
     if (!title) return;
+    applyDraft();
     columnOrder.set(null);
     appendCsvTabColumn(props.tabId, title);
     newColName.set("");
     addingCol.set(false);
+  };
+
+  const fitColumn = async (key: string) => {
+    if (!tableRef) return;
+    const width = await tableRef.fitColumn(key);
+    columnWidths.update((widths) => ({ ...widths, [key]: width }));
   };
 
   const fitAllColumns = async () => {
@@ -253,6 +428,7 @@ export function CsvTableView(props: { tabId: string }) {
       <View class="flex-row flex-wrap items-center justify-between gap-2 px-4 py-2">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Input
+            ref={(r) => (filterRef = r)}
             variant="soft"
             value={filterQuery()}
             onChange={(q) => {
@@ -332,23 +508,31 @@ export function CsvTableView(props: { tabId: string }) {
             <MenuItem
               label="Copy selection"
               icon="copy"
-              onSelect={() => {
-                tableRef?.copy();
-                showToast("Copied selection to clipboard", { tone: "info", timeout: 1800 });
-              }}
+              shortcut={keymap.label("mod+c")}
+              disabled={!selection()}
+              onSelect={() => void copySelection()}
+            />
+            <MenuItem
+              label="Paste into selection"
+              icon="download"
+              shortcut={keymap.label("mod+v")}
+              disabled={!selection()}
+              onSelect={() => void pasteIntoSelection()}
             />
             <MenuSeparator />
             <MenuItem
               label="Undo"
               icon="undo"
               disabled={tabUndoDepth(props.tabId) === 0}
-              onSelect={() => undoTabEdit(props.tabId)}
+              shortcut={keymap.label("mod+z")}
+              onSelect={() => replay(undoTabEdit)}
             />
             <MenuItem
               label="Redo"
               icon="redo"
               disabled={tabRedoDepth(props.tabId) === 0}
-              onSelect={() => redoTabEdit(props.tabId)}
+              shortcut={keymap.label("mod+y")}
+              onSelect={() => replay(redoTabEdit)}
             />
           </Menu>
         </View>
@@ -382,10 +566,13 @@ export function CsvTableView(props: { tabId: string }) {
           <View class="mx-4 mb-2 flex-row items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-1.5">
             <Badge label={`R${cell().sourceRow + 1} · ${cell().columnTitle}`} tone="primary" mono />
             <Input
+              ref={(r) => (cellRef = r)}
               variant="soft"
-              value={editingDraft()}
-              onChange={editingDraft.set}
-              onSubmit={commitActiveCell}
+              value={draftText()}
+              onChange={(text) =>
+                draft.set(text === cell().value ? null : { row: cell().sourceRow, col: cell().sourceCol, text })
+              }
+              onSubmit={commitCell}
               placeholder="Edit value and press Enter…"
               accessibilityLabel="Selected cell value"
               size="xs"
@@ -396,8 +583,8 @@ export function CsvTableView(props: { tabId: string }) {
               variant="secondary"
               size="xs"
               label="Apply"
-              disabled={editingDraft() === cell().value}
-              onPress={commitActiveCell}
+              disabled={draftText() === cell().value}
+              onPress={commitCell}
             />
             <IconButton
               icon="trash"
@@ -410,7 +597,10 @@ export function CsvTableView(props: { tabId: string }) {
               icon="x"
               size="xs"
               accessibilityLabel="Clear selection"
-              onPress={() => selection.set(null)}
+              onPress={() => {
+                draft.set(null);
+                selection.set(null);
+              }}
             />
           </View>
         )}
@@ -434,7 +624,10 @@ export function CsvTableView(props: { tabId: string }) {
               sortState.set(s);
               visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
             }}
-            onSelectionChange={selection.set}
+            onSelectionChange={select}
+            onDoublePress={(target) => {
+              if (target.row != null) editSelectedCell();
+            }}
             onVisibleRowsChange={handleVisibleRowsChange}
             onColumnResize={({ key, width }) =>
               columnWidths.update((prev) => ({ ...prev, [key]: width }))
@@ -449,7 +642,11 @@ export function CsvTableView(props: { tabId: string }) {
               const sourceRow = rawSrc >= 0 ? rawSrc : undefined;
               void DesktopMenu.popup(
                 [
-                  { label: "Copy Selection", onSelect: () => tableRef?.copy() },
+                  { label: "Cut", disabled: !selection(), onSelect: () => void cutSelection() },
+                  { label: "Copy", disabled: !selection(), onSelect: () => void copySelection() },
+                  { label: "Paste", disabled: !selection(), onSelect: () => void pasteIntoSelection() },
+                  { label: "Clear cells", disabled: !selection(), onSelect: clearSelection },
+                  { type: "separator" },
                   colDef && {
                     label: `Sort “${colDef.title}” Ascending`,
                     onSelect: () => sortState.set({ key: colDef.key, direction: "ascending" }),
@@ -460,7 +657,7 @@ export function CsvTableView(props: { tabId: string }) {
                   },
                   colDef && {
                     label: `Auto-Fit “${colDef.title}”`,
-                    onSelect: () => void tableRef?.fitColumn(colDef.key),
+                    onSelect: () => void fitColumn(colDef.key),
                   },
                   { type: "separator" },
                   { label: "Add Row", onSelect: addRow },

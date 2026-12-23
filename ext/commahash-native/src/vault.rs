@@ -82,13 +82,14 @@ fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
-fn classify_doc_ext(name: &str) -> Option<&'static str> {
+pub(crate) fn classify_doc_ext(name: &str) -> Option<&'static str> {
     let dot = name.rfind('.')?;
     let ext = &name[dot + 1..];
     if ext.eq_ignore_ascii_case("md")
         || ext.eq_ignore_ascii_case("markdown")
         || ext.eq_ignore_ascii_case("mdown")
         || ext.eq_ignore_ascii_case("mkd")
+        || ext.eq_ignore_ascii_case("mkdn")
         || ext.eq_ignore_ascii_case("txt")
     {
         Some("markdown")

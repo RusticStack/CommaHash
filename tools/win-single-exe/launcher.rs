@@ -2,7 +2,7 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -127,13 +127,43 @@ fn runtime_root_dir() -> PathBuf {
     env::temp_dir().join("CommaHash-runtime")
 }
 
+/// Windows opens the program file of a running process for reading only.
+fn is_running(runtime_dir: &Path) -> bool {
+    let exe = runtime_dir.join("CommaHash.exe");
+    exe.exists() && OpenOptions::new().write(true).open(&exe).is_err()
+}
+
+fn is_ready(runtime_dir: &Path) -> bool {
+    runtime_dir.join(".ready").exists() && runtime_dir.join("CommaHash.exe").exists()
+}
+
+/// Puts the extracted runtime in place: of an incomplete one that is there, or beside a launcher that was faster.
+fn install_runtime(extracted: &Path, app_dir: &Path) -> Result<(), String> {
+    if is_ready(app_dir) {
+        let _ = fs::remove_dir_all(extracted);
+        return Ok(());
+    }
+    if app_dir.exists() {
+        // Files went missing: cleaned up, quarantined, or removed by another version.
+        let _ = fs::remove_dir_all(app_dir);
+    }
+    if let Err(err) = fs::rename(extracted, app_dir) {
+        let _ = fs::remove_dir_all(extracted);
+        if !is_ready(app_dir) {
+            return Err(format!("Could not finalize runtime extraction: {err}"));
+        }
+    }
+    Ok(())
+}
+
 fn cleanup_old_runtimes(root: &Path, keep_name: &str) {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str != keep_name && !name_str.contains(".tmp.") {
-                let _ = fs::remove_dir_all(entry.path());
+            let path = entry.path();
+            if name_str != keep_name && !name_str.contains(".tmp.") && !is_running(&path) {
+                let _ = fs::remove_dir_all(path);
             }
         }
     }
@@ -240,9 +270,8 @@ fn run() -> Result<(), String> {
     let root = runtime_root_dir();
     let app_dir = root.join(&fingerprint);
     let inner_exe = app_dir.join("CommaHash.exe");
-    let ready_marker = app_dir.join(".ready");
 
-    if !ready_marker.exists() || !inner_exe.exists() {
+    if !is_ready(&app_dir) {
         fs::create_dir_all(&root).map_err(|e| format!("Could not create cache root: {e}"))?;
         let body_len = (payload_len - 30) as usize;
         let mut body = vec![0u8; body_len];
@@ -260,16 +289,7 @@ fn run() -> Result<(), String> {
         let _ = fs::remove_dir_all(&tmp_dir);
         extract_bundle(&raw_bundle, &tmp_dir)?;
 
-        if app_dir.exists() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-        } else if let Err(rename_err) = fs::rename(&tmp_dir, &app_dir) {
-            if !ready_marker.exists() {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(format!("Could not finalize runtime extraction: {rename_err}"));
-            }
-            let _ = fs::remove_dir_all(&tmp_dir);
-        }
-
+        install_runtime(&tmp_dir, &app_dir)?;
         cleanup_old_runtimes(&root, &fingerprint);
     }
 

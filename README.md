@@ -13,12 +13,13 @@ A calm, native desktop application built with **Native Shell (NSH)** (TSX + sign
 - **Unified Markdown, MDX & Obsidian Experience**
   - **Live Rich-Text Editor** (`RichEditor`): WYSIWYG headings, inline formatting, links, bullet/ordered/task lists, tables, syntax-highlighted code blocks, contextual selection bubble menu, collapsible Format drawer (hidden by default for distraction-free writing), collapsible soft Obsidian YAML frontmatter bar, and Markdown typing shortcuts.
   - **Reading View** (`TextView`): Soft-tinted Obsidian callouts (all 13 types including foldable `> [!faq]-` callouts), clickable `[[wikilinks]]` and `[[Note|Alias]]`, `![[embeds]]` (both images and vault notes), `==highlights==`, `#tags`, MDX component blocks, interactive task checkboxes, and syntax-highlighted code blocks with copy buttons.
-  - **Source Mode** (`Editor`): Virtualized syntax-highlighted raw editor with line numbers, code folding, soft wrap, and inline Find & Replace (`Ctrl+F`).
+  - **Source Mode** (`Editor`): Virtualized syntax-highlighted raw editor with line numbers, code folding, soft wrap, and inline Find & Replace.
+  - **Find in every view** (`Ctrl+F`): Live, Reading, and Source mark all matches and go through them; Reading opens a folded callout that holds one.
   - **Image Support**: Paste images directly from the clipboard (`Ctrl+V` or Insert menu), drag-and-drop image files onto the editor, or insert via file picker / URL — saved automatically into `<vault>/assets/`.
 
 - **Interactive CSV / TSV Data Table**
   - Modern rounded virtualized 2D `DataTable` with clean horizontal hairlines, soft row hover, toggleable Cozy/Compact row density, and contextual-only cell editor strip.
-  - Click-to-sort ascending/descending (smart numeric + locale-aware text sorting), drag-to-resize and reorder columns, auto-fit column widths, cell & rectangular range selection, clipboard copy, live row filtering, add/delete rows & columns, and undo/redo.
+  - Click-to-sort ascending/descending (smart numeric + locale-aware text sorting), drag-to-resize and reorder columns, auto-fit column widths, cell & rectangular range selection, cut, copy & paste with spreadsheets, live row filtering, add/delete rows & columns, and undo/redo.
 
 - **A4 Page Preview & Native Export**
   - **A4 Pages Preview** (`Ctrl+Shift+A`) for both Markdown/MDX and CSV documents, with configurable margins (`15 mm` / `25 mm` / `32 mm`), running header, page numbers, explicit `---pagebreak---` support, and zoom controls.
@@ -121,7 +122,8 @@ python tools/win-single-exe/pack.py --app-dir .nsh/out/CommaHash --out dist/Comm
 | Toggle Source Mode | `Ctrl+E` | `Cmd+E` |
 | Toggle A4 Page Preview | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | Export PDF / DOCX | `Ctrl+Shift+E` | `Cmd+Shift+E` |
-| Find in Source Mode | `Ctrl+F` | `Cmd+F` |
+| Find in Live, Reading, or Source | `Ctrl+F` | `Cmd+F` |
+| Next / Previous Match | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` |
 
 ## License
 
