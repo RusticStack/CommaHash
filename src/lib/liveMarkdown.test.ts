@@ -163,6 +163,14 @@ test("Live editing keeps every untouched line of an Obsidian note byte for byte"
   }
 });
 
+test("the spaces and tabs a line starts with stay as they are", () => {
+  for (const indent of ["  ", "\t", " "]) {
+    const text = "<Box>\n" + indent + "Hello **x** [[Note]]\n" + indent + "and more\n</Box>\n";
+    expect(new LiveNote(text).replace("Hello", "Bye")).toBe(text.replace("Hello", "Bye"));
+    expect(new LiveNote(text).replace("and more", "and less")).toBe(text.replace("and more", "and less"));
+  }
+});
+
 test("undoing a Live edit gives the file back", () => {
   const note = new LiveNote(NOTE);
   note.replace("Last paragraph.", "Changed.");

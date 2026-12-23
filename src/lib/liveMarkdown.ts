@@ -50,7 +50,13 @@ const RE_TABLE_RULE = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
 const RE_IMAGE = /!\[((?:\\.|[^\]\\])*)\]\(\s*(<[^>]*>|[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)((?:\s+"[^"]*")?)\s*\)/g;
 /** Obsidian's embedded image: `![[picture.png|300]]`. */
 const RE_IMAGE_EMBED = /!\[\[([^[\]|#\\]+\.(?:png|jpe?g|gif|webp|bmp|svg|avif))(?:\\?\|([^[\]]*))?\]\]/gi;
+/** A space or tab at the edge of a line, as the editor's serializer writes it. */
+const RE_SPACE_ENTITY = /(?<!\\)&#(32|9);/g;
 const RE_ESCAPED_PUNCTUATION = /\\([!-/:-@[-`{-~])/g;
+
+function restoreSpaces(text: string): string {
+  return text.includes("&#") ? text.replace(RE_SPACE_ENTITY, (_all, code: string) => (code === "9" ? "\t" : " ")) : text;
+}
 
 function indentOf(text: string): number {
   let i = 0;
@@ -129,7 +135,7 @@ function fingerprint(text: string, code: boolean): string {
   let t = text.trim();
   if (/^([*_-])(\s*\1){2,}$/.test(t)) return "hr";
   if (t.includes("|") && RE_TABLE_RULE.test(t)) return "tr" + t.replace(/^\||\|$/g, "").split("|").length;
-  t = t
+  t = restoreSpaces(t)
     .replace(/^(>\s?)+/, (q) => ">".repeat(q.replace(/\s/g, "").length))
     .replace(/^(>*)\s*(?:[-*+]|\d{1,9}[.)])\s+/, "$1-")
     .replace(/^(>*-?)\s*#{1,6}\s+/, "$1")
@@ -207,12 +213,12 @@ function unescapePunctuation(text: string): string {
 /** Turns a line the serializer wrote back into the syntax of Obsidian, MDX and math. */
 function restoreSyntax({ text: line, math }: SerializedLine, withMath: boolean): string {
   if (math && withMath) return unescapePunctuation(line);
-  if (!line.includes("\\") && !line.includes("](http")) return line;
+  if (!line.includes("\\") && !line.includes("](http") && !line.includes("&#")) return line;
   if (/^\\-{3}pagebreak-{3}$/i.test(line)) return line.slice(1);
   if (/^\\\\pagebreak$/i.test(line)) return line.slice(1);
   const inTable = line.startsWith("|");
   return mapOutsideCodeSpans(line, (part) => {
-    let t = part
+    let t = restoreSpaces(part)
       .replace(/^((?:>\s?)+)\\\[!([\w-]+)\\\]/, "$1[!$2]")
       .replace(/(\\?!)?\\\[\\\[((?:(?!\\\]\\\]).)+)\\\]\\\]/g, (_all, bang: string | undefined, inner: string) => {
         const target = unescapePunctuation(inner);
@@ -450,7 +456,7 @@ export class LiveMarkdownBridge {
     const inSourceStyle = (converted: string): string => {
       let text = converted;
       if (quoted) return text;
-      const serIndent = line.code ? line.fenceIndent : indentOf(line.text);
+      const serIndent = line.code ? line.fenceIndent : indentOf(restoreSpaces(line.text));
       if (serIndent > 0 || (inPlace && !line.code)) {
         const indent = donor ? donor.src[0].slice(0, indentOf(donor.src[0])) : this.parentIndent(result, at, serIndent);
         if (indent !== null) text = indent + text.slice(Math.min(serIndent, indentOf(text)));
@@ -470,9 +476,10 @@ export class LiveMarkdownBridge {
     else if (list && line.gap === 1 && donor && donor.ser[0].gap === 1 && donor.gap.length === 0) unit.gap = [];
     unit.src = [line.code ? inSourceStyle(line.text) : inSourceStyle(this.decodeImages(restoreSyntax(line, true)))];
     if (!line.code && inPlace && replaced.src.length === 1 && !replaced.src[0].includes("\\") && line.text.includes("\\")) {
-      const bare = mapOutsideCodeSpans(line.text, (part) =>
-        line.text.startsWith("|") ? part.replace(/\\([!-/:-@[-`{}~])/g, "$1") : unescapePunctuation(part),
-      );
+      const bare = mapOutsideCodeSpans(line.text, (part) => {
+        const spaced = restoreSpaces(part);
+        return line.text.startsWith("|") ? spaced.replace(/\\([!-/:-@[-`{}~])/g, "$1") : unescapePunctuation(spaced);
+      });
       unit.bare = inSourceStyle(this.decodeImages(bare));
     }
   }
