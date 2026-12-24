@@ -3,7 +3,7 @@ export const ROW_COUNT = 1_048_576;
 export const COL_COUNT = 16_384;
 
 /** The sizes of a sheet's columns or rows: most have the usual one, and spans of them their own. */
-export interface AxisSizes {
+interface AxisSizes {
   usual: number;
   /** In order, without overlaps; both ends included. A size of 0 hides them. */
   spans: { first: number; last: number; size: number }[];
@@ -74,11 +74,30 @@ export class SheetAxis {
     return shown;
   }
 
+  /** The hidden ones around one, or nothing when it shows. Files hide thousands at once: those are stepped over together. */
+  #hiddenAt(index: number): { first: number; last: number } | undefined {
+    const span = this.#spanBefore(({ first }) => first > index);
+    return span && index <= span.last && span.size === 0 ? span : undefined;
+  }
+
   /** The next one in a direction that is not hidden, or `index` when there is none before the sheet's edge. */
   step(index: number, direction: 1 | -1, count: number): number {
     let next = index + direction;
-    while (next >= 0 && next < count && this.sizeOf(next) === 0) next += direction;
+    for (let hidden = this.#hiddenAt(next); hidden; hidden = this.#hiddenAt(next)) {
+      next = direction > 0 ? hidden.last + 1 : hidden.first - 1;
+    }
     return next >= 0 && next < count ? next : index;
+  }
+
+  /** Those from one to another that are not hidden. */
+  shown({ first, last }: { first: number; last: number }): number[] {
+    const shown: number[] = [];
+    for (let index = first; index <= last; index++) {
+      const hidden = this.#hiddenAt(index);
+      if (hidden) index = hidden.last;
+      else shown.push(index);
+    }
+    return shown;
   }
 
   /** What shows between two places, with some more on both sides. */
@@ -88,6 +107,16 @@ export class SheetAxis {
       last: Math.min(count - 1, this.at(Math.max(from, to - 1)) + more),
     };
   }
+}
+
+/** How far to scroll at another zoom for the view to start at the same cell. The frozen ones before it do not scroll. */
+export function scrollAtZoom(sizes: AxisSizes, frozen: number, scroll: number, from: number, to: number): number {
+  const before = new SheetAxis(sizes, from);
+  const after = new SheetAxis(sizes, to);
+  const place = before.startOf(frozen) + scroll;
+  const first = before.at(place);
+  const part = (place - before.startOf(first)) / Math.max(1, before.sizeOf(first));
+  return Math.round(after.startOf(first) + part * after.sizeOf(first)) - after.startOf(frozen);
 }
 
 /** The letters of a column: A, B, …, Z, AA. */
@@ -105,6 +134,9 @@ export interface CellRange {
   rowEnd: number;
   colEnd: number;
 }
+
+export const isWholeColumns = ({ rowStart, rowEnd }: CellRange): boolean => rowStart === 0 && rowEnd >= ROW_COUNT - 1;
+export const isWholeRows = ({ colStart, colEnd }: CellRange): boolean => colStart === 0 && colEnd >= COL_COUNT - 1;
 
 /** The range between two cells, whichever comes first. */
 export function rangeOf(a: { row: number; col: number }, b: { row: number; col: number }): CellRange {

@@ -1,11 +1,11 @@
 import type { CanvasRenderingContext2D } from "nsh";
-import { COL_COUNT, columnName, ROW_COUNT, type CellRange } from "./sheetGeometry";
+import { columnName, isWholeColumns, isWholeRows, type CellRange } from "./sheetGeometry";
 import { HEAD_HEIGHT, type Box, type SheetView } from "./sheetView";
 
 /** The side of the square that is dragged to fill cells. */
 export const HANDLE_SIZE = 7;
 
-export interface SelectionColors {
+interface SelectionColors {
   head: string;
   headText: string;
   headSelected: string;
@@ -17,7 +17,7 @@ export interface SelectionColors {
 }
 
 /** What is drawn over the cells: the letters and numbers at the sides, and what is selected. */
-export interface SheetMarks {
+interface SheetMarks {
   selection: CellRange;
   /** The selected cell that is not tinted: it takes what is typed. */
   active: CellRange;
@@ -32,9 +32,6 @@ export interface SheetMarks {
   resizing: { isColumn: boolean; place: number } | null;
   colors: SelectionColors;
 }
-
-const isWholeColumns = ({ rowStart, rowEnd }: CellRange) => rowStart === 0 && rowEnd >= ROW_COUNT - 1;
-const isWholeRows = ({ colStart, colEnd }: CellRange) => colStart === 0 && colEnd >= COL_COUNT - 1;
 
 /** Where the handle is, or null when the end of the selection is out of sight or without an end. */
 export function handleBox(view: SheetView, selection: CellRange): Box | null {
@@ -139,9 +136,8 @@ function drawHeads(cx: CanvasRenderingContext2D, view: SheetView, { colors, sele
       cx.beginPath();
       cx.rect(pane.x, 0, pane.width, HEAD_HEIGHT);
       cx.clip();
-      for (let col = pane.cols.first; col <= pane.cols.last; col++) {
+      for (const col of view.columns.shown(pane.cols)) {
         const size = view.columns.sizeOf(col);
-        if (size === 0) continue;
         const x = pane.dx + view.columns.startOf(col);
         const isSelected = col >= selection.colStart && col <= selection.colEnd;
         if (isSelected) {
@@ -160,9 +156,8 @@ function drawHeads(cx: CanvasRenderingContext2D, view: SheetView, { colors, sele
       cx.beginPath();
       cx.rect(0, pane.y, headWidth, pane.height);
       cx.clip();
-      for (let row = pane.rows.first; row <= pane.rows.last; row++) {
+      for (const row of view.rows.shown(pane.rows)) {
         const size = view.rows.sizeOf(row);
-        if (size === 0) continue;
         const y = pane.dy + view.rows.startOf(row);
         const isSelected = row >= selection.rowStart && row <= selection.rowEnd;
         if (isSelected) {
