@@ -170,6 +170,36 @@ impl ExportNative {
     }
 }
 
+/// How a table is printed, in points.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct NativeTableLayout {
+    pub text_size: f64,
+    /// The height of the title on the first page.
+    pub title_height: f64,
+    pub head_height: f64,
+    pub row_height: f64,
+    /// The widths of the columns.
+    pub columns: Vec<f64>,
+}
+
+/// How the PDF of a table looks, for the preview.
+pub(crate) fn table_layout(data: &CsvData, margin_mm: f64) -> NativeTableLayout {
+    let paper = Paper {
+        title: "",
+        margin_mm,
+        header: true,
+        footer: true,
+    };
+    let (text_size, columns) = pdf::table_columns(data, paper);
+    NativeTableLayout {
+        text_size,
+        title_height: pdf::TITLE_HEIGHT,
+        head_height: pdf::HEAD_HEIGHT,
+        row_height: pdf::ROW_HEIGHT,
+        columns,
+    }
+}
+
 /* ── What both kinds of file need ── */
 
 /// Compares bytes: the text may hold a character of several bytes where the prefix would end.

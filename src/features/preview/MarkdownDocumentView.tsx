@@ -62,6 +62,14 @@ import { createNoteFind } from "./noteFind";
 /** How the note around a callout or component shows links, images and Obsidian's marks: the text within does the same. */
 type NoteRendering = Pick<TextViewProps, "renderCustom" | "renderImage" | "onLinkPress">;
 
+/** What stands inside a line looks the same in the note and in its callouts. */
+const INLINE_CLASSES = {
+  code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
+  link: "text-page-primary underline cursor-pointer",
+  // The document gives the color: a highlight's or a found match's.
+  highlight: "rounded-(--radius-sm) text-page-highlight-foreground",
+};
+
 function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolean; rendering: NoteRendering }) {
   const rawType = () => props.node.attributes?.type ?? "note";
   const foldAttr = () => props.node.attributes?.fold ?? "";
@@ -91,7 +99,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
               <TextView
                 {...props.rendering}
                 document={{ blocks: [{ type: "paragraph", content: marked() }] }}
-                classes={{ paragraph: titleClass() }}
+                classes={{ ...INLINE_CLASSES, paragraph: titleClass() }}
               />
             )}
           </If>
@@ -116,6 +124,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
         <TextView
           {...props.rendering}
           document={{ blocks: props.node.children ?? [] }}
+          classes={INLINE_CLASSES}
           class="gap-1.5 text-sm leading-6 text-page-foreground/90"
         />
       </If>
@@ -416,14 +425,11 @@ export function MarkdownContent(props: {
       heading2: props.compact ? "text-base leading-6 mt-3" : "mt-6",
       heading3: props.compact ? "text-sm leading-5 mt-2" : "mt-4",
       paragraph: props.compact ? "text-sm leading-6 text-page-foreground" : "text-page-foreground",
-      blockquote: "rounded-(--radius-lg) bg-page-card/80 py-3 px-4 text-page-muted-foreground",
+      blockquote: "rounded-(--radius-lg) border-0 bg-page-card/80 py-3 px-4 text-page-muted-foreground",
       codeBlock: "rounded-(--radius-lg) bg-code-bg overflow-hidden",
       // Syntax colors follow the app's appearance, and so does the block behind them.
       codeBlockCode: "p-4 font-mono text-xs leading-6 text-foreground",
-      code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
-      link: "text-page-primary underline cursor-pointer",
-      // The document gives the color: a highlight's or a found match's.
-      highlight: "rounded-(--radius-sm) text-page-highlight-foreground",
+      ...INLINE_CLASSES,
       tableGrid: "rounded-(--radius-lg) bg-page-card/35 overflow-hidden",
       tableHead: "bg-page-card/85",
       tableHeaderCell: "px-3.5 py-2.5 text-xs font-medium text-page-muted-foreground",

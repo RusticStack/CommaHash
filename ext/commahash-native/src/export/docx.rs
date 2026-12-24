@@ -177,7 +177,7 @@ impl Writer<'_> {
             Align::Center => "center",
             Align::Right => "right",
         });
-        let columns = Columns::new(self.paper, aligns);
+        let columns = Columns::even(self.paper, &aligns.collect::<Vec<_>>());
         columns.open(&mut self.out);
         for (at, row) in std::iter::once(&head).chain(rows).enumerate() {
             let is_head = at == 0;
@@ -365,9 +365,9 @@ fn row_start(is_head: bool) -> &'static str {
     }
 }
 
-/// The columns of a table, all as wide as each other.
+/// The columns of a table.
 struct Columns {
-    width: i64,
+    widths: Vec<i64>,
     table_width: i64,
     /// What the cells of the head and of the other rows start with.
     head: Vec<String>,
@@ -375,20 +375,28 @@ struct Columns {
 }
 
 impl Columns {
-    fn new<'a>(paper: Paper<'_>, aligns: impl Iterator<Item = &'a str> + Clone) -> Self {
-        let table_width = text_width(paper);
-        let width = (table_width / aligns.clone().count().max(1) as i64).max(800);
-        let cell = |align: &str, shade: &str| {
+    /// Columns that are all as wide as each other.
+    fn even(paper: Paper<'_>, aligns: &[&str]) -> Self {
+        let width = text_width(paper) / aligns.len().max(1) as i64;
+        Self::new(paper, aligns, vec![width.max(800); aligns.len()])
+    }
+
+    fn new(paper: Paper<'_>, aligns: &[&str], widths: Vec<i64>) -> Self {
+        let cell = |(align, width): (&&str, &i64), shade: &str| {
             format!(
                 r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{shade}<w:tcMar><w:top w:w="90" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:jc w:val="{align}"/></w:pPr>"#
             )
         };
         let shade = r#"<w:shd w:val="clear" w:color="auto" w:fill="F4F6F9"/>"#;
+        let cells = |shade: &str| {
+            let columns = aligns.iter().zip(&widths);
+            columns.map(|column| cell(column, shade)).collect()
+        };
         Self {
-            width,
-            table_width,
-            head: aligns.clone().map(|align| cell(align, shade)).collect(),
-            body: aligns.map(|align| cell(align, "")).collect(),
+            table_width: text_width(paper),
+            head: cells(shade),
+            body: cells(""),
+            widths,
         }
     }
 
@@ -402,8 +410,8 @@ impl Columns {
             r#"<w:tbl><w:tblPr><w:tblW w:w="{}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D4D9E2"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E5EC"/></w:tblBorders></w:tblPr><w:tblGrid>"#,
             self.table_width
         );
-        for _ in &self.head {
-            let _ = write!(out, r#"<w:gridCol w:w="{}"/>"#, self.width);
+        for width in &self.widths {
+            let _ = write!(out, r#"<w:gridCol w:w="{width}"/>"#);
         }
         out.push_str("</w:tblGrid>");
     }
@@ -466,7 +474,9 @@ const ROWS_AT_ONCE: usize = 512;
 pub(crate) fn write_csv(data: &CsvData, paper: Paper<'_>) -> ZipResult<Vec<u8>> {
     let is_number = data.columns_slice().iter().map(|column| column.is_numeric);
     let aligns = is_number.map(|is_number| if is_number { "right" } else { "left" });
-    let columns = Columns::new(paper, aligns);
+    let (_, widths) = super::pdf::table_columns(data, paper);
+    let widths = widths.iter().map(|width| (width * 20.0) as i64).collect();
+    let columns = Columns::new(paper, &aligns.collect::<Vec<_>>(), widths);
     let cell = |out: &mut String, open: &str, bold: &str, text: &str| {
         let _ = write!(out, r#"{open}<w:r><w:rPr>{bold}<w:sz w:val="19"/></w:rPr>"#);
         push_text(out, text);

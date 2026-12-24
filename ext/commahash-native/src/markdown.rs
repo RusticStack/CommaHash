@@ -1181,10 +1181,12 @@ fn image_at(text: &str) -> Option<ImageAt> {
         let (inner, _) = rest.split_once("]]")?;
         let (target, size) = inner.split_once('|').unwrap_or((inner, ""));
         let target = target.trim();
+        let width = parse_leading_width(size);
+        let alt = if width.is_none() { size.trim() } else { "" };
         return is_image_ext(target).then(|| ImageAt {
             src: target.to_owned(),
-            alt: target.to_owned(),
-            width: parse_leading_width(size),
+            alt: alt.to_owned(),
+            width,
             length: inner.len() + 5,
         });
     }
@@ -1204,6 +1206,7 @@ fn image_at(text: &str) -> Option<ImageAt> {
 }
 
 /// Where the links written as `[text][name]` go, by name.
+/// The addresses that links name, and the numbers of the footnotes, whose names start with `^`.
 type Links = HashMap<String, String>;
 
 /// The name of a link's target or a footnote, however its letters and blanks are written.
@@ -1461,7 +1464,8 @@ fn link_at(text: &str, links: &Links) -> Option<(usize, Vec<Run>)> {
         let name = after
             .strip_prefix('[')
             .and_then(|rest| rest.split_once(']'))
-            .map(|(name, _)| name);
+            .map(|(name, _)| name)
+            .filter(|name| !name.starts_with('^'));
         let length = name.map_or(0, |name| name.len() + 2);
         let name = name.filter(|name| !name.trim().is_empty()).unwrap_or(label);
         Some((links.get(&definition_name(name))?.clone(), length))
@@ -1474,6 +1478,26 @@ fn link_at(text: &str, links: &Links) -> Option<(usize, Vec<Run>)> {
         run.link = Some(address.clone());
     }
     Some((label.len() + 2 + target_length, runs))
+}
+
+/// The raised number of the footnote `[^name]` that a text starts with, as in `¹`. The note itself starts with
+/// `[^name]:`.
+fn footnote_at(text: &str, links: &Links, is_start: bool) -> Option<(usize, Vec<Run>)> {
+    let (name, after) = text.strip_prefix('[')?.split_once(']')?;
+    let number = name
+        .starts_with('^')
+        .then(|| links.get(&definition_name(name)))??;
+    let raised = number.bytes().map(|digit| match digit {
+        b'1' => '¹',
+        b'2' => '²',
+        b'3' => '³',
+        digit => char::from_u32(0x2070 + u32::from(digit - b'0')).unwrap_or('⁰'),
+    });
+    let is_note = is_start && after.starts_with(':');
+    Some((
+        name.len() + 2 + usize::from(is_note),
+        vec![Run::plain(raised.collect::<String>())],
+    ))
 }
 
 /// The text of a paragraph, a cell or an item with its looks and links.
@@ -1513,7 +1537,7 @@ fn inline_runs(text: &str, links: &Links) -> Vec<Run> {
                 let label = image_label(&image.alt, &image.src);
                 (image.length, vec![Run::plain(label)])
             }),
-            '[' | '<' => link_at(rest, links),
+            '[' | '<' => link_at(rest, links).or_else(|| footnote_at(rest, links, at == 0)),
             'h' if !text[..at].ends_with(char::is_alphanumeric) => {
                 web_address(rest).map(|length| {
                     let mut run = Run::plain(&rest[..length]);
@@ -1576,10 +1600,21 @@ pub(crate) fn read_note(source: &str, include_frontmatter: bool) -> Note<'_> {
     let properties = yaml.map(parse_yaml_properties).unwrap_or_default();
     let lines = read_lines(&source[body_start(source)..]);
     let definitions = definitions(&lines);
-    let links: Links = definitions
-        .iter()
-        .filter_map(|definition| Some((definition.name.clone(), definition.address.clone()?)))
-        .collect();
+    let mut links = Links::new();
+    let mut footnotes = 0;
+    for definition in &definitions {
+        let target = definition.address.clone().unwrap_or_else(|| {
+            footnotes += 1;
+            let name = definition.name.trim_start_matches('^');
+            let is_number = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+            if is_number {
+                name.to_owned()
+            } else {
+                footnotes.to_string()
+            }
+        });
+        links.insert(definition.name.clone(), target);
+    }
     let mut blocks = Vec::new();
     if !properties.is_empty() {
         blocks.push(Block {
@@ -1749,6 +1784,7 @@ fn text_end(lines: &[Line<'_>], start: usize, lists: &Lists) -> usize {
             || is_pagebreak_line(text)
             || whole_image(text).is_some()
             || is_table_at(lines, at)
+            || definition_at(&line.text).is_some_and(|(name, _)| name.starts_with('^'))
             || lists.find_item(&line.text).is_some()
     };
     (start..lines.len())

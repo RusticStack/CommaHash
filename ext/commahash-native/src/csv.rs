@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
-use crate::export::Paper;
+use crate::export::{NativeTableLayout, Paper};
 use crate::textio::{NativeTextFormat, encode, is_utf8, read_text_file, write_file};
 use crate::workbook::NativePrintResult;
 
@@ -2003,6 +2003,11 @@ impl CsvSheet {
     /// The whole sheet as CSV/TSV text with `\n` line breaks, also inside cells.
     pub fn serialize(&self) -> Result<String, String> {
         Ok(csv_text(&self.data, "\n")?.replace("\r\n", "\n"))
+    }
+
+    /// How the PDF of the table looks, for its preview.
+    pub fn print_layout(&self, margin_mm: f64) -> NativeTableLayout {
+        crate::export::table_layout(&self.data, margin_mm)
     }
 
     /// Writes the table as a PDF, on a thread of its own.

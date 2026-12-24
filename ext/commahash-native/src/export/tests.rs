@@ -111,6 +111,30 @@ fn a_table_becomes_a_document_and_a_pdf() {
 }
 
 #[test]
+fn columns_are_as_wide_as_their_text_needs() {
+    let sheet = |source: String| CsvSheet::new(source, None);
+    let one = sheet("Region,NPS,A,B,C,D,E,F\nNorth America,62,1,2,3,4,5,6\n".to_owned());
+    let pdf = pdf::print_csv(one.data_ref(), PAPER).unwrap();
+    assert!(pages(&pdf)[0].contains("(North America) Tj"));
+
+    let room = 595.0 - 2.0 * PAPER.margin();
+    let long = "word ".repeat(100);
+    for table in [one, sheet(format!("Id,Text,Other\n1,{long},{long}\n"))] {
+        let widths = table.print_layout(PAPER.margin_mm).columns;
+        assert!(
+            (widths.iter().sum::<f64>() - room).abs() < 1.0,
+            "{widths:?}"
+        );
+    }
+    let widths = sheet(format!("Id,Text,Other\n1,{long},{long}\n"));
+    let widths = widths.print_layout(PAPER.margin_mm).columns;
+    assert!(
+        widths[0] < 30.0 && (widths[1] - widths[2]).abs() < 0.01,
+        "{widths:?}"
+    );
+}
+
+#[test]
 fn a_long_table_has_all_rows_on_as_many_pages_as_the_preview_shows() {
     let rows = (0..2_500).map(|i| format!("{i},Europe,${}.00\n", i * 10 + 100));
     let source: String = std::iter::once("ID,Region,ARR\n".to_owned())
@@ -234,6 +258,29 @@ fn text_keeps_its_looks_and_links_in_the_pdf() {
     let file = String::from_utf8_lossy(&pdf.bytes);
     assert!(file.contains(r"/URI (https://a.org/x_\(y\))"));
     assert_eq!(file.matches("/Subtype /Link").count(), 1);
+}
+
+#[test]
+fn footnotes_have_raised_numbers() {
+    let md = "One[^1], [two][^long] and [^none].\n\n[^1]: First *note*.\n[^long]: Second\n[^14]: Third\n";
+    let xml = part(&docx(md, None), "word/document.xml");
+    let paragraphs = xml.split("</w:p>").map(|paragraph| {
+        let texts = paragraph.split("<w:t").skip(1);
+        texts
+            .filter_map(|text| text.split_once('>')?.1.split_once('<'))
+            .map(|(text, _)| text)
+            .collect::<String>()
+    });
+    let shown: Vec<String> = paragraphs.filter(|text| !text.is_empty()).collect();
+    assert_eq!(
+        shown,
+        [
+            "One¹, [two]² and [^none].",
+            "¹ First note.",
+            "² Second",
+            "¹⁴ Third"
+        ]
+    );
 }
 
 #[test]

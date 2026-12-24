@@ -16,7 +16,9 @@ mod workbook;
 use nsh_core::prelude::*;
 
 pub use csv::{CsvNative, CsvSheet, NativeCsvColumnMeta};
-pub use export::{ExportNative, NativeAssetPair, NativeExportOptions, NativePageRows};
+pub use export::{
+    ExportNative, NativeAssetPair, NativeExportOptions, NativePageRows, NativeTableLayout,
+};
 pub use markdown::{
     MarkdownDoc, MarkdownNative, NativeDocumentStats, NativeExtractedFrontmatter,
     NativeFrontmatterProp, NativeHeading, NativeReadingChunk,

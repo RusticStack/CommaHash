@@ -1182,10 +1182,10 @@ pub(super) fn print_note(
 
 /* ── Tables from CSV files ── */
 
-const HEAD_HEIGHT: f64 = 22.0;
-const ROW_HEIGHT: f64 = 19.0;
+pub(super) const HEAD_HEIGHT: f64 = 22.0;
+pub(super) const ROW_HEIGHT: f64 = 19.0;
 /// The height of the title on the first page.
-const TITLE_HEIGHT: f64 = 45.0;
+pub(super) const TITLE_HEIGHT: f64 = 45.0;
 
 /// A table that is printed with one line for each row.
 struct Grid<'a> {
@@ -1193,8 +1193,51 @@ struct Grid<'a> {
     paper: Paper<'a>,
     glyphs: Glyphs,
     size: f64,
-    column: f64,
+    /// Where the columns start and the last one ends, from the left margin.
+    edges: Vec<f64>,
     top: f64,
+}
+
+/// What is left free beside the text of a cell, on both sides together.
+const CELL_PADDING: f64 = 10.0;
+
+/// The size of a table's text, and the widths of its columns: what their widest text takes. When that does not fit,
+/// the widest ones share what the others leave.
+pub(super) fn table_columns(data: &CsvData, paper: Paper<'_>) -> (f64, Vec<f64>) {
+    let titles = data.headers_slice();
+    let count = titles.len();
+    let size = if count > 7 { 7.5 } else { 8.5 };
+    let text_width = |text: &str, font: Font| -> f64 {
+        let widths = text.chars().map(|c| {
+            if breaks_anywhere(c) {
+                1.0
+            } else {
+                font.width(c)
+            }
+        });
+        widths.sum::<f64>() * size + CELL_PADDING + 0.5
+    };
+    let titles = titles.iter().map(|title| text_width(title, Font::Bold));
+    let mut widths: Vec<f64> = titles.collect();
+    for row in 0..data.row_count_usize() {
+        for (column, width) in widths.iter_mut().enumerate() {
+            *width = width.max(text_width(data.cell_str(row, column), Font::Regular));
+        }
+    }
+
+    let mut room = A4.0 - paper.margin() * 2.0;
+    let spare = (room - widths.iter().sum::<f64>()) / count.max(1) as f64;
+    if spare >= 0.0 {
+        widths.iter_mut().for_each(|width| *width += spare);
+        return (size, widths);
+    }
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|a, b| widths[*a].total_cmp(&widths[*b]));
+    for (done, column) in order.into_iter().enumerate() {
+        widths[column] = widths[column].min(room / (count - done) as f64);
+        room -= widths[column];
+    }
+    (size, widths)
 }
 
 /// How many rows of a table the first page holds, and how many the others.
@@ -1219,21 +1262,23 @@ impl Grid<'_> {
         (font, height, back): (Font, f64, Option<&str>),
     ) -> f64 {
         let left = self.paper.margin();
-        let count = self.data.headers_slice().len();
-        let area = [left, y - height, self.column * count as f64, height];
+        let [_, inner @ .., width] = self.edges.as_slice() else {
+            return y - height;
+        };
+        let area = [left, y - height, *width, height];
         if let Some(back) = back {
             page.rect(area, back);
         }
         page.frame(area, 0.4, BORDER);
-        for at in 1..count {
-            let x = left + at as f64 * self.column;
+        for edge in inner {
+            let x = left + edge;
             page.rule((x, y), (x, y - height), 0.4, BORDER);
         }
         let size = Num(self.size);
         let foot = Num(y - height / 2.0 - self.size * 0.35);
         let _ = write!(page.out, "BT\n/F{} {size} Tf\n{INK} rg\n", font.number());
         for (at, text) in cells.enumerate().filter(|(_, text)| !text.is_empty()) {
-            let room = self.column - 10.0;
+            let room = self.edges[at + 1] - self.edges[at] - CELL_PADDING;
             let (signs, width) = self.glyphs.clipped(text, font, self.size, room);
             let columns = self.data.columns_slice();
             let is_number = columns.get(at).is_some_and(|column| column.is_numeric);
@@ -1242,7 +1287,7 @@ impl Grid<'_> {
             } else {
                 0.0
             };
-            let x = Num(left + at as f64 * self.column + 5.0 + spare);
+            let x = Num(left + self.edges[at] + CELL_PADDING / 2.0 + spare);
             let _ = writeln!(page.out, "1 0 0 1 {x} {foot} Tm");
             self.glyphs
                 .push_signs(&mut page.out, signs, font, self.size);
@@ -1309,12 +1354,18 @@ pub(crate) fn print_csv(data: &CsvData, paper: Paper<'_>) -> Result<Printed, Str
             glyphs.learn_text(data.cell_str(row, column), Font::Regular);
         }
     }
+    let (size, widths) = table_columns(data, paper);
+    let mut edges = vec![0.0];
+    edges.extend(widths.iter().scan(0.0, |end, width| {
+        *end += width;
+        Some(*end)
+    }));
     let grid = Grid {
         data,
         paper,
         glyphs,
-        size: if columns > 7 { 7.5 } else { 8.5 },
-        column: (A4.0 - paper.margin() * 2.0) / columns.max(1) as f64,
+        size,
+        edges,
         top: grid_top(paper),
     };
     let (first, others) = rows_on_pages(paper);

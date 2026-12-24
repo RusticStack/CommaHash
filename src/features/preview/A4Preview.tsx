@@ -84,6 +84,25 @@ export function A4Preview(props: { tabId: string }) {
     return pages;
   });
 
+  /** The sizes and columns of the table's PDF, as large as the pages are shown. */
+  const table = computed(() => {
+    if (kind() !== "csv") return null;
+    const sheet = tabCsvSheet(props.tabId);
+    const layout = sheet.printLayout(marginMm());
+    const zoom = a4Zoom();
+    const columns = sheet.columns();
+    return {
+      titleHeight: layout.titleHeight * zoom,
+      headHeight: layout.headHeight * zoom,
+      rowHeight: layout.rowHeight * zoom,
+      cells: layout.columns.map((width) => ({ width: width * zoom, paddingHorizontal: 5 * zoom })),
+      texts: columns.map(({ isNumeric }) => ({
+        fontSize: layout.textSize * zoom,
+        textAlign: isNumeric ? ("right" as const) : ("left" as const),
+      })),
+    };
+  });
+
   const totalPages = () =>
     kind() === "csv" ? Math.max(1, csvPages().length) : Math.max(1, mdPages().length);
 
@@ -245,14 +264,14 @@ export function A4Preview(props: { tabId: string }) {
               style={{
                 width: sheetWidth(),
                 minHeight: sheetMinHeight(),
-                paddingHorizontal: Math.max(20, Math.round(marginPt() * 0.75)),
-                paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
+                paddingHorizontal: marginPt(),
+                paddingVertical: marginPt(),
               }}
               class="justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
             >
-              <View class="gap-3">
+              <View>
                 <If when={a4ShowHeader()}>
-                  <View class="flex-row items-center justify-between border-b border-page-border/45 pb-2">
+                  <View class="mb-1.5 flex-row items-center justify-between border-b border-page-border/45 pb-1">
                     <Text class="truncate text-xs font-medium text-page-foreground">
                       {title()}
                     </Text>
@@ -262,25 +281,43 @@ export function A4Preview(props: { tabId: string }) {
                   </View>
                 </If>
 
-                <View class="rounded-(--radius) bg-page-card/45 overflow-hidden">
-                  <View class="flex-row bg-page-card/85 border-b border-page-border/50">
+                <If when={page().pageIndex === 0}>
+                  <View style={{ height: table()?.titleHeight }} class="justify-center">
+                    <Text style={{ fontSize: 20 * a4Zoom() }} class="truncate font-bold text-page-foreground">
+                      {title()}
+                    </Text>
+                  </View>
+                </If>
+
+                <View class="border border-page-border/60">
+                  <View
+                    style={{ height: table()?.headHeight }}
+                    class="flex-row items-center border-b border-page-border/60 bg-page-card/85"
+                  >
                     <Each of={pageHeaders()} key={(_, c) => `h-${c}`}>
-                      {(hdr) => (
-                        <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs font-medium text-page-muted-foreground">
-                          {hdr()}
-                        </Text>
+                      {(hdr, c) => (
+                        <View style={table()?.cells[c()]}>
+                          <Text style={table()?.texts[c()]} class="truncate font-semibold text-page-foreground">
+                            {hdr()}
+                          </Text>
+                        </View>
                       )}
                     </Each>
                   </View>
 
                   <Each of={pageRows()} key={(_, r) => `r-${r}`}>
                     {(row) => (
-                      <View class="flex-row border-b border-page-border/35 last:border-b-0 bg-page">
+                      <View
+                        style={{ height: table()?.rowHeight }}
+                        class="flex-row items-center border-b border-page-border/35 last:border-b-0"
+                      >
                         <Each of={row()} key={(_, c) => `c-${c}`}>
-                          {(cell) => (
-                            <Text class="flex-1 min-w-0 truncate px-2.5 py-0.5 text-xs tabular-nums text-page-foreground">
-                              {cell()}
-                            </Text>
+                          {(cell, c) => (
+                            <View style={table()?.cells[c()]}>
+                              <Text style={table()?.texts[c()]} class="truncate tabular-nums text-page-foreground">
+                                {cell()}
+                              </Text>
+                            </View>
                           )}
                         </Each>
                       </View>
