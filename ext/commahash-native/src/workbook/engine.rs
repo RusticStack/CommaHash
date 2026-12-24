@@ -20,6 +20,7 @@ use ironcalc_base::types::{
 };
 
 use super::extras::{Extras, Spot, shift_pivot, shift_table};
+use super::heights::Heights;
 use super::input::Conventions;
 use super::open::FormulaReader;
 use super::refs::{self, LAST_COL, LAST_ROW, Rect, Stored};
@@ -95,6 +96,8 @@ pub(super) struct Engine {
     pub(super) conventions: Conventions,
     pub(super) revision: u32,
     pub(super) focus: Focus,
+    /// Rows this change fits to what is in them, by sheet, and the heights that asked for before it.
+    pub(super) fit: Option<(usize, Rect, Heights)>,
     /// Names of tabs that are carried along without being shown, such as chart sheets.
     pub(super) reserved: Vec<String>,
     /// Names of values and formulas, which the model does not know.
@@ -212,6 +215,7 @@ impl Engine {
             conventions: Conventions::default(),
             revision: 0,
             focus: None,
+            fit: None,
             reserved: Vec::new(),
             shorthands: Shorthands::default(),
             next_id: 1,
@@ -292,6 +296,7 @@ impl Engine {
         self.formulas.clear();
         self.rebuild = false;
         self.focus = None;
+        self.fit = None;
         let before = self.extras.clone();
         let done = guarded(|| {
             self.clear_spills();
@@ -344,6 +349,10 @@ impl Engine {
             self.rebuild_model()?;
         }
         self.evaluate()?;
+        // What formulas show is known only now.
+        if let Some((index, rect, before)) = self.fit.take() {
+            self.fit_rows(index, rect, &before);
+        }
         self.measure();
         Ok(())
     }
@@ -812,7 +821,9 @@ impl Engine {
         let formula = tables::prepare(formula, &self.model.workbook.tables, host)?;
         let id = self.id(index);
         let key = (id, refs::to_stored(&formula, row, col));
-        if let Some(&(f, spills)) = self.formulas.get(&key) {
+        let takes_format = suggest && self.style(look).num_fmt.eq_ignore_ascii_case("general");
+        // The same formula suggests another format where the cells it names have another one.
+        if !takes_format && let Some(&(f, spills)) = self.formulas.get(&key) {
             self.put(index, row, col, Some(formula_cell(f, spills, look)));
             return Ok(());
         }
@@ -885,9 +896,8 @@ impl Engine {
             }
         }
 
-        let suggested = self.style(cell.get_style()).num_fmt;
-        let plain = self.style(look).num_fmt.eq_ignore_ascii_case("general");
-        let look = if plain && suggest {
+        let look = if takes_format {
+            let suggested = self.style(cell.get_style()).num_fmt;
             self.restyle(look, |s| s.num_fmt = suggested)
         } else {
             look
@@ -1112,9 +1122,15 @@ impl Inherited {
     }
 
     pub(super) fn look(&self, row: i32, col: i32) -> i32 {
-        if let Some(&s) = self.rows.get(&row) {
-            return s;
-        }
+        self.row(row).unwrap_or_else(|| self.col(col))
+    }
+
+    /// The look of a row, if it has one of its own.
+    pub(super) fn row(&self, row: i32) -> Option<i32> {
+        self.rows.get(&row).copied()
+    }
+
+    pub(super) fn col(&self, col: i32) -> i32 {
         let mut cols = self.cols.iter();
         cols.find(|(min, max, _)| (*min..=*max).contains(&col))
             .map_or(0, |(_, _, s)| *s)

@@ -562,11 +562,10 @@ impl Workbook {
         rect: Rect,
         work: impl FnOnce(&mut Engine, usize) -> Result<R, String>,
     ) -> Result<R, String> {
+        let before = self.engine.content_heights(self.index(sheet)?, rect);
         self.edit(sheet, rect, |e, index| {
-            let before = e.content_heights(index, rect);
-            let done = work(e, index)?;
-            e.fit_rows(index, rect, &before);
-            Ok(done)
+            e.fit = Some((index, rect, before));
+            work(e, index)
         })
     }
 
@@ -1272,7 +1271,7 @@ impl Workbook {
         height: Option<f64>,
     ) -> Result<(), String> {
         let (first, last) = (row_of(first.min(last))?, row_of(first.max(last))?);
-        if last - first >= 100_000 {
+        if last - first >= ops::MAX_ROWS {
             return Err("Select fewer rows to change their height.".to_owned());
         }
         let height = height
@@ -1287,7 +1286,7 @@ impl Workbook {
         self.edit(sheet, rect, |e, index| {
             e.set_heights(index, (first..=last).map(|row| (row, height)));
             if height.is_none() {
-                e.fit_rows(index, rect, &Heights::new());
+                e.fit = Some((index, rect, Heights::new()));
             }
             Ok(())
         })
@@ -1446,7 +1445,7 @@ impl Workbook {
         };
         let filled = self.edit(sheet, rect, |e, index| {
             let filled = e.paste(index, rect, &text, part)?;
-            e.fit_rows(index, filled, &Heights::new());
+            e.fit = Some((index, filled, Heights::new()));
             e.focus = Some((sheet, filled));
             Ok(filled)
         })?;
@@ -1494,9 +1493,11 @@ impl Workbook {
         has_header: bool,
     ) -> Result<(), String> {
         let rect = range.rect()?;
-        let col = col_of(col)?;
+        let keys = self
+            .engine
+            .sort_keys(self.index(sheet)?, rect, col_of(col)?);
         self.edit(sheet, rect, |e, index| {
-            e.sort(index, rect, col, ascending, has_header)
+            e.sort(index, rect, &keys, ascending, has_header)
         })
     }
 
@@ -1519,7 +1520,7 @@ impl Workbook {
         })
     }
 
-    /// Finds text in what cells show and in what was typed in them.
+    /// Finds text in what the cells of visible sheets show and in what was typed in them.
     pub fn find(
         &self,
         query: String,
@@ -1616,7 +1617,7 @@ impl Workbook {
         })
     }
 
-    /// Replaces text in all cells, in formulas too, as one step.
+    /// Replaces text in all cells of visible sheets, in formulas too, as one step.
     pub fn replace_all(
         &mut self,
         query: String,
@@ -1625,7 +1626,7 @@ impl Workbook {
         let wanted = Self::query(&query)?;
         self.engine
             .change(|e| {
-                let (changed, skipped) = e.replace_all(None, &wanted, &replacement);
+                let (changed, skipped) = e.replace_all(&wanted, &replacement);
                 Ok(NativeReplaceResult { changed, skipped })
             })
             .map_err(sentence)

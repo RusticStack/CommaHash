@@ -732,6 +732,17 @@ fn rows_are_as_high_as_what_is_in_them() {
     style(&mut book, "C5", "alignment.wrapText", "true");
     assert!(height(&book, 4) > usual * 5.0);
 
+    // So does what a formula shows.
+    style(&mut book, "C9", "alignment.wrapText", "true");
+    put(&mut book, sheet, "C9", "=REPT(\"word \",20)");
+    let tall = height(&book, 8);
+    assert!(tall > usual * 5.0, "{tall}");
+    put(&mut book, sheet, "C9", "=REPT(\"word \",10)");
+    let lower = height(&book, 8);
+    assert!(lower > usual && lower < tall, "{lower}");
+    book.undo().unwrap();
+    assert_eq!(height(&book, 8), tall);
+
     // The height somebody gave a row stays, unless the text would be cut off.
     book.set_row_height(sheet, 6, 6, Some(60.0)).unwrap();
     put(&mut book, sheet, "A7", "x");
@@ -920,6 +931,19 @@ fn sorting_keeps_rows_together() {
         .unwrap();
     let window = book.window(sheet, 0, 4, 0, 1).unwrap();
     assert_eq!(window.texts, [["Name"], ["Zoé"], ["Rui"], ["Ana"]]);
+
+    // INDEX can fill other cells, so the calculator treats it another way than most functions.
+    let mut book = blank();
+    let rows: [&[&str]; 3] = [
+        &["a", "=INDEX(F1:F3,1)"],
+        &["b", "=INDEX(F1:F3,2)"],
+        &["c", "=4/2"],
+    ];
+    fill(&mut book, sheet, "F1", &[&["3"], &["1"]]);
+    fill(&mut book, sheet, "A1", &rows);
+    book.sort_range(sheet, cells("A1:B3"), 1, true, false)
+        .unwrap();
+    assert_eq!(["A1", "A2", "A3"].map(|c| text(&book, c)), ["b", "c", "a"]);
 }
 
 #[test]
@@ -941,10 +965,13 @@ fn searching_and_replacing() {
     let limit = NativeFindOptions { limit: Some(2) };
     let some = book.find("a".to_owned(), Some(limit)).unwrap();
     assert!(some.more && some.matches.len() == 2);
+    // A formula that would no longer work stays, with its value.
+    let before = state(&book);
     let done = book
         .replace_all("vendas".to_owned(), "Compras".to_owned())
         .unwrap();
     assert_eq!((done.changed, done.skipped), (0, 1));
+    same(&state(&book), &before, "a skipped formula stays");
     assert!(
         book.replace(sheet, 1, 3, "B2".to_owned(), "*".to_owned())
             .is_err()
@@ -954,6 +981,15 @@ fn searching_and_replacing() {
     assert_eq!(cell(&book, sheet, "D2").input, "=B3-C2");
     book.undo().unwrap();
     assert_eq!(cell(&book, sheet, "D2").input, "=B2-C2");
+    // What nobody can see is neither found nor replaced.
+    let other = book.sheets()[1].id;
+    book.set_sheet_hidden(other, true).unwrap();
+    let find = |text: &str| book.find(text.to_owned(), None).unwrap().matches.len();
+    assert_eq!(find("new line"), 0);
+    let done = book
+        .replace_all("new line".to_owned(), "x".to_owned())
+        .unwrap();
+    assert_eq!((done.changed, done.skipped), (0, 0));
 }
 
 #[test]
@@ -1026,6 +1062,38 @@ fn borders_and_whole_columns_look_right() {
     assert_eq!(book.sheets()[0].used_rows, 900_000);
     let window = book.window(sheet, 899_998, 10, 3, 3).unwrap();
     assert_eq!(window.texts[1][1], "far");
+
+    // A row takes nothing from the columns, and its cells keep the look of theirs.
+    style(&mut book, "B:B", "fill.color", "#FFFF00");
+    style(&mut book, "5:6", "font.b", "true");
+    let shown = |book: &Workbook, a1: &str| {
+        let cell = cell(book, sheet, a1);
+        (cell.bold, cell.background.is_some())
+    };
+    assert_eq!(shown(&book, "B5"), (true, true));
+    assert_eq!(
+        ["A5", "C6", "XFD6"].map(|c| shown(&book, c)),
+        [(true, false); 3]
+    );
+    assert_eq!(shown(&book, "B7"), (false, true));
+    style(&mut book, "5:5", "font.b", "false");
+    assert_eq!(shown(&book, "B5"), (false, true));
+    assert_eq!(shown(&book, "A5"), (false, false));
+    style(&mut book, "11:100010", "font.i", "true");
+    let many = book.set_style(
+        sheet,
+        cells("20:120000"),
+        "font.b".to_owned(),
+        "true".to_owned(),
+    );
+    assert!(many.is_err());
+
+    // New columns are not hidden like the one before them.
+    book.set_column_width(sheet, 7, 7, Some(0.0)).unwrap();
+    book.insert_columns(sheet, 8, 1).unwrap();
+    let hidden = book.column_widths(sheet).unwrap().spans;
+    let hidden: Vec<_> = hidden.iter().filter(|s| s.size == 0.0).collect();
+    assert_eq!((hidden[0].first, hidden[0].last, hidden.len()), (7, 7, 1));
 }
 
 // --- Files ----------------------------------------------------------------------------------
@@ -1567,6 +1635,33 @@ fn damaged_files_are_refused_with_a_sentence() {
 }
 
 #[test]
+fn colors_follow_the_cells_of_other_sheets() {
+    let mut file = File::new();
+    file.sheet(
+        "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>\
+         <conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\">\
+         <formula>S2!$A$1&gt;0</formula></cfRule></conditionalFormatting>",
+    );
+    file.sheet("<sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c></row></sheetData>");
+    file.workbook.add("styles", "xl/styles.xml");
+    file.part(
+        "xl/styles.xml",
+        &format!(
+            "<styleSheet {NS}><dxfs count=\"1\"><dxf><font><color rgb=\"FFFF0000\"/></font></dxf>\
+             </dxfs></styleSheet>"
+        ),
+    );
+    let mut book = opened(&file.bytes("")).unwrap();
+    let (sheet, other) = (first(&book), book.sheets()[1].id);
+    let red = |book: &Workbook| cell(book, sheet, "A1").color.as_deref() == Some("#FF0000");
+    assert!(red(&book));
+    book.insert_rows(other, 0, 1).unwrap();
+    assert!(red(&book));
+    put(&mut book, other, "A2", "-5");
+    assert!(!red(&book));
+}
+
+#[test]
 fn files_that_unpack_to_too_much_are_refused() {
     use std::io::Write as _;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -1689,9 +1784,9 @@ fn tables_of_text_become_workbooks() {
     );
     assert_eq!(text(&book, "B4"), "01/02/2026");
     assert_eq!(input(&book, "C5"), "0.125");
-    // The formula took the format of the cell it names.
-    put(&mut book, sheet, "E2", "=C2*2");
-    assert_eq!(text(&book, "E2"), "2,469.00");
+    // A formula takes the format of the cells it names, also if the same one has another format.
+    fill(&mut book, sheet, "E2", &[&["=C2+C2"], &["=C3+C3"]]);
+    assert_eq!(["E2", "E3"].map(|c| text(&book, c)), ["2,469.00", "24%"]);
 }
 
 #[test]
