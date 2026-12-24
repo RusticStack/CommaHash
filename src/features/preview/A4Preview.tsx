@@ -98,7 +98,7 @@ export function A4Preview(props: { tabId: string }) {
   return (
     <View class="flex-1 min-h-0 bg-page-desk">
       {/* Single Unified Top Context Bar */}
-      <View class="flex-row flex-wrap items-center justify-between gap-2 bg-background px-4 py-2">
+      <View class="flex-row flex-wrap items-center justify-between gap-2 bg-background px-4 py-1.5">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Select
             accessibilityLabel="Page margins"

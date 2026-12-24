@@ -110,6 +110,23 @@ test("a dialog keeps the shortcuts away from the document under it", async () =>
   await app.waitUntil(() => tabsOf(app, "Alpha.md") === 0, SLOW);
 });
 
+test("Escape closes a dialog before the find bar under it", async () => {
+  const dir = await makeFolder("escape", { "Note.md": "first\n" });
+  const app = await start({ "commahash.vaultRoot": dir });
+  await app.waitFor("label:Close Note.md", SLOW);
+  await app.keyboard.press("mod+f");
+  await app.waitFor("label:Find text", SLOW);
+  for (const open of [() => app.keyboard.press("mod+n"), () => app.press("label:Insert block or media").then(() => app.press("Link…"))]) {
+    await open();
+    await app.waitFor("Cancel", SLOW);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("Cancel") === 0, SLOW);
+    expect(app.count("label:Find text")).toBe(1);
+  }
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("label:Find text") === 0, SLOW);
+});
+
 test("the active tab comes into sight in a full tab strip", async () => {
   const names = Array.from({ length: 14 }, (_, i) => `A document with a long name ${i + 10}.md`);
   const dir = await makeFolder("strip", Object.fromEntries(names.map((name) => [name, "text\n"])));

@@ -665,15 +665,6 @@ export const settingsDialogOpen = () => _settingsDialogOpen();
 export const sidebarView = () => _sidebarView();
 export const searchRequests = () => _searchRequests();
 export const sidePanel = () => _sidePanel();
-/** Whether something covers the documents and has the keyboard. */
-export const dialogOpen = () =>
-  _commandPaletteOpen() ||
-  _openFolderDialogOpen() ||
-  _newFileDialogOpen() ||
-  _renameTargetPath() !== null ||
-  _exportDialogOpen() ||
-  _defaultAppsDialogOpen() ||
-  _settingsDialogOpen();
 export const fileDragOver = () => _fileDragOver();
 
 /* ── Persistence Helpers ── */

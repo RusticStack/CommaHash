@@ -13,7 +13,6 @@ import {
   appendCsvTabRow,
   deleteCsvTabColumn,
   deleteCsvTabRow,
-  dialogOpen,
   insertCsvTabColumn,
   onReveal,
   openCsvAsWorkbook,
@@ -42,6 +41,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  modalOpen,
   showToast,
   type TableDensity,
 } from "../../ui";
@@ -420,7 +420,7 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const showing = () =>
-    activeTabId() === props.tabId && tabViewMode(props.tabId) === "table" && !dialogOpen();
+    activeTabId() === props.tabId && tabViewMode(props.tabId) === "table" && !modalOpen();
   // The table has the keys while no text input does. It copies by itself, but only the rows near the view.
   const bindKeys = (keys: string[], run: () => void, needsSelection = true) => {
     for (const key of keys) {
@@ -573,7 +573,7 @@ export function CsvTableView(props: { tabId: string }) {
   return (
     <View class="flex-1 min-h-0 bg-background">
       {/* Single Unified Top Context Bar */}
-      <View class="flex-row flex-wrap items-center justify-between gap-2 px-4 py-2">
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-4 py-1.5">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Input
             ref={(r) => (filterRef = r)}

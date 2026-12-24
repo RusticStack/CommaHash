@@ -1,6 +1,5 @@
 import { effect, keymap, signal, Text, View, type InputRef, type JSX } from "nsh";
-import { dialogOpen } from "../../store";
-import { Button, IconButton, Input } from "../../ui";
+import { Button, IconButton, Input, modalOpen } from "../../ui";
 import type { SessionFind } from "./sessionFind";
 
 /** Runs `find` on Ctrl+F while `showing()`: a view of a tab stays mounted while another one covers it. */
@@ -8,7 +7,7 @@ export function bindFindKey(showing: () => boolean, find: () => void): void {
   effect(() => {
     if (!showing()) return;
     // The Live editor binds every Ctrl and Cmd key while it has the focus.
-    return keymap.bind("mod+f", () => !dialogOpen() && find(), { overFocused: true });
+    return keymap.bind("mod+f", () => !modalOpen() && find(), { overFocused: true });
   });
 }
 
@@ -36,7 +35,7 @@ export function FindBar(props: {
     ["shift+enter", () => props.onPrevious()],
   ];
   effect(() => {
-    if (!props.showing()) return;
+    if (!props.showing() || modalOpen()) return;
     const unbind = keys.map(([key, run]) => keymap.bind(key, run, { when: "always" }));
     return () => unbind.forEach((stop) => stop());
   });

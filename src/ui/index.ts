@@ -29,6 +29,7 @@ export {
   Menu,
   MenuItem,
   MenuSeparator,
+  modalOpen,
   ModalSurface,
   Popover,
   showToast,

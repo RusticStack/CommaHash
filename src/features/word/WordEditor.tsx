@@ -10,8 +10,8 @@ import {
   type RichEditorPastedFiles,
   type RichEditorRef,
 } from "nsh/base";
-import { activeTabId, dialogOpen, onReveal, openDroppedFiles, setFileDragOver, tabTitle } from "../../store";
-import { Button, IconButton, Popover } from "../../ui";
+import { activeTabId, onReveal, openDroppedFiles, setFileDragOver, tabTitle } from "../../store";
+import { Button, IconButton, modalOpen, Popover } from "../../ui";
 import { bindFindKey, SessionFindBar } from "../editor/FindBar";
 import { InsertLinkDialog } from "../editor/ImageDialogs";
 import { createSessionFind } from "../editor/sessionFind";
@@ -69,7 +69,7 @@ export function WordEditor(props: {
   effect(() => {
     if (!showing()) return;
     const step = (made: typeof undo) => () => {
-      if (!untracked(dialogOpen)) session.run(made());
+      if (!untracked(modalOpen)) session.run(made());
     };
     const unbind = [
       keymap.bind("mod+z", step(undo), { when: "notEditing" }),

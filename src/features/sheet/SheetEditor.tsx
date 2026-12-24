@@ -1,8 +1,8 @@
 import type { NativeCellMatch } from "commahash-native";
 import { cleanup, computed, effect, keymap, openUrl, signal, Text, untracked, View, type InputRef, type JSX, type ViewRef } from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
-import { activeTabId, dialogOpen, onReveal, registerTabFlush } from "../../store";
-import { Button, IconButton, Popover, showToast } from "../../ui";
+import { activeTabId, onReveal, registerTabFlush } from "../../store";
+import { Button, IconButton, modalOpen, Popover, showToast } from "../../ui";
 import { bindFindKey, FindBar, ReplaceControls } from "../editor/FindBar";
 import { InsertLinkDialog } from "../editor/ImageDialogs";
 import { chartNumber } from "./chartRows";
@@ -42,14 +42,14 @@ export function SheetEditor(props: {
 
   effect(() => {
     if (!showing()) return;
-    setTimeout(() => !untracked(dialogOpen) && untracked(showing) && focusCells(), 0);
+    setTimeout(() => !untracked(modalOpen) && untracked(showing) && focusCells(), 0);
   });
 
   // While a cell has the focus it takes these keys itself. A press on the toolbar leaves the focus elsewhere.
   effect(() => {
     if (!showing()) return;
     const step = (run: () => void) => () => {
-      if (!untracked(dialogOpen)) run();
+      if (!untracked(modalOpen)) run();
     };
     const unbind = [
       keymap.bind("mod+z", step(() => open.undo()), { when: "notEditing" }),

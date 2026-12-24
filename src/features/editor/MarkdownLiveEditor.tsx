@@ -38,7 +38,6 @@ import {
 } from "../../lib/obsidian";
 import {
   activeTabId,
-  dialogOpen,
   markTabDirty,
   findNote,
   onReveal,
@@ -65,6 +64,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  modalOpen,
   showToast,
   Submenu,
   Toggle,
@@ -453,7 +453,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   effect(() => {
     if (!showing()) return;
     const step = (command: typeof undo) => () => {
-      if (!untracked(dialogOpen)) session.run(command());
+      if (!untracked(modalOpen)) session.run(command());
     };
     const unbind = [
       keymap.bind("mod+z", step(undo), { when: "notEditing" }),

@@ -54,6 +54,19 @@ export function Tooltip(props: { text: string }) {
   );
 }
 
+const _modals = signal(0);
+
+/** Whether a dialog covers the app and has the keyboard. */
+export const modalOpen = (): boolean => _modals() > 0;
+
+function countWhileOpen(open: () => boolean): void {
+  effect(() => {
+    if (!open()) return;
+    _modals.update((count) => count + 1);
+    return () => _modals.update((count) => count - 1);
+  });
+}
+
 interface DialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -72,6 +85,7 @@ const DIALOG_WIDTH = {
 
 /** Titled modal Dialog wrapping `nsh/base`'s Dialog with focus trapping and desktop/mobile backdrop rules. */
 export function Dialog(props: DialogProps) {
+  countWhileOpen(() => props.open);
   return (
     <BaseDialog
       open={props.open}
@@ -107,6 +121,7 @@ export function ModalSurface(props: {
   children: JSX.Element;
   testID?: string;
 }) {
+  countWhileOpen(() => props.open);
   return (
     <BaseDialog
       open={props.open}
@@ -165,8 +180,6 @@ export function MenuItem(props: MenuItemProps) {
       destructive={props.destructive}
       onSelect={props.onSelect}
       class={MENU_ITEM_CLASS}
-      indicatorClass="size-4 items-center justify-center opacity-0 checked:opacity-100"
-      indicator={<Icon name="check" size="xs" tone="primary" />}
     >
       <If when={props.icon}>
         {(name) => (
@@ -182,6 +195,9 @@ export function MenuItem(props: MenuItemProps) {
       </Text>
       <If when={props.shortcut}>
         {(sc) => <Text class="font-mono text-xs text-muted-foreground">{sc()}</Text>}
+      </If>
+      <If when={props.checked}>
+        <Icon name="check" size="xs" tone="primary" />
       </If>
     </BaseMenuItem>
   );

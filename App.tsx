@@ -19,7 +19,6 @@ import {
   closeTab,
   commandPaletteOpen,
   defaultAppsDialogOpen,
-  dialogOpen,
   exportDialogOpen,
   fileDragOver,
   handleDroppedUris,
@@ -57,6 +56,7 @@ import {
 } from "./src/store";
 import {
   Button,
+  modalOpen,
   ResizablePanel,
   ResizablePanelGroup,
   ToastViewport,
@@ -74,7 +74,7 @@ function CommaHashShell() {
     keymap.bind(
       keys,
       () => {
-        if (!dialogOpen() || (inPalette && commandPaletteOpen())) run();
+        if (!modalOpen() || (inPalette && commandPaletteOpen())) run();
       },
       { overFocused: true },
     );
