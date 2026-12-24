@@ -2071,13 +2071,19 @@ impl<'a> Saver<'a> {
         let widths = self.widths(table, &grid, own);
         let same_widths = own.is_some_and(|own| {
             own.cols == grid.cols
-                && own
-                    .widths
-                    .as_ref()
-                    .is_none_or(|old| old.iter().zip(&widths).all(|(a, b)| (a - b).abs() <= 15))
+                && match &own.widths {
+                    Some(old) => old.iter().zip(&widths).all(|(a, b)| (a - b).abs() <= 15),
+                    // The editor only says how wide columns are once the user changed that.
+                    None => table
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.cells)
+                        .flat_map(|cell| cell.colwidth.iter().flatten())
+                        .all(|px| *px == 0),
+                }
         });
 
-        // Which rows and cells of the file these are, told by the paragraphs in them.
+        // Which rows and cells of the file these are, told by what is in them.
         let mut cell_of: HashMap<usize, (usize, usize)> = HashMap::new();
         for (r, row) in own.into_iter().flat_map(|own| own.rows.iter().enumerate()) {
             for (c, cell) in row.cells.iter().enumerate() {
@@ -2089,19 +2095,25 @@ impl<'a> Saver<'a> {
         let find_cell = |cell: &Cell| {
             fn first(
                 blocks: &[Block],
-                find: &dyn Fn(Option<u64>) -> Option<(usize, usize)>,
+                find: &dyn Fn(&Block) -> Option<(usize, usize)>,
             ) -> Option<(usize, usize)> {
                 blocks.iter().find_map(|block| match block {
-                    Block::Para(para) => find(para.src),
-                    Block::Table(table) => find(table.src),
                     Block::List(list) => {
                         list.items.iter().find_map(|item| first(&item.blocks, find))
                     }
                     Block::Quote(blocks) => first(blocks, find),
-                    _ => None,
+                    _ => find(block),
                 })
             }
-            first(&cell.blocks, &|src| cell_of.get(&doc.source(src)?).copied())
+            first(&cell.blocks, &|block| {
+                let at = match block {
+                    Block::Para(para) => doc.source(para.src),
+                    Block::Table(table) => doc.source(table.src),
+                    Block::Opaque(opaque) => doc.objects.get(&opaque.id)?.source,
+                    _ => None,
+                };
+                cell_of.get(&at?).copied()
+            })
         };
         let mut taken_rows = HashSet::new();
         let mut row_of: Vec<Option<usize>> = table

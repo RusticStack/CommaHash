@@ -423,6 +423,8 @@ struct Kid<'e, 'x> {
     scope: Arc<Scope>,
     /// Which wrapper it is in.
     wrap: usize,
+    /// What the content control around it is called, when the text in that one is not for editing.
+    control: Option<&'static str>,
 }
 
 /// A block on its way into lists.
@@ -477,6 +479,15 @@ fn first_instruction(el: &El<'_>, out: &mut String) {
     }
 }
 
+/// Whether a content control stands around rows or cells of a table.
+fn holds_cells(control: &El<'_>) -> bool {
+    control.child("sdtContent").is_some_and(|content| {
+        content
+            .els()
+            .any(|el| el.is("tr") || el.is("tc") || el.is("sdt") && holds_cells(el))
+    })
+}
+
 impl<'a> Loader<'a> {
     fn new(part: &'a Part, defs: &'a Defs) -> Self {
         Self {
@@ -508,13 +519,16 @@ impl<'a> Loader<'a> {
     ) -> Result<(), String> {
         let wrap = el.range.start;
         for child in el.els() {
+            let is_closed = child.is("sdt") && !self.plain && !is_plain_control(child);
             let is_wrapper = child.ns == Ns::W
                 && match child.name {
-                    "sdt" => self.plain || is_plain_control(child),
+                    // A table must have all its cells.
+                    "sdt" => !is_closed || holds_cells(child),
                     "customXml" | "ins" | "moveTo" => true,
                     _ => false,
                 };
             if is_wrapper {
+                let from = out.len();
                 let scope = self.scope_of(child, scope)?;
                 match child.child("sdtContent").filter(|_| child.name == "sdt") {
                     Some(content) => {
@@ -523,11 +537,18 @@ impl<'a> Loader<'a> {
                     }
                     None => self.kids(child, &scope, wanted, out)?,
                 }
+                if is_closed {
+                    self.seen.controls = true;
+                    for kid in &mut out[from..] {
+                        kid.control = Some(control_label(child));
+                    }
+                }
             } else if wanted(child) {
                 out.push(Kid {
                     el: child,
                     scope: self.scope_of(child, scope)?,
                     wrap,
+                    control: None,
                 });
             }
         }
@@ -944,6 +965,7 @@ impl<'a> Loader<'a> {
             col: usize,
             span: usize,
             merge: Option<bool>,
+            control: Option<&'static str>,
         }
         let mut row_kids = Vec::new();
         self.kids(el, scope, |el| el.is("tr"), &mut row_kids)?;
@@ -984,6 +1006,7 @@ impl<'a> Loader<'a> {
                     col,
                     span,
                     merge,
+                    control: cell.control.or(kid.control),
                 });
                 col += span;
             }
@@ -1095,6 +1118,7 @@ impl<'a> Loader<'a> {
                     col,
                     span,
                     merge,
+                    control,
                 } = raw;
                 end = col + span;
                 let cell_props = cell_el.child("tcPr");
@@ -1106,8 +1130,16 @@ impl<'a> Loader<'a> {
                 ));
                 let inner = cell_props.map_or(cell_el.inner.start, |props| props.range.end)
                     ..cell_el.inner.end;
-                let (content, blocks) =
-                    self.container(cell_el, inner, &scope, Some(&cell_style), depth + 1)?;
+                let (content, blocks) = match control {
+                    Some(label) => {
+                        let mut text = String::new();
+                        text_of(cell_el, &mut text);
+                        let entry = self.opaque(inner.clone(), label, &text, None);
+                        let sources = vec![entry.source];
+                        (Container { inner, sources }, vec![entry.block])
+                    }
+                    None => self.container(cell_el, inner, &scope, Some(&cell_style), depth + 1)?,
+                };
                 let own_shade = cell_props
                     .and_then(|props| props.child("shd"))
                     .map(|shd| shade(shd, theme));

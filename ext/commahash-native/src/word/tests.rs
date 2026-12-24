@@ -932,6 +932,64 @@ fn tables_grow_shrink_and_merge() {
 }
 
 #[test]
+fn cells_in_form_fields_are_shown_and_kept() {
+    let cell = |text: &str| {
+        format!(
+            "<w:tc><w:tcPr><w:tcW w:w=\"1500\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+        )
+    };
+    let field = |kind: &str, inner: &str| {
+        format!("<w:sdt><w:sdtPr><w:{kind}/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>")
+    };
+    let body = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/></w:tblGrid><w:tr>{}{}</w:tr>{}</w:tbl><w:p/>",
+        cell("When"),
+        field("date", &cell("1 May")),
+        field(
+            "group",
+            &format!("<w:tr>{}{}</w:tr>", cell("What"), cell("Pens"))
+        ),
+    );
+    let doc = open(&body);
+    assert_eq!(doc.plain_text(), "When\t1 May\nWhat\tPens\n\n");
+    assert!(doc.notes().iter().any(|note| note.contains("Form fields")));
+
+    let mut json = content(&doc);
+    block_with(&mut json, "paragraph", "When")["content"][0]["text"] = "Date".into();
+    let saved = main_part(&round_trip(&doc, &json).0);
+    let wanted = body.replace("<w:t>When</w:t>", "<w:t xml:space=\"preserve\">Date</w:t>");
+    assert!(saved.contains(&wanted), "{saved}");
+
+    // A column more, before the others.
+    for row in the_table(&mut json)["content"]
+        .as_array_mut()
+        .expect("rows")
+    {
+        let cells = row["content"].as_array_mut().expect("cells");
+        cells.insert(0, self::cell("new", 100));
+    }
+    let again = WordDocument::from_bytes(save(&doc, &json)).expect("opens");
+    assert_eq!(again.plain_text(), "new\tDate\t1 May\nnew\tWhat\tPens\n\n");
+}
+
+#[test]
+fn columns_without_widths_can_be_resized() {
+    let cell = "<w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>";
+    let doc = open(&format!(
+        "<w:tbl><w:tblPr/><w:tr>{cell}{cell}</w:tr></w:tbl><w:p/>"
+    ));
+    let mut json = content(&doc);
+    let cells = &mut the_table(&mut json)["content"][0]["content"];
+    cells[0]["attrs"]["colwidth"] = json!([100]);
+    cells[1]["attrs"]["colwidth"] = json!([200]);
+    let saved = main_part(&save(&doc, &json));
+    assert!(
+        saved.contains(r#"<w:gridCol w:w="1500"/><w:gridCol w:w="3000"/>"#),
+        "{saved}"
+    );
+}
+
+#[test]
 fn rows_that_leave_columns_out_stay_so() {
     let row = |props: &str, texts: &[&str]| {
         let cells: String = texts
