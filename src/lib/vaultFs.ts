@@ -26,9 +26,9 @@ export interface VaultNode {
 export interface VaultScanResult {
   rootPath: string;
   nodes: VaultNode[];
-  /** All supported documents indexed by lowercase basename (with and without extension) for [[wikilinks]]. */
+  /** All supported documents by lowercase path and name (with and without extension) for [[wikilinks]]. */
   noteIndex: Map<string, string>;
-  /** All image assets in the vault indexed by lowercase filename for ![[embeds]]. */
+  /** All image assets in the vault by lowercase path and name for ![[embeds]]. */
   assetIndex: Map<string, string>;
   /** Flat list of all supported files for command palette search. */
   allFiles: { path: string; name: string; relativePath: string; kind: DocumentKind }[];
@@ -36,11 +36,31 @@ export interface VaultScanResult {
   signature: string;
 }
 
+/** Files by their lowercase path and by each of their names. A name that several have is the one's nearest the root. */
+function indexFiles<T extends { path: string; relativePath: string }>(
+  files: T[],
+  namesOf: (file: T) => string[],
+): Map<string, string> {
+  const index = new Map<string, string>();
+  const depths = new Map<string, number>();
+  for (const file of files) {
+    const depth = file.relativePath.split("/").length;
+    for (const name of namesOf(file)) {
+      const key = name.toLowerCase();
+      if (depth >= (depths.get(key) ?? Infinity)) continue;
+      depths.set(key, depth);
+      index.set(key, file.path);
+    }
+  }
+  for (const file of files) index.set(file.relativePath.toLowerCase(), file.path);
+  return index;
+}
+
 /** Scans a vault folder recursively off the UI thread in native Rust for Markdown/MDX/CSV documents and image assets. */
 export async function scanVaultDirectory(rootPath: string): Promise<VaultScanResult> {
   const native = await VaultNative.scanDirectory(rootPath);
-  const noteIndex = new Map<string, string>();
-  const assetIndex = new Map<string, string>();
+  const noteIndex = indexFiles(native.allFiles, (f) => [f.name, getBaseNameWithoutExt(f.name)]);
+  const assetIndex = indexFiles(native.assets, (a) => [a.name]);
 
   const flatNodes = native.nodes;
   const built = new Array<VaultNode>(flatNodes.length);
@@ -65,24 +85,12 @@ export async function scanVaultDirectory(rootPath: string): Promise<VaultScanRes
     }
   }
 
-  const allFiles: VaultScanResult["allFiles"] = new Array(native.allFiles.length);
-  for (let i = 0; i < native.allFiles.length; i++) {
-    const f = native.allFiles[i];
-    const kind = f.kind as DocumentKind;
-    allFiles[i] = { path: f.path, name: f.name, relativePath: f.relativePath, kind };
-    const baseNoExt = getBaseNameWithoutExt(f.path).toLowerCase();
-    noteIndex.set(f.name.toLowerCase(), f.path);
-    if (!noteIndex.has(baseNoExt)) {
-      noteIndex.set(baseNoExt, f.path);
-    }
-    noteIndex.set(f.relativePath.toLowerCase(), f.path);
-  }
-
-  for (let i = 0; i < native.assets.length; i++) {
-    const a = native.assets[i];
-    assetIndex.set(a.name.toLowerCase(), a.path);
-    assetIndex.set(a.relativePath.toLowerCase(), a.path);
-  }
+  const allFiles: VaultScanResult["allFiles"] = native.allFiles.map((f) => ({
+    path: f.path,
+    name: f.name,
+    relativePath: f.relativePath,
+    kind: f.kind as DocumentKind,
+  }));
 
   const signature = [flatNodes.map((n) => n.id), native.assets.map((a) => a.path)]
     .map((paths) => paths.join("\n"))
@@ -312,10 +320,6 @@ export function safeHomeDir(): string {
 
 /** Finds or bootstraps a ready-to-use Sample Vault on disk so CommaHash always launches cleanly. */
 export async function resolveInitialVaultPath(): Promise<string> {
-  const candidates: string[] = [];
-  if (process.dataDir) {
-    candidates.push(path.join(process.dataDir, "sample-vault"));
-  }
   // Check project directory's bundled sample-vault first during development
   const devCandidate = path.resolve("sample-vault");
   try {
@@ -327,13 +331,15 @@ export async function resolveInitialVaultPath(): Promise<string> {
     // Ignore
   }
 
-  const targetDir = candidates[0] ?? path.join(safeHomeDir(), "CommaHash-Vault");
+  const targetDir = process.dataDir
+    ? path.join(process.dataDir, "sample-vault")
+    : path.join(safeHomeDir(), "CommaHash-Vault");
   await ensureSeededVault(targetDir);
   return targetDir;
 }
 
 /** Seeds a compact sample vault into `targetDir` if it has no supported documents yet. */
-export async function ensureSeededVault(targetDir: string): Promise<void> {
+async function ensureSeededVault(targetDir: string): Promise<void> {
   try {
     await fs.mkdir(targetDir, { recursive: true });
     const existing = await fs.readdir(targetDir);
