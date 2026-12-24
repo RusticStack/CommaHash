@@ -1,6 +1,7 @@
 //! Tests of whole workbooks, through the methods the interface calls.
 
 use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::package::{Package, Rels};
@@ -9,9 +10,15 @@ use super::*;
 const NS: &str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
      xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
 
+/// So that the tests do the same on every system.
+const DAY_FIRST: Conventions = Conventions {
+    day_first: true,
+    decimal_comma: false,
+};
+
 fn blank() -> Workbook {
     let mut book = Workbook::started(Engine::blank().unwrap(), Original::blank().unwrap(), None);
-    book.set_day_first(true);
+    book.engine.conventions = DAY_FIRST;
     book
 }
 
@@ -55,6 +62,12 @@ fn fill(book: &mut Workbook, sheet: u32, from: &str, rows: &[&[&str]]) {
         }
     }
     book.set_cells(sheet, list).unwrap();
+}
+
+/// All workbooks share what was copied last, so only one test at a time copies and pastes.
+fn clipboard() -> MutexGuard<'static, ()> {
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
+    CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[test]
@@ -137,7 +150,7 @@ fn bytes_of(book: &Workbook, macros: bool) -> Vec<u8> {
 fn opened(bytes: &[u8]) -> Result<Workbook, String> {
     let (engine, original) = with_room(|| open::open(bytes))?;
     let mut book = Workbook::started(engine, original, Some("test.xlsx".to_owned()));
-    book.set_day_first(true);
+    book.engine.conventions = DAY_FIRST;
     Ok(book)
 }
 
@@ -305,6 +318,45 @@ fn typed_text_becomes_what_it_means() {
         cell(&book, sheet, "B2").link.as_deref(),
         Some("https://example.com")
     );
+}
+
+#[test]
+fn numbers_and_dates_are_typed_as_the_system_writes_them() {
+    let mut book = blank();
+    let sheet = first(&book);
+    book.engine.conventions.decimal_comma = true;
+    fill(
+        &mut book,
+        sheet,
+        "A1",
+        &[&[
+            "0,125",
+            "1,234",
+            "31/12/2026",
+            "05/03/2026",
+            "=A1*2",
+            "=MONTH(D1)",
+        ]],
+    );
+    let inputs = ["A1", "B1", "C1", "D1"].map(|c| input(&book, c));
+    assert_eq!(inputs, ["0.125", "1.234", "31/12/2026", "05/03/2026"]);
+    assert_eq!(["E1", "F1"].map(|c| text(&book, c)), ["0.25", "3"]);
+    // What the formula bar shows can be entered again and gives the same.
+    let before = state(&book);
+    for (a1, input) in ["A1", "B1", "C1", "D1"].iter().zip(&inputs) {
+        put(&mut book, sheet, a1, input);
+    }
+    assert_eq!(state(&book), before);
+
+    book.engine.conventions = Conventions::default();
+    fill(
+        &mut book,
+        sheet,
+        "A2",
+        &[&["0,125", "1,234", "05/03/2026", "=MONTH(C2)"]],
+    );
+    assert_eq!(["A2", "B2"].map(|c| input(&book, c)), ["0.125", "1234"]);
+    assert_eq!(text(&book, "D2"), "5");
 }
 
 #[test]
@@ -571,10 +623,12 @@ fn every_change_can_be_undone_and_redone() {
         change("setSheetHidden", |b, _, o| b.set_sheet_hidden(o, true)),
         change("setShowGrid", |b, s, _| b.set_show_grid(s, false)),
         change("copy and paste", |b, s, o| {
+            let _alone = clipboard();
             let text = b.copy(s, cells("A1:D6"), None)?;
             b.paste(o, cells("C3"), text, None)
         }),
         change("cut and paste", |b, s, o| {
+            let _alone = clipboard();
             let text = b.copy(s, cells("B1:C6"), Some(true))?;
             b.paste(o, cells("C3"), text, None)
         }),
@@ -583,17 +637,15 @@ fn every_change_can_be_undone_and_redone() {
         }),
         change("fillDown", |b, s, _| b.fill_down(s, cells("B2:D7"))),
         change("fillRight", |b, s, _| b.fill_right(s, cells("B2:G4"))),
-        change("fill", |b, s, _| {
-            b.fill(s, cells("A2:A3"), cells("A2:A7"), None)
-        }),
+        change("fill", |b, s, _| b.fill(s, cells("A2:A3"), cells("A2:A7"))),
         change("sortRange", |b, s, _| {
             b.sort_range(s, cells("A1:D4"), 1, false, true)
         }),
         change("replaceAll", |b, _, _| {
-            b.replace_all("a".to_owned(), "ã".to_owned(), None)
+            b.replace_all("a".to_owned(), "ã".to_owned())
         }),
         change("replace", |b, s, _| {
-            b.replace(s, 1, 0, "Jan".to_owned(), "January".to_owned(), None)
+            b.replace(s, 1, 0, "Jan".to_owned(), "January".to_owned())
         }),
         change("addChart", |b, s, _| {
             let range = Some("A1:B4".to_owned());
@@ -692,6 +744,17 @@ fn rows_are_as_high_as_what_is_in_them() {
     style(&mut book, "C5", "alignment.wrapText", "true");
     assert!(height(&book, 4) > usual * 5.0);
 
+    // So does what a formula shows.
+    style(&mut book, "C9", "alignment.wrapText", "true");
+    put(&mut book, sheet, "C9", "=REPT(\"word \",20)");
+    let tall = height(&book, 8);
+    assert!(tall > usual * 5.0, "{tall}");
+    put(&mut book, sheet, "C9", "=REPT(\"word \",10)");
+    let lower = height(&book, 8);
+    assert!(lower > usual && lower < tall, "{lower}");
+    book.undo().unwrap();
+    assert_eq!(height(&book, 8), tall);
+
     // The height somebody gave a row stays, unless the text would be cut off.
     book.set_row_height(sheet, 6, 6, Some(60.0)).unwrap();
     put(&mut book, sheet, "A7", "x");
@@ -733,6 +796,7 @@ fn a_long_history_goes_back_step_by_step() {
             5 => book.merge(at, range).map(|_| ()),
             6 => book.sort_range(at, range, col, step % 2 == 0, false),
             7 => {
+                let _alone = clipboard();
                 let text = book.copy(at, range, Some(step % 3 == 0)).unwrap();
                 let target = NativeCellRange {
                     row_start: 14,
@@ -778,6 +842,7 @@ fn a_long_history_goes_back_step_by_step() {
 
 #[test]
 fn copied_formulas_adjust_and_other_text_is_typed_in() {
+    let _alone = clipboard();
     let mut book = blank();
     let sheet = first(&book);
     fill(
@@ -824,6 +889,90 @@ fn copied_formulas_adjust_and_other_text_is_typed_in() {
 }
 
 #[test]
+fn results_that_fill_cells_are_copied_once() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(&mut book, sheet, "A1", &[&["3"], &["1"], &["2"]]);
+    put(&mut book, sheet, "C1", "=SORT(A1:A3)");
+    let shown =
+        |book: &Workbook, col: &str| [1, 2, 3].map(|row| text(book, &format!("{col}{row}")));
+    let copied = book.copy(sheet, cells("C1:C3"), None).unwrap();
+    let values = Some(NativePasteMode::Values);
+    book.paste(sheet, cells("E1"), copied.clone(), None)
+        .unwrap();
+    assert_eq!(input(&book, "E1"), "=SORT(C1:C3)");
+    assert_eq!(shown(&book, "E"), ["1", "2", "3"]);
+    book.paste(sheet, cells("G1"), copied.clone(), values)
+        .unwrap();
+    assert_eq!(input(&book, "G1"), "1");
+    assert_eq!(shown(&book, "G"), ["1", "2", "3"]);
+    let mut other = blank();
+    other.paste(sheet, cells("D1"), copied, None).unwrap();
+    assert_eq!(input(&other, "D1"), "=SORT(B1:B3)");
+    // Without the formula there are only its results.
+    let part = book.copy(sheet, cells("C2:C3"), None).unwrap();
+    book.paste(sheet, cells("I2"), part, None).unwrap();
+    assert_eq!(shown(&book, "I"), ["", "2", "3"]);
+}
+
+#[test]
+fn pasting_values_empties_cells_and_keeps_their_looks() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(
+        &mut book,
+        sheet,
+        "A1",
+        &[&["1", "", "3"], &["7", "8%", "9"]],
+    );
+    let copied = book.copy(sheet, cells("A1:C1"), None).unwrap();
+    book.paste(sheet, cells("A2"), copied, Some(NativePasteMode::Values))
+        .unwrap();
+    assert_eq!(["A2", "B2", "C2"].map(|c| text(&book, c)), ["1", "", "3"]);
+    assert_eq!(cell(&book, sheet, "B2").number_format, "0%");
+}
+
+#[test]
+fn a_link_goes_with_the_content_it_was_for() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(&mut book, sheet, "A1", &[&["x", "y", "z"]]);
+    let link = "https://example.com";
+    let linked = |book: &Workbook, a1: &str| cell(book, sheet, a1).link.is_some();
+    for range in ["A3:C3", "A5:C5", "A7:C7", "A9:C9"] {
+        fill(&mut book, sheet, &range[..2], &[&[link, link, link]]);
+    }
+    let copied = book.copy(sheet, cells("A1:B1"), None).unwrap();
+    book.paste(sheet, cells("A3"), copied.clone(), None)
+        .unwrap();
+    assert_eq!(
+        ["A3", "B3", "C3"].map(|c| linked(&book, c)),
+        [false, false, true]
+    );
+    let looks = Some(NativePasteMode::Looks);
+    book.paste(sheet, cells("A5"), copied, looks).unwrap();
+    assert!(linked(&book, "A5"));
+    let cut = book.copy(sheet, cells("A1:B1"), Some(true)).unwrap();
+    book.paste(sheet, cells("A5"), cut, None).unwrap();
+    assert_eq!(
+        ["A5", "B5", "C5"].map(|c| linked(&book, c)),
+        [false, false, true]
+    );
+    book.fill(sheet, cells("B5"), cells("B5:B8")).unwrap();
+    assert_eq!(
+        ["A7", "B7", "C7"].map(|c| linked(&book, c)),
+        [true, false, true]
+    );
+    // Cells that are cut take their link along.
+    let cut = book.copy(sheet, cells("A9"), Some(true)).unwrap();
+    book.paste(sheet, cells("A11"), cut, None).unwrap();
+    assert!(linked(&book, "A11") && !linked(&book, "A9"));
+}
+
+#[test]
 fn filling_continues_series() {
     let mut book = blank();
     let sheet = first(&book);
@@ -836,8 +985,7 @@ fn filling_continues_series() {
             &["3", "Feb", "Item 2", "28/02/2026", "=A2*2", "x"],
         ],
     );
-    book.fill(sheet, cells("A1:F2"), cells("A1:F4"), None)
-        .unwrap();
+    book.fill(sheet, cells("A1:F2"), cells("A1:F4")).unwrap();
     let row = |book: &Workbook, row: u32| {
         let window = book.window(sheet, row, 1, 0, 6).unwrap();
         window.texts[0].clone()
@@ -847,12 +995,35 @@ fn filling_continues_series() {
         ["7", "Apr", "Item 4", "30/04/2026", "14", "x"]
     );
     book.undo().unwrap();
-    book.fill(sheet, cells("A1:F2"), cells("A1:F4"), Some(true))
-        .unwrap();
+    book.fill_down(sheet, cells("A2:F4")).unwrap();
     assert_eq!(
         row(&book, 3),
         ["3", "Feb", "Item 2", "28/02/2026", "6", "x"]
     );
+}
+
+#[test]
+fn whole_rows_and_columns_are_filled() {
+    let mut book = blank();
+    let sheet = first(&book);
+    let bold = |book: &mut Workbook, range: &str| {
+        book.set_style(sheet, cells(range), "font.b".to_owned(), "true".to_owned())
+            .unwrap();
+    };
+    fill(&mut book, sheet, "A1", &[&["a", "b"]]);
+    bold(&mut book, "1:1");
+    book.fill_down(sheet, cells("1:500")).unwrap();
+    assert_eq!(text(&book, "B500"), "b");
+    assert!(cell(&book, sheet, "B500").bold && cell(&book, sheet, "Z500").bold);
+    assert!(!cell(&book, sheet, "B501").bold);
+
+    let mut book = blank();
+    fill(&mut book, sheet, "A1", &[&["a"], &["b"]]);
+    bold(&mut book, "A:A");
+    book.fill_right(sheet, cells("A:C")).unwrap();
+    assert_eq!(text(&book, "C2"), "b");
+    assert!(cell(&book, sheet, "C2").bold && cell(&book, sheet, "C900").bold);
+    assert!(!cell(&book, sheet, "D2").bold);
 }
 
 #[test]
@@ -882,6 +1053,19 @@ fn sorting_keeps_rows_together() {
         .unwrap();
     let window = book.window(sheet, 0, 4, 0, 1).unwrap();
     assert_eq!(window.texts, [["Name"], ["Zoé"], ["Rui"], ["Ana"]]);
+
+    // INDEX can fill other cells, so the calculator treats it another way than most functions.
+    let mut book = blank();
+    let rows: [&[&str]; 3] = [
+        &["a", "=INDEX(F1:F3,1)"],
+        &["b", "=INDEX(F1:F3,2)"],
+        &["c", "=4/2"],
+    ];
+    fill(&mut book, sheet, "F1", &[&["3"], &["1"]]);
+    fill(&mut book, sheet, "A1", &rows);
+    book.sort_range(sheet, cells("A1:B3"), 1, true, false)
+        .unwrap();
+    assert_eq!(["A1", "A2", "A3"].map(|c| text(&book, c)), ["b", "c", "a"]);
 }
 
 #[test]
@@ -900,38 +1084,34 @@ fn searching_and_replacing() {
         book.find("SUM(D2".to_owned(), None).unwrap().matches.len(),
         1
     );
-    let limit = NativeFindOptions {
-        limit: Some(2),
-        ..NativeFindOptions::default()
-    };
+    let limit = NativeFindOptions { limit: Some(2) };
     let some = book.find("a".to_owned(), Some(limit)).unwrap();
     assert!(some.more && some.matches.len() == 2);
-    let exact = NativeFindOptions {
-        match_case: Some(true),
-        whole_cell: Some(true),
-        ..NativeFindOptions::default()
-    };
-    assert!(
-        book.find("jan".to_owned(), Some(exact))
-            .unwrap()
-            .matches
-            .is_empty()
-    );
+    // A formula that would no longer work stays, with its value.
+    let before = state(&book);
     let done = book
-        .replace_all("vendas".to_owned(), "Compras".to_owned(), None)
+        .replace_all("vendas".to_owned(), "Compras".to_owned())
         .unwrap();
     assert_eq!((done.changed, done.skipped), (0, 1));
+    same(&state(&book), &before, "a skipped formula stays");
     assert!(
-        book.replace(sheet, 1, 3, "B2".to_owned(), "*".to_owned(), None)
+        book.replace(sheet, 1, 3, "B2".to_owned(), "*".to_owned())
             .is_err()
     );
-    let done = book
-        .replace_all("B2".to_owned(), "B3".to_owned(), None)
-        .unwrap();
+    let done = book.replace_all("B2".to_owned(), "B3".to_owned()).unwrap();
     assert_eq!((done.changed, done.skipped), (2, 0));
     assert_eq!(cell(&book, sheet, "D2").input, "=B3-C2");
     book.undo().unwrap();
     assert_eq!(cell(&book, sheet, "D2").input, "=B2-C2");
+    // What nobody can see is neither found nor replaced.
+    let other = book.sheets()[1].id;
+    book.set_sheet_hidden(other, true).unwrap();
+    let find = |text: &str| book.find(text.to_owned(), None).unwrap().matches.len();
+    assert_eq!(find("new line"), 0);
+    let done = book
+        .replace_all("new line".to_owned(), "x".to_owned())
+        .unwrap();
+    assert_eq!((done.changed, done.skipped), (0, 0));
 }
 
 #[test]
@@ -1004,6 +1184,38 @@ fn borders_and_whole_columns_look_right() {
     assert_eq!(book.sheets()[0].used_rows, 900_000);
     let window = book.window(sheet, 899_998, 10, 3, 3).unwrap();
     assert_eq!(window.texts[1][1], "far");
+
+    // A row takes nothing from the columns, and its cells keep the look of theirs.
+    style(&mut book, "B:B", "fill.color", "#FFFF00");
+    style(&mut book, "5:6", "font.b", "true");
+    let shown = |book: &Workbook, a1: &str| {
+        let cell = cell(book, sheet, a1);
+        (cell.bold, cell.background.is_some())
+    };
+    assert_eq!(shown(&book, "B5"), (true, true));
+    assert_eq!(
+        ["A5", "C6", "XFD6"].map(|c| shown(&book, c)),
+        [(true, false); 3]
+    );
+    assert_eq!(shown(&book, "B7"), (false, true));
+    style(&mut book, "5:5", "font.b", "false");
+    assert_eq!(shown(&book, "B5"), (false, true));
+    assert_eq!(shown(&book, "A5"), (false, false));
+    style(&mut book, "11:100010", "font.i", "true");
+    let many = book.set_style(
+        sheet,
+        cells("20:120000"),
+        "font.b".to_owned(),
+        "true".to_owned(),
+    );
+    assert!(many.is_err());
+
+    // New columns are not hidden like the one before them.
+    book.set_column_width(sheet, 7, 7, Some(0.0)).unwrap();
+    book.insert_columns(sheet, 8, 1).unwrap();
+    let hidden = book.column_widths(sheet).unwrap().spans;
+    let hidden: Vec<_> = hidden.iter().filter(|s| s.size == 0.0).collect();
+    assert_eq!((hidden[0].first, hidden[0].last, hidden.len()), (7, 7, 1));
 }
 
 // --- Files ----------------------------------------------------------------------------------
@@ -1363,6 +1575,7 @@ fn table_file() -> Vec<u8> {
 
 #[test]
 fn formulas_keep_the_names_of_tables() {
+    let _alone = clipboard();
     let mut book = opened(&table_file()).unwrap();
     let sheet = first(&book);
     let shown = |book: &Workbook| ["E1", "F1", "G1", "C3"].map(|c| text(book, c));
@@ -1609,6 +1822,33 @@ fn damaged_files_are_refused_with_a_sentence() {
 }
 
 #[test]
+fn colors_follow_the_cells_of_other_sheets() {
+    let mut file = File::new();
+    file.sheet(
+        "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>\
+         <conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\">\
+         <formula>S2!$A$1&gt;0</formula></cfRule></conditionalFormatting>",
+    );
+    file.sheet("<sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c></row></sheetData>");
+    file.workbook.add("styles", "xl/styles.xml");
+    file.part(
+        "xl/styles.xml",
+        &format!(
+            "<styleSheet {NS}><dxfs count=\"1\"><dxf><font><color rgb=\"FFFF0000\"/></font></dxf>\
+             </dxfs></styleSheet>"
+        ),
+    );
+    let mut book = opened(&file.bytes("")).unwrap();
+    let (sheet, other) = (first(&book), book.sheets()[1].id);
+    let red = |book: &Workbook| cell(book, sheet, "A1").color.as_deref() == Some("#FF0000");
+    assert!(red(&book));
+    book.insert_rows(other, 0, 1).unwrap();
+    assert!(red(&book));
+    put(&mut book, other, "A2", "-5");
+    assert!(!red(&book));
+}
+
+#[test]
 fn files_that_unpack_to_too_much_are_refused() {
     use std::io::Write as _;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -1708,9 +1948,11 @@ fn tables_of_text_become_workbooks() {
         vec!["Código", "Data", "Valor", "Nota"],
         vec!["007", "2026-01-31", "1,234.5", "=1+1"],
         vec!["+351 912 345 678", "", "12%", "4111111111111111"],
+        vec!["030 123 456", "01/02/2026", "3.141592653589793", "08:30"],
+        vec!["", "11/02/2026", "0,125", "14:30"],
     ];
     let lines = rows.iter().map(|r| r.iter().copied());
-    let engine = rows::from_rows("Folha/1", lines, false).unwrap();
+    let engine = rows::from_rows("Folha/1", lines, DAY_FIRST).unwrap();
     let mut book = Workbook::started(engine, Original::blank().unwrap(), None);
     let sheet = first(&book);
     assert_eq!(book.sheets()[0].name, "Folha 1");
@@ -1721,14 +1963,17 @@ fn tables_of_text_become_workbooks() {
     let kinds = ["A2", "B2", "C2", "D2", "C3"].map(|c| cell(&book, sheet, c).kind);
     use NativeCellKind::{Number, Text};
     assert_eq!(kinds, [Text, Number, Number, Text, Number]);
-    put(&mut book, sheet, "C5", "=C2*2");
-    let csv = rows::to_csv(&book.engine, 0, b',');
-    let lines: Vec<&str> = csv.lines().collect();
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0], "Código,Data,Valor,Nota");
-    assert_eq!(lines[3], ",,,");
-    // The formula took the format of the cell it names.
-    assert_eq!(lines[4], ",,\"2,469.00\",");
+    // Dates and times may start with a zero, and a number may have many decimals.
+    let kinds = ["A4", "B4", "C4", "D4", "B5", "C5", "D5"].map(|c| cell(&book, sheet, c).kind);
+    assert_eq!(
+        kinds,
+        [Text, Number, Number, Number, Number, Number, Number]
+    );
+    assert_eq!(text(&book, "B4"), "01/02/2026");
+    assert_eq!(input(&book, "C5"), "0.125");
+    // A formula takes the format of the cells it names, also if the same one has another format.
+    fill(&mut book, sheet, "E2", &[&["=C2+C2"], &["=C3+C3"]]);
+    assert_eq!(["E2", "E3"].map(|c| text(&book, c)), ["2,469.00", "24%"]);
 }
 
 #[test]
@@ -1755,15 +2000,17 @@ fn a_sheet_prints_to_pages() {
     let upright = print(false, true);
     assert!(upright.bytes.starts_with(b"%PDF-1.4"));
     assert_eq!(upright.missing, 6);
-    assert!(
-        upright.pages >= 4 && upright.pages < 12,
-        "{}",
-        upright.pages
-    );
+    assert!((4..12).contains(&pages(&upright)), "{}", pages(&upright));
     let wide = print(true, true);
-    assert!(wide.pages > upright.pages);
+    assert!(pages(&wide) > pages(&upright));
     let box_text = b"/MediaBox [0 0 841.89 595.28]";
     assert!(wide.bytes.windows(box_text.len()).any(|w| w == box_text));
+}
+
+fn pages(printed: &pdf::Printed) -> usize {
+    let page = b"/Type /Page ";
+    let all = printed.bytes.windows(page.len());
+    all.filter(|bytes| bytes == page).count()
 }
 
 #[test]
@@ -1786,7 +2033,7 @@ fn print_areas_and_merged_cells_are_printed_whole() {
         grid: true,
     };
     let printed = pdf::print(&engine, 0, &setup).unwrap();
-    assert!(printed.pages > 2, "{}", printed.pages);
+    assert!(pages(&printed) > 2, "{}", pages(&printed));
     assert_eq!(printed.missing, 2);
 }
 
@@ -1813,15 +2060,16 @@ fn charts_follow_their_cells() {
     book.update_chart(
         id,
         NativeChartChange {
-            by_rows: Some(true),
+            // More columns than rows: every row is a series.
+            range: Some("A1:D3".to_owned()),
             title: Some("Por mês".to_owned()),
             ..NativeChartChange::default()
         },
     )
     .unwrap();
     let data = book.chart_data(id).unwrap();
-    assert_eq!(data.categories, ["Sales", "Cost"]);
-    assert_eq!(data.series.len(), 3);
+    assert_eq!(data.categories, ["Sales", "Cost", "Profit"]);
+    assert_eq!(data.series.len(), 2);
     // Moving and renaming a chart of a file leaves its look alone.
     let mut file = again(&book);
     let chart = file.charts(sheet).unwrap().remove(0);
@@ -1938,7 +2186,7 @@ fn times_of_a_large_sheet() {
         .collect();
     let mut book = timed("make from 100k x 9 rows", || {
         let lines = rows.iter().map(|r| r.iter().map(String::as_str));
-        let engine = rows::from_rows("Data", lines, false).unwrap();
+        let engine = rows::from_rows("Data", lines, Conventions::default()).unwrap();
         Workbook::started(engine, Original::blank().unwrap(), None)
     });
     let sheet = first(&book);
@@ -1980,7 +2228,6 @@ fn times_of_a_large_sheet() {
         cell(&opened, sheet, "J99999").input,
         cell(&book, sheet, "J99999").input
     );
-    timed("save as CSV", || rows::to_csv(&book.engine, 0, b','));
     let setup = pdf::Setup {
         landscape: false,
         fit_width: true,
@@ -1988,9 +2235,5 @@ fn times_of_a_large_sheet() {
         grid: false,
     };
     let printed = timed("print", || pdf::print(&book.engine, 0, &setup).unwrap());
-    println!(
-        "pdf: {} pages, {} KB",
-        printed.pages,
-        printed.bytes.len() / 1024
-    );
+    println!("pdf: {} KB", printed.bytes.len() / 1024);
 }

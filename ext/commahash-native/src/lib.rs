@@ -40,9 +40,9 @@ pub use workbook::{
     NativeCellInput, NativeCellKind, NativeCellLook, NativeCellMatch, NativeCellRange,
     NativeCellVerticalAlign, NativeChart, NativeChartChange, NativeChartData, NativeChartKind,
     NativeChartSeries, NativeDefinedName, NativeFindOptions, NativeFindResult,
-    NativeFormulaFunction, NativeFormulaReference, NativePasteMode, NativePrintOptions,
-    NativePrintResult, NativeRangeSummary, NativeReplaceResult, NativeSheetRange,
-    NativeSheetWindow, NativeSizeSpan, NativeSizes, NativeWorkbookSheet, Workbook,
+    NativeFormulaFunction, NativeFormulaReference, NativePasteMode, NativePrintResult,
+    NativeRangeSummary, NativeReplaceResult, NativeSheetRange, NativeSheetWindow, NativeSizeSpan,
+    NativeSizes, NativeWorkbookSheet, Workbook,
 };
 
 /// Native module entrypoint exported to CommaHash TSX as `commahash-native`.

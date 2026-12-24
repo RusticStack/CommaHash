@@ -1,7 +1,59 @@
 //! What a person types into a cell: numbers, money, percentages, dates, times, true and false.
 
+use std::sync::OnceLock;
+
 use ironcalc_base::expressions::token::Error;
 use ironcalc_base::formatter::dates::date_to_serial_number;
+
+/// How the system of the user writes dates and numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Conventions {
+    /// Whether `1/2/2026` is the first of February.
+    pub(super) day_first: bool,
+    /// Whether `1,234` is a bit more than one.
+    pub(super) decimal_comma: bool,
+}
+
+impl Conventions {
+    /// Those of the system, as they are when the first workbook opens.
+    pub(super) fn of_system() -> Self {
+        static SYSTEM: OnceLock<Conventions> = OnceLock::new();
+        *SYSTEM.get_or_init(|| {
+            system_formats().map_or_else(Self::default, |(date, decimal)| Self::of(&date, &decimal))
+        })
+    }
+
+    /// Those of a date format, like `dd/MM/yyyy` or `%d/%m/%Y`, and a decimal sign.
+    fn of(date: &str, decimal: &str) -> Self {
+        let date = date.to_lowercase();
+        let day = date.find(['d', 'e']);
+        Self {
+            day_first: day.is_some_and(|day| date.find('m').is_some_and(|month| day < month)),
+            decimal_comma: decimal == ",",
+        }
+    }
+}
+
+/// The short date format and the decimal sign of the system.
+#[cfg(windows)]
+fn system_formats() -> Option<(String, String)> {
+    let user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let formats = user.open_subkey(r"Control Panel\International").ok()?;
+    Some((
+        formats.get_value("sShortDate").ok()?,
+        formats.get_value("sDecimal").ok()?,
+    ))
+}
+
+/// The short date format and the decimal sign of the system, from `LC_TIME`, `LC_NUMERIC` or `LANG`.
+#[cfg(not(windows))]
+fn system_formats() -> Option<(String, String)> {
+    let mut locale = std::process::Command::new("locale");
+    let told = locale.args(["d_fmt", "decimal_point"]).output().ok()?;
+    let told = String::from_utf8_lossy(&told.stdout);
+    let mut lines = told.lines().map(str::to_owned);
+    Some((lines.next()?, lines.next()?))
+}
 
 /// What typed text means.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,18 +93,18 @@ fn number(value: f64, format: Option<&str>, kind: NumberKind) -> Typed {
     }
 }
 
-/// Reads what was typed. `day_first` decides what `1/2/2026` is.
-pub(super) fn read(typed: &str, day_first: bool) -> Typed {
+/// Reads what was typed.
+pub(super) fn read(typed: &str, conventions: Conventions) -> Typed {
     if let Some(text) = typed.strip_prefix('\'') {
         return Typed::Text {
             text: text.to_owned(),
-            quoted: !matches!(read_plain(text, day_first), Typed::Text { .. }),
+            quoted: !matches!(read_plain(text, conventions), Typed::Text { .. }),
         };
     }
-    read_plain(typed, day_first)
+    read_plain(typed, conventions)
 }
 
-fn read_plain(typed: &str, day_first: bool) -> Typed {
+fn read_plain(typed: &str, conventions: Conventions) -> Typed {
     if typed.is_empty() {
         return Typed::Empty;
     }
@@ -64,10 +116,10 @@ fn read_plain(typed: &str, day_first: bool) -> Typed {
     }
     // No number or date is this long.
     if text.len() <= 64 && !text.is_empty() {
-        if let Some(number) = read_number(text) {
+        if let Some(number) = read_number(text, conventions.decimal_comma) {
             return number;
         }
-        if let Some(moment) = read_moment(text, day_first) {
+        if let Some(moment) = read_moment(text, conventions.day_first) {
             return moment;
         }
         if text.eq_ignore_ascii_case("true") {
@@ -116,7 +168,7 @@ struct Digits {
     grouped: bool,
 }
 
-fn read_digits(text: &str) -> Option<Digits> {
+fn read_digits(text: &str, decimal_comma: bool) -> Option<Digits> {
     let is_space = |c: char| matches!(c, '\u{A0}' | '\u{202F}');
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(at) => (&text[..at], &text[at + 1..]),
@@ -137,11 +189,12 @@ fn read_digits(text: &str) -> Option<Digits> {
     let dots = mantissa.matches('.').count();
     let last_comma = mantissa.rfind(',');
     let last_dot = mantissa.rfind('.');
-    // Which sign is the decimal one: the last if there are both, otherwise a dot, or a comma that
-    // cannot separate thousands.
+    // Which sign is the decimal one: the last if there are both, otherwise a dot, or a comma if the
+    // system writes it so or it cannot separate thousands.
+    let thousands = |comma: usize| mantissa.len() - comma == 4 && !mantissa.starts_with("0,");
     let decimal = match (last_comma, last_dot) {
         (Some(comma), Some(dot)) if comma > dot => ',',
-        (Some(comma), None) if commas == 1 && mantissa.len() - comma != 4 => ',',
+        (Some(comma), None) if commas == 1 && (decimal_comma || !thousands(comma)) => ',',
         (Some(_), None) if mantissa.starts_with(',') => return None,
         _ => '.',
     };
@@ -185,13 +238,14 @@ fn read_digits(text: &str) -> Option<Digits> {
 /// The signs of money, and how amounts in it are shown before and after the number.
 const MONEY: [(&str, &str, &str); 5] = [
     ("€", "€#,##0", "#,##0{} €"),
+    // Before the sign it ends with.
+    ("R$", "\"R$\" #,##0", "#,##0{} \"R$\""),
     ("$", "$#,##0", "#,##0{} $"),
     ("£", "£#,##0", "#,##0{} £"),
     ("¥", "¥#,##0", "#,##0{} ¥"),
-    ("R$", "\"R$\" #,##0", "#,##0{} \"R$\""),
 ];
 
-fn read_number(text: &str) -> Option<Typed> {
+fn read_number(text: &str, decimal_comma: bool) -> Option<Typed> {
     let (text, negative) = match text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
         Some(inner) => (inner.trim(), true),
         None => (text, false),
@@ -231,7 +285,7 @@ fn read_number(text: &str) -> Option<Typed> {
     if let Some(amount) = percent {
         rest = amount.trim_end();
     }
-    let digits = read_digits(rest)?;
+    let digits = read_digits(rest, decimal_comma)?;
     let mut value = if minus { -digits.value } else { digits.value };
     if value == 0.0 {
         value = 0.0;
@@ -421,8 +475,13 @@ fn read_date(text: &str, day_first: bool) -> Option<(i32, &'static str)> {
 mod tests {
     use super::*;
 
+    const PORTUGUESE: Conventions = Conventions {
+        day_first: true,
+        decimal_comma: true,
+    };
+
     fn value(text: &str) -> Option<(f64, Option<String>)> {
-        match read(text, false) {
+        match read(text, Conventions::default()) {
             Typed::Number { value, format, .. } => Some((value, format)),
             _ => None,
         }
@@ -434,6 +493,8 @@ mod tests {
             ("12", 12.0, None),
             ("-1.5", -1.5, None),
             ("12,5", 12.5, None),
+            ("0,125", 0.125, None),
+            ("-0,125", -0.125, None),
             ("1,234", 1234.0, Some("#,##0")),
             ("1,234.50", 1234.5, Some("#,##0.00")),
             ("1.234,56", 1234.56, Some("#,##0.00")),
@@ -444,6 +505,7 @@ mod tests {
             ("$5.50", 5.5, Some("$#,##0.00")),
             ("-$5", -5.0, Some("$#,##0")),
             ("5 €", 5.0, Some("#,##0 €")),
+            ("5 R$", 5.0, Some("#,##0 \"R$\"")),
             ("€1,234.50", 1234.5, Some("€#,##0.00")),
             ("1.234,50 €", 1234.5, Some("#,##0.00 €")),
             ("007", 7.0, None),
@@ -477,8 +539,41 @@ mod tests {
             assert!((value - expected).abs() < 1e-9, "{text}: {value}");
             assert_eq!(shown.as_deref(), Some(format), "{text}");
         }
-        let second = read("1/2/2026", true);
-        assert!(matches!(second, Typed::Number { value, .. } if value == 46_054.0));
+    }
+
+    #[test]
+    fn the_system_decides_what_can_be_read_in_two_ways() {
+        for (date, decimal, day_first, decimal_comma) in [
+            ("dd/MM/yyyy", ",", true, true),
+            ("M/d/yyyy", ".", false, false),
+            ("yyyy-MM-dd", ",", false, true),
+            ("%d/%m/%Y", ",", true, true),
+            ("%-d.%-m.%Y", ",", true, true),
+            ("%m/%d/%Y", ".", false, false),
+        ] {
+            let expected = Conventions {
+                day_first,
+                decimal_comma,
+            };
+            assert_eq!(Conventions::of(date, decimal), expected, "{date}");
+        }
+        let first_of_february = 46_054.0;
+        for (text, expected) in [
+            ("1/2/2026", first_of_february),
+            ("0,125", 0.125),
+            ("1,234", 1.234),
+            ("1.234,5", 1234.5),
+            ("1,234.5", 1234.5),
+            ("1,234,567", 1_234_567.0),
+            // As numbers are shown and edited here.
+            ("1.234", 1.234),
+        ] {
+            let read = read(text, PORTUGUESE);
+            assert!(
+                matches!(read, Typed::Number { value, .. } if value == expected),
+                "{text}: {read:?}"
+            );
+        }
     }
 
     #[test]
@@ -502,7 +597,7 @@ mod tests {
             "-",
             "1-2/2026",
         ] {
-            let read = read(text, false);
+            let read = read(text, Conventions::default());
             let expected = Typed::Text {
                 text: text.to_owned(),
                 quoted: false,
@@ -517,11 +612,12 @@ mod tests {
             text: text.to_owned(),
             quoted,
         };
-        assert_eq!(read("'007", false), text("007", true));
-        assert_eq!(read("'=A1", false), text("=A1", true));
-        assert_eq!(read("'word", false), text("word", false));
-        assert_eq!(read("TRUE", false), Typed::Bool(true));
-        assert_eq!(read("#n/a", false), Typed::Error(Error::NA));
-        assert_eq!(read("= A1 ", false), Typed::Formula("A1".to_owned()));
+        let read = |typed: &str| read(typed, Conventions::default());
+        assert_eq!(read("'007"), text("007", true));
+        assert_eq!(read("'=A1"), text("=A1", true));
+        assert_eq!(read("'word"), text("word", false));
+        assert_eq!(read("TRUE"), Typed::Bool(true));
+        assert_eq!(read("#n/a"), Typed::Error(Error::NA));
+        assert_eq!(read("= A1 "), Typed::Formula("A1".to_owned()));
     }
 }

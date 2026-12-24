@@ -1375,7 +1375,7 @@ pub struct CsvSheet {
 }
 
 impl CsvSheet {
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn data_ref(&self) -> &CsvData {
         &self.data
     }
