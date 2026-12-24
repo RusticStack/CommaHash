@@ -35,6 +35,7 @@ use chart::{Chart, Sizes};
 use clip::Part;
 use engine::{Engine, to_i32, to_usize};
 use heights::Heights;
+use input::Conventions;
 use open::Original;
 use ops::{Query, rect_of};
 pub(crate) use pdf::measure_text as helvetica_width;
@@ -514,7 +515,8 @@ pub(crate) fn text_of_file(path: &str) -> Result<String, String> {
 }
 
 impl Workbook {
-    fn started(engine: Engine, original: Original, path: Option<String>) -> Self {
+    fn started(mut engine: Engine, original: Original, path: Option<String>) -> Self {
+        engine.conventions = Conventions::of_system();
         Self {
             engine,
             original: Arc::new(original),
@@ -791,12 +793,11 @@ impl Workbook {
     pub async fn from_rows_async(
         rows: Vec<Vec<String>>,
         name: Option<String>,
-        day_first: Option<bool>,
     ) -> Result<Self, String> {
         blocking(move || {
             let lines = rows.iter().map(|row| row.iter().map(String::as_str));
             let name = name.unwrap_or_default();
-            let engine = rows::from_rows(&name, lines, day_first.unwrap_or(false))?;
+            let engine = rows::from_rows(&name, lines, Conventions::of_system())?;
             Ok(Self::started(engine, Original::blank()?, None))
         })
         .await
@@ -1204,19 +1205,6 @@ impl Workbook {
         })
     }
 
-    /// Whether `1/2/2026` is the first of February when it is typed. It is the second of January
-    /// otherwise.
-    #[getter]
-    pub fn day_first(&self) -> bool {
-        self.engine.day_first
-    }
-
-    /// Sets how dates are typed.
-    #[setter]
-    pub fn set_day_first(&mut self, day_first: bool) {
-        self.engine.day_first = day_first;
-    }
-
     // --- Rows and columns -------------------------------------------------------------------
 
     /// Puts empty rows in before the row `at`. Formulas, charts and merged cells follow.
@@ -1572,7 +1560,7 @@ impl Workbook {
                                 } else if is_text {
                                     String::new()
                                 } else {
-                                    value::typed_text(&value, format, false, engine.day_first)
+                                    value::typed_text(&value, format, false, engine.conventions)
                                 }
                             };
                             if (is_text || !wanted.is_in(&text)) && !wanted.is_in(&typed()) {

@@ -9,9 +9,15 @@ use super::*;
 const NS: &str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
      xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
 
+/// So that the tests do the same on every system.
+const DAY_FIRST: Conventions = Conventions {
+    day_first: true,
+    decimal_comma: false,
+};
+
 fn blank() -> Workbook {
     let mut book = Workbook::started(Engine::blank().unwrap(), Original::blank().unwrap(), None);
-    book.set_day_first(true);
+    book.engine.conventions = DAY_FIRST;
     book
 }
 
@@ -137,7 +143,7 @@ fn bytes_of(book: &Workbook, macros: bool) -> Vec<u8> {
 fn opened(bytes: &[u8]) -> Result<Workbook, String> {
     let (engine, original) = with_room(|| open::open(bytes))?;
     let mut book = Workbook::started(engine, original, Some("test.xlsx".to_owned()));
-    book.set_day_first(true);
+    book.engine.conventions = DAY_FIRST;
     Ok(book)
 }
 
@@ -305,6 +311,45 @@ fn typed_text_becomes_what_it_means() {
         cell(&book, sheet, "B2").link.as_deref(),
         Some("https://example.com")
     );
+}
+
+#[test]
+fn numbers_and_dates_are_typed_as_the_system_writes_them() {
+    let mut book = blank();
+    let sheet = first(&book);
+    book.engine.conventions.decimal_comma = true;
+    fill(
+        &mut book,
+        sheet,
+        "A1",
+        &[&[
+            "0,125",
+            "1,234",
+            "31/12/2026",
+            "05/03/2026",
+            "=A1*2",
+            "=MONTH(D1)",
+        ]],
+    );
+    let inputs = ["A1", "B1", "C1", "D1"].map(|c| input(&book, c));
+    assert_eq!(inputs, ["0.125", "1.234", "31/12/2026", "05/03/2026"]);
+    assert_eq!(["E1", "F1"].map(|c| text(&book, c)), ["0.25", "3"]);
+    // What the formula bar shows can be entered again and gives the same.
+    let before = state(&book);
+    for (a1, input) in ["A1", "B1", "C1", "D1"].iter().zip(&inputs) {
+        put(&mut book, sheet, a1, input);
+    }
+    assert_eq!(state(&book), before);
+
+    book.engine.conventions = Conventions::default();
+    fill(
+        &mut book,
+        sheet,
+        "A2",
+        &[&["0,125", "1,234", "05/03/2026", "=MONTH(C2)"]],
+    );
+    assert_eq!(["A2", "B2"].map(|c| input(&book, c)), ["0.125", "1234"]);
+    assert_eq!(text(&book, "D2"), "5");
 }
 
 #[test]
@@ -1621,9 +1666,11 @@ fn tables_of_text_become_workbooks() {
         vec!["Código", "Data", "Valor", "Nota"],
         vec!["007", "2026-01-31", "1,234.5", "=1+1"],
         vec!["+351 912 345 678", "", "12%", "4111111111111111"],
+        vec!["030 123 456", "01/02/2026", "3.141592653589793", "08:30"],
+        vec!["", "11/02/2026", "0,125", "14:30"],
     ];
     let lines = rows.iter().map(|r| r.iter().copied());
-    let engine = rows::from_rows("Folha/1", lines, false).unwrap();
+    let engine = rows::from_rows("Folha/1", lines, DAY_FIRST).unwrap();
     let mut book = Workbook::started(engine, Original::blank().unwrap(), None);
     let sheet = first(&book);
     assert_eq!(book.sheets()[0].name, "Folha 1");
@@ -1634,9 +1681,17 @@ fn tables_of_text_become_workbooks() {
     let kinds = ["A2", "B2", "C2", "D2", "C3"].map(|c| cell(&book, sheet, c).kind);
     use NativeCellKind::{Number, Text};
     assert_eq!(kinds, [Text, Number, Number, Text, Number]);
-    put(&mut book, sheet, "C5", "=C2*2");
+    // Dates and times may start with a zero, and a number may have many decimals.
+    let kinds = ["A4", "B4", "C4", "D4", "B5", "C5", "D5"].map(|c| cell(&book, sheet, c).kind);
+    assert_eq!(
+        kinds,
+        [Text, Number, Number, Number, Number, Number, Number]
+    );
+    assert_eq!(text(&book, "B4"), "01/02/2026");
+    assert_eq!(input(&book, "C5"), "0.125");
     // The formula took the format of the cell it names.
-    assert_eq!(text(&book, "C5"), "2,469.00");
+    put(&mut book, sheet, "E2", "=C2*2");
+    assert_eq!(text(&book, "E2"), "2,469.00");
 }
 
 #[test]
@@ -1809,7 +1864,7 @@ fn times_of_a_large_sheet() {
         .collect();
     let mut book = timed("make from 100k x 9 rows", || {
         let lines = rows.iter().map(|r| r.iter().map(String::as_str));
-        let engine = rows::from_rows("Data", lines, false).unwrap();
+        let engine = rows::from_rows("Data", lines, Conventions::default()).unwrap();
         Workbook::started(engine, Original::blank().unwrap(), None)
     });
     let sheet = first(&book);

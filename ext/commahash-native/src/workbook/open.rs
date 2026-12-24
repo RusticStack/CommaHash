@@ -22,7 +22,7 @@ use quick_xml::events::{BytesStart, Event};
 use super::chart::{self, Sizes};
 use super::engine::{Engine, any_node, blank_model, has_mistake, nesting, to_i32, to_usize};
 use super::extras::{Drawing, Extras, Name, Part, SheetExtra};
-use super::input::{self, Typed};
+use super::input::{self, Conventions, Typed};
 use super::package::{Package, Rel};
 use super::refs::{self, Axis, Host, LAST_COL, LAST_ROW, Rect};
 use super::tables::{self, Tables};
@@ -1580,7 +1580,7 @@ impl CellReader<'_> {
             "str" | "inlineStr" => RawValue::Text(unescape_text(text)),
             "b" => RawValue::Bool(matches!(text.trim(), "1" | "true")),
             "e" => RawValue::Error(input::read_error(text.trim()).unwrap_or(Error::VALUE)),
-            "d" => match input::read(text.trim(), false) {
+            "d" => match input::read(text.trim(), Conventions::default()) {
                 Typed::Number { value, .. } => RawValue::Number(value),
                 _ => RawValue::Text(text.to_owned()),
             },

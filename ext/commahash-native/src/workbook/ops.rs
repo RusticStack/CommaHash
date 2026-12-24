@@ -93,7 +93,7 @@ impl Engine {
                 text: text.strip_prefix('\'').unwrap_or(text).to_owned(),
                 quoted: false,
             },
-            text => input::read(text, self.day_first),
+            text => input::read(text, self.conventions),
         };
         self.put_typed(index, (row, col), typed, look, inherited)
     }
@@ -207,7 +207,7 @@ impl Engine {
         };
         let style = self.style(cell.get_style());
         let value = value::value_of(&cell, &self.model.workbook.shared_strings);
-        value::typed_text(&value, &style.num_fmt, style.quote_prefix, self.day_first)
+        value::typed_text(&value, &style.num_fmt, style.quote_prefix, self.conventions)
     }
 
     /// Puts a link on a cell, or takes it away.

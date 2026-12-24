@@ -20,6 +20,7 @@ use ironcalc_base::types::{
 };
 
 use super::extras::{Extras, Spot, shift_pivot, shift_table};
+use super::input::Conventions;
 use super::open::FormulaReader;
 use super::refs::{self, LAST_COL, LAST_ROW, Rect, Stored};
 use super::style::{self, Origins};
@@ -91,8 +92,7 @@ pub(super) struct Engine {
     pub(super) rich: HashSet<i32>,
     /// Tells this workbook from every other one that is open.
     pub(super) number: u64,
-    /// Whether `1/2/2026` is the first of February.
-    pub(super) day_first: bool,
+    pub(super) conventions: Conventions,
     pub(super) revision: u32,
     pub(super) focus: Focus,
     /// Names of tabs that are carried along without being shown, such as chart sheets.
@@ -209,7 +209,7 @@ impl Engine {
             origins: Origins::default(),
             rich: HashSet::new(),
             number: super::clip::workbook_number(),
-            day_first: false,
+            conventions: Conventions::default(),
             revision: 0,
             focus: None,
             reserved: Vec::new(),
