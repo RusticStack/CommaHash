@@ -1,5 +1,5 @@
 import type { NativeChart, NativeChartData, NativeChartKind } from "commahash-native";
-import { computed, keymap, effect, signal, Text, token, untracked, View } from "nsh";
+import { computed, effect, signal, Text, token, untracked, View } from "nsh";
 import { Area, Bar, Dot, Grid, Line, Pie, Plot, PlotAxis } from "nsh/base/plot";
 import { Button, Dialog, Field, IconButton, Menu, MenuItem, MenuSeparator, Submenu, type IconName } from "../../ui";
 import {
@@ -40,25 +40,11 @@ export function SheetCharts(props: { open: OpenSheet; view: SheetView; onFocusCe
     void open.version();
     return open.book.charts(open.sheetId());
   });
-  const selected = signal<number | null>(null);
-  const deselect = () => {
-    selected.set(null);
-    props.onFocusCells();
-  };
   effect(() => {
     // Selecting a cell leaves the chart.
     void open.selection();
     void open.sheetId();
-    selected.set(null);
-  });
-  effect(() => {
-    const id = selected();
-    if (id === null) return;
-    const remove = () => {
-      open.act((book) => book.deleteChart(id));
-      deselect();
-    };
-    return keymap.bind({ delete: remove, backspace: remove, escape: deselect }, { when: "always", forFocus: true, overFocused: true });
+    open.chart.set(null);
   });
 
   return (
@@ -72,9 +58,7 @@ export function SheetCharts(props: { open: OpenSheet; view: SheetView; onFocusCe
             open={open}
             view={props.view}
             chart={chart()}
-            selected={selected() === chart().id}
-            onSelect={() => selected.set(chart().id)}
-            onDeselect={deselect}
+            onFocusCells={props.onFocusCells}
           />
         )}
       </Each>
@@ -86,9 +70,8 @@ function SheetChart(props: {
   open: OpenSheet;
   view: SheetView;
   chart: NativeChart;
-  selected: boolean;
-  onSelect: () => void;
-  onDeselect: () => void;
+  /** The cells have the keys for the selected chart too. */
+  onFocusCells: () => void;
 }) {
   const { open } = untracked(() => ({ open: props.open }));
   /** How far it is being moved or stretched, before it is let go. */
@@ -132,15 +115,27 @@ function SheetChart(props: {
     change({ width: Math.round(width / untracked(zoom)), height: Math.round(height / untracked(zoom)) });
     sizing.set({ x: 0, y: 0 });
   };
+  const closeTitle = () => {
+    titleDraft.set(null);
+    props.onFocusCells();
+  };
+  const saveTitle = () => {
+    change({ title: untracked(titleDraft)?.trim() ?? "" });
+    closeTitle();
+  };
   /** Follows the pointer from where it went down. */
-  const drag = (moved: (x: number, y: number) => void, done: () => void) => {
+  const drag = (moved: (x: number, y: number) => void, dropped: () => void) => {
     let from = { x: 0, y: 0 };
+    const done = () => {
+      dropped();
+      props.onFocusCells();
+    };
     return {
       onStartShouldSetResponder: () => true,
       onResponderTerminationRequest: () => false,
       onResponderGrant: (event: { pageX: number; pageY: number }) => {
         from = { x: event.pageX, y: event.pageY };
-        props.onSelect();
+        open.chart.set(untracked(() => props.chart.id));
         return true;
       },
       onResponderMove: (event: { pageX: number; pageY: number }) => moved(event.pageX - from.x, event.pageY - from.y),
@@ -156,13 +151,14 @@ function SheetChart(props: {
     <View
       testID={`chart-${props.chart.id}`}
       class={`group absolute gap-2 rounded-(--radius-lg) border bg-page p-3 transition-colors duration-100 ${
-        props.selected ? "border-page-primary outline-1 outline-page-primary" : "border-page-border"
+        open.chart() === props.chart.id ? "border-page-primary outline-1 outline-page-primary" : "border-page-border"
       }`}
       style={box()}
       accessibilityLabel={`Chart${props.chart.title ? `, ${props.chart.title}` : ""}`}
     >
       {/* Under the plot, so that the plot has the pointer for its values. */}
       <View
+        testID="chart-handle"
         class="absolute inset-0 cursor-move"
         {...drag((x, y) => moving.set({ x, y }), drop)}
       />
@@ -185,7 +181,7 @@ function SheetChart(props: {
             </Each>
           </Submenu>
           <MenuItem label="Title…" icon="type" onSelect={() => titleDraft.set(props.chart.title)} />
-          <If when={props.chart.kind !== "pie" && props.chart.kind !== "scatter" && props.chart.kind !== "line"}>
+          <If when={props.chart.kind !== "pie" && props.chart.kind !== "scatter"}>
             <MenuItem label="Stack the series" checked={props.chart.stacked} onSelect={() => change({ stacked: !props.chart.stacked })} />
           </If>
           <MenuItem label="First row is a header" checked={props.chart.hasHeader} onSelect={() => change({ hasHeader: !props.chart.hasHeader })} />
@@ -197,7 +193,8 @@ function SheetChart(props: {
             onSelect={() => {
               const { id } = props.chart;
               open.act((book) => book.deleteChart(id));
-              props.onDeselect();
+              open.chart.set(null);
+              props.onFocusCells();
             }}
           />
         </Menu>
@@ -230,20 +227,13 @@ function SheetChart(props: {
       <If when={titleDraft() !== null}>
         <Dialog
           open
-          onOpenChange={(isOpen) => !isOpen && titleDraft.set(null)}
+          onOpenChange={(isOpen) => !isOpen && closeTitle()}
           title="Chart title"
           width="sm"
           footer={
             <>
-              <Button variant="secondary" label="Cancel" onPress={() => titleDraft.set(null)} />
-              <Button
-                variant="primary"
-                label="Save"
-                onPress={() => {
-                  change({ title: titleDraft()?.trim() ?? "" });
-                  titleDraft.set(null);
-                }}
-              />
+              <Button variant="secondary" label="Cancel" onPress={closeTitle} />
+              <Button variant="primary" label="Save" onPress={saveTitle} />
             </>
           }
         >
@@ -251,10 +241,7 @@ function SheetChart(props: {
             label="Title"
             value={titleDraft() ?? ""}
             onChange={titleDraft.set}
-            onSubmit={() => {
-              change({ title: titleDraft()?.trim() ?? "" });
-              titleDraft.set(null);
-            }}
+            onSubmit={saveTitle}
             help="Leave it empty for a chart without a title."
           />
         </Dialog>
@@ -403,7 +390,7 @@ function ChartPlot(props: { chart: NativeChart; data: NativeChartData; width: nu
                   </If>
                   <Line
                     curve="linear"
-                    y={kind() === "area" ? top : seriesKey(index())}
+                    y={kind() === "area" || props.chart.stacked ? top : seriesKey(index())}
                     hoverDotClass={`size-2.5 rounded-(--radius-full) border-2 border-page ${KEY[index()]}`}
                     class={`${STROKE[index()]} stroke-2`}
                   />

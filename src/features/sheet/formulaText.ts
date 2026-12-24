@@ -1,7 +1,7 @@
 import type { NativeFormulaFunction } from "commahash-native";
 import { rangeName, type CellRange } from "./sheetGeometry";
 
-export const isFormula = (text: string): boolean => text.startsWith("=") && text.length > 0;
+export const isFormula = (text: string): boolean => text.startsWith("=");
 
 /** Whether a place in a formula is inside a text of it: `="a|b"`. */
 const isInText = (formula: string, caret: number): boolean => formula.slice(0, caret).split('"').length % 2 === 0;
@@ -56,11 +56,15 @@ export function callAround(text: string, caret: number): { name: string; argumen
 
 /** The next way to fix a reference in place when formulas are copied: A1, $A$1, A$1, $A1. */
 export function nextFixed(reference: string): string {
-  return reference.replace(/(\$?)([a-z]{1,3})(\$?)(\d+)/gi, (_, fixedCol: string, col: string, fixedRow: string, row: string) => {
+  // The name of a sheet can look like a cell: Sheet2!A1.
+  const start = reference.lastIndexOf("!") + 1;
+  const cells = reference.slice(start);
+  const fixed = cells.replace(/(\$?)([a-z]{1,3})(\$?)(\d+)/gi, (_, fixedCol: string, col: string, fixedRow: string, row: string) => {
     if (!fixedCol && !fixedRow) return `$${col}$${row}`;
     if (fixedCol && fixedRow) return `${col}$${row}`;
     return fixedRow ? `$${col}${row}` : `${col}${row}`;
   });
+  return reference.slice(0, start) + fixed;
 }
 
 /** Closes the brackets the user left open, as spreadsheets do. */

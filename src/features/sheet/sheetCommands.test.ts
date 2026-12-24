@@ -1,6 +1,7 @@
+import { computed } from "nsh";
 import { expect, test } from "nsh/test";
 import { OpenSheet } from "./openSheet";
-import { autoSum, hasHeader, regionAround, sortTable, withDecimals } from "./sheetCommands";
+import { autoSum, hasHeader, mergeCells, regionAround, sortTable, withDecimals } from "./sheetCommands";
 import { parseRange, rangeName } from "./sheetGeometry";
 
 async function sheetOf(rows: string[][]): Promise<OpenSheet> {
@@ -56,6 +57,73 @@ test("AutoSum takes the numbers above, and puts sums below selected columns", as
   autoSum(open, "AVERAGE");
   expect(textsOf(open, "A4:B4")).toEqual([["2", "20"]]);
   expect(selected(open)).toBe("A4:B4");
+  open.dispose();
+});
+
+test("AutoSum of a part of a column goes under the filled cells, and over nothing", async () => {
+  const open = await sheetOf([["1"], ["2"], ["3"], ["4"]]);
+  select(open, "A1:A2");
+  autoSum(open);
+  expect(textsOf(open, "A1:A5")).toEqual([["1"], ["2"], ["3"], ["4"], ["3"]]);
+  expect(selected(open)).toBe("A5");
+  // Empty cells below the table have nothing to add up.
+  select(open, "C10:C12");
+  autoSum(open);
+  expect(open.draft()?.text).toBe("=SUM(");
+  open.dispose();
+});
+
+test("a formula typed for all selected cells names other cells in each of them", async () => {
+  const open = await sheetOf([["1", ""], ["2", ""], ["3", ""]]);
+  select(open, "B1:B3");
+  open.edit("cell", "=A1*$A$2");
+  open.commit(true);
+  expect(textsOf(open, "B1:B3")).toEqual([["2"], ["4"], ["6"]]);
+  open.undo();
+  expect(textsOf(open, "B1:B3")).toEqual([[""], [""], [""]]);
+  open.selectRange(parseRange("A1:XFD1048576")!);
+  open.edit("cell", "x");
+  expect(open.commit(true)).toBe(false);
+  open.dispose();
+});
+
+test("one undo takes a merged cell apart", async () => {
+  const open = await sheetOf([["a", "b"]]);
+  select(open, "A1:B1");
+  mergeCells(open);
+  expect(open.merged()).toEqual([parseRange("A1:B1")]);
+  expect(open.activeCell().align).toBe("center");
+  open.undo();
+  expect(open.merged()).toEqual([]);
+  expect(textsOf(open, "A1:B1")).toEqual([["a", "b"]]);
+  open.dispose();
+});
+
+test("scrolling and zooming leave the selection alone, and the view at its cells", async () => {
+  const open = await OpenSheet.blank();
+  let changes = 0;
+  const watched = computed(() => {
+    changes++;
+    return open.selection();
+  });
+  watched();
+  open.scrollTo(0, open.rows().startOf(100));
+  open.zoomBy(1);
+  expect(open.zoom()).toBe(1.1);
+  expect(open.scroll()).toEqual({ x: 0, y: open.rows().startOf(100) });
+  watched();
+  expect(changes).toBe(1);
+  open.dispose();
+});
+
+test("undo on a hidden sheet does not show it", async () => {
+  const open = await sheetOf([["1"]]);
+  const first = open.sheetId();
+  const other = open.change((book) => book.addSheet("Data"))!;
+  open.change((book) => book.setSheetHidden(other, true));
+  open.goTo({ sheet: other, range: parseRange("C3")! });
+  expect(open.sheetId()).toBe(first);
+  expect(selected(open)).toBe("A1");
   open.dispose();
 });
 

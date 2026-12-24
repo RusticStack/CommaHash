@@ -169,7 +169,7 @@ export function SheetToolbar(props: {
         <Toggle pressed={cell().wrap} onChange={() => toggle("alignment.wrapText")} icon="wrapText" accessibilityLabel="Wrap text" tooltip="Wrap text" />
         <Toggle
           pressed={isMerged()}
-          onChange={() => run(() => void mergeCells(open))}
+          onChange={() => run(() => mergeCells(open))}
           icon="mergeCells"
           accessibilityLabel="Merge cells"
           tooltip={isMerged() ? "Split merged cells" : "Merge and center"}

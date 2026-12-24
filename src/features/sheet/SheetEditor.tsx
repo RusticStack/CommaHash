@@ -8,11 +8,11 @@ import { InsertLinkDialog } from "../editor/ImageDialogs";
 import { chartNumber } from "./chartRows";
 import { createFormulaAssist } from "./formulaAssist";
 import { FormulaBar, FormulaHints } from "./FormulaBar";
-import type { OpenSheet } from "./openSheet";
+import { ZOOM_MAX, ZOOM_MIN, type OpenSheet } from "./openSheet";
 import { SheetCharts } from "./SheetCharts";
 import { cellMenu, hasHeader, tableRange } from "./sheetCommands";
 import { parseRange, rangeName } from "./sheetGeometry";
-import { SheetGrid, ZOOM_MAX, ZOOM_MIN } from "./SheetGrid";
+import { SheetGrid } from "./SheetGrid";
 import { SheetTabs } from "./SheetTabs";
 import { SheetToolbar } from "./SheetToolbar";
 
@@ -172,8 +172,6 @@ export function SheetEditor(props: {
     return all.count > 1 ? all : null;
   });
   const notes = open.notes();
-  const stepZoom = (direction: 1 | -1) =>
-    open.zoom.update((zoom) => Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom + direction * 0.1)) * 10) / 10);
 
   return (
     <View testID="sheet-editor" class="min-h-0 flex-1 bg-background" onLayout={({ bounds }) => gridWidth.set(bounds.size.width)}>
@@ -271,9 +269,9 @@ export function SheetEditor(props: {
           )}
         </If>
         <View class="flex-row items-center">
-          <IconButton icon="zoomOut" size="xs" accessibilityLabel="Zoom out" tooltip="Zoom out" disabled={open.zoom() <= ZOOM_MIN} onPress={() => stepZoom(-1)} />
+          <IconButton icon="zoomOut" size="xs" accessibilityLabel="Zoom out" tooltip="Zoom out" disabled={open.zoom() <= ZOOM_MIN} onPress={() => open.zoomBy(-1)} />
           <Text class="w-10 text-center text-xs tabular-nums text-muted-foreground">{Math.round(open.zoom() * 100)}%</Text>
-          <IconButton icon="zoomIn" size="xs" accessibilityLabel="Zoom in" tooltip="Zoom in" disabled={open.zoom() >= ZOOM_MAX} onPress={() => stepZoom(1)} />
+          <IconButton icon="zoomIn" size="xs" accessibilityLabel="Zoom in" tooltip="Zoom in" disabled={open.zoom() >= ZOOM_MAX} onPress={() => open.zoomBy(1)} />
         </View>
       </View>
       <If when={isLinking()}>

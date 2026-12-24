@@ -51,6 +51,8 @@ test("F4 goes through the ways to fix a reference", () => {
   for (let i = 0; i < 4; i++) steps.push(nextFixed(steps[i]));
   expect(steps).toEqual(["A1", "$A$1", "A$1", "$A1", "A1"]);
   expect(nextFixed("B2:C4")).toBe("$B$2:$C$4");
+  expect(nextFixed("Sheet2!A1")).toBe("Sheet2!$A$1");
+  expect(nextFixed("'Q1 A2'!A1:B2")).toBe("'Q1 A2'!$A$1:$B$2");
 });
 
 test("brackets left open are closed", () => {

@@ -123,6 +123,18 @@ test("the toolbar formats, sums, sorts and merges the selected cells", async () 
   book.dispose();
 });
 
+test("an empty cell can be copied over another one", async () => {
+  const { dir, file } = await makeBook("sheet-paste", [["a", ""], ["b", ""]]);
+  const app = await openBook(dir);
+  await goTo(app, "B1");
+  await app.keyboard.press("mod+c");
+  await app.wait(100);
+  await goTo(app, "A1");
+  await app.keyboard.press("mod+v");
+  await app.wait(100);
+  await saves(app, file, 2, 2, "|\nb|");
+});
+
 test("sheets are added, renamed and deleted by their tabs", async () => {
   const { dir, file } = await makeBook("sheet-tabs", [["one"]]);
   const app = await openBook(dir);
@@ -167,9 +179,35 @@ test("a chart is made of the cells around the selected one, changed and deleted"
   expect(`${chart.kind} ${chart.title}`).toBe("line Sales");
   book.dispose();
 
+  // Keys typed in a field are not for the selected chart.
+  await app.touch([{ id: 1, actions: [{ type: "down", target: "id:chart-handle", position: { x: 20, y: 6 } }, { type: "up" }] }]);
+  await app.press("label:Chart options");
+  await app.press("text:Title…");
+  await app.waitFor("label:Title", SLOW);
+  await app.type("label:Title", "s");
+  await app.keyboard.press("backspace");
+  await app.press("text:Save");
+  await app.waitFor("label:Chart, Sales", SLOW);
+  await app.keyboard.press("delete");
+  await app.waitUntil(() => app.count("label:Chart options") === 0, SLOW);
+  await app.keyboard.press("mod+z");
+  await app.waitFor("label:Chart, Sales", SLOW);
+
   await app.press("label:Chart options");
   await app.press("text:Delete chart");
   await app.waitUntil(() => app.count("label:Chart options") === 0, SLOW);
+});
+
+test("the wheel scrolls the cells away from the selected one", async () => {
+  const { dir } = await makeBook("sheet-scroll", [["one"]]);
+  const app = await openBook(dir);
+  await goTo(app, "B9");
+  const before = app.layout(FIELD)!;
+  await app.wheel("id:sheet-cells", { y: 600 });
+  // The field waits at the edge of the view while its cell is out of sight.
+  expect(app.layout(FIELD)!.y).toBe(before.y - 160);
+  await app.wheel("id:sheet-cells", { y: -540 });
+  expect(app.layout(FIELD)!.y).toBe(before.y - 60);
 });
 
 test("find goes through the cells and replaces in them", async () => {
