@@ -7,7 +7,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 
@@ -101,7 +101,7 @@ fn folder() -> PathBuf {
     std::env::temp_dir().join("commahash-media")
 }
 
-/// Removes pictures of documents opened long ago.
+/// Removes pictures that were last used long ago.
 fn tidy() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -127,9 +127,14 @@ fn show(bytes: &[u8]) -> Option<String> {
     }
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
+    tidy();
     let path = folder().join(format!("{:016x}.{}", hasher.finish(), kind.extension()));
     let is_there = fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64);
-    if !is_there {
+    if is_there {
+        // It is in use again, so it must not count as old.
+        let file = fs::File::options().write(true).open(&path);
+        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+    } else {
         fs::create_dir_all(folder()).ok()?;
         fs::write(&path, bytes).ok()?;
     }
@@ -146,7 +151,6 @@ pub(super) fn show_all(package: &Package, relations: &[Relation]) -> HashMap<Str
         if out.contains_key(&relation.target) {
             continue;
         }
-        tidy();
         // A picture that cannot be read is shown as a box instead.
         if let Ok(Some(bytes)) = package.read(&relation.target)
             && let Some(src) = show(&bytes)

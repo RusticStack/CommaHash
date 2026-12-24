@@ -64,6 +64,29 @@ fn a_chosen_picture_is_ready_for_the_editor() {
     assert!(media::from_bytes(b"%PDF-1.7").unwrap_err().contains("PNG"));
 }
 
+#[test]
+fn a_picture_used_again_does_not_count_as_old() {
+    let noise = image::RgbImage::from_fn(200, 200, |x, y| {
+        let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+        image::Rgb([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    noise
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("a picture");
+    let path = media::from_bytes(png.get_ref()).expect("a picture").src;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(24 * 10);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(old))
+        .expect("an older file");
+
+    assert_eq!(media::from_bytes(png.get_ref()).unwrap().src, path);
+    let time = std::fs::metadata(&path).and_then(|meta| meta.modified());
+    assert!(time.expect("a time") > old + std::time::Duration::from_hours(24));
+}
+
 fn item(num: i32, level: i32, text: &str) -> String {
     format!(
         "<w:p><w:pPr><w:pStyle w:val=\"PargrafodaLista\"/><w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{num}\"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"
