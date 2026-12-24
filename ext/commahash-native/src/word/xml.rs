@@ -314,8 +314,8 @@ fn split_name(name: &str) -> (&str, &str) {
     name.split_once(':').unwrap_or(("", name))
 }
 
-/// The name in a start tag.
-fn tag_name(tag: &str) -> &str {
+/// The name in a start tag, with its prefix.
+pub(super) fn tag_name(tag: &str) -> &str {
     let name = tag.trim_start_matches('<');
     let end = name
         .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')

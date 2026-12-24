@@ -607,14 +607,6 @@ fn blocks_from(node: &Value) -> Vec<Block> {
                     .collect(),
             ),
             "horizontalRule" => Block::Rule,
-            // A picture on its own, from an editor that keeps them as blocks.
-            "image" => Block::Para(Para {
-                inlines: vec![Inline {
-                    piece: Piece::Image(Box::new(image_from(attrs))),
-                    marks: Marks::default(),
-                }],
-                ..Para::default()
-            }),
             // An unknown wrapper: what is in it still counts.
             _ => {
                 out.extend(blocks_from(child));

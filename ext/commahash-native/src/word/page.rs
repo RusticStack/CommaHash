@@ -647,12 +647,7 @@ impl Saver<'_> {
             } else {
                 ("ftr", "footer")
             };
-            let folder = doc
-                .main
-                .name
-                .rsplit_once('/')
-                .map(|(folder, _)| format!("{folder}/"))
-                .unwrap_or_default();
+            let folder = self.folder();
             let name = (1..)
                 .map(|n| format!("{kind}{n}.xml"))
                 .find(|name| !doc.package.has(&format!("{folder}{name}")))

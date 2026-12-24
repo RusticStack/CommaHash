@@ -18,7 +18,9 @@ use super::read::{
     Container, Document, Object, SourceCell, SourcePara, SourceRow, SourceTable, What, objects_in,
 };
 use super::styles::{CellStyle, Counters, Line, Look, Numbering, ParaProps, RunProps};
-use super::xml::{El, Ns, Props, Scope, attr_text, check, parse_one, parse_part, push_text};
+use super::xml::{
+    El, Ns, Props, Scope, attr_text, check, parse_one, parse_part, push_text, tag_name,
+};
 
 /// The order Word wants a paragraph's settings in.
 const PARA_ORDER: &[&str] = &[
@@ -276,15 +278,6 @@ pub(super) fn splice(source: &str, mut changes: Vec<(Range<usize>, String)>) -> 
     }
     out.push_str(&source[at..]);
     out
-}
-
-/// The name in a start tag, with its prefix.
-fn tag_name(tag: &str) -> &str {
-    let name = tag.trim_start_matches('<');
-    let end = name
-        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-        .unwrap_or(name.len());
-    &name[..end]
 }
 
 /// A start tag that is not closed at once.
@@ -753,7 +746,7 @@ impl<'a> Saver<'a> {
     }
 
     /// The folder of the main part, with its slash.
-    fn folder(&self) -> String {
+    pub(super) fn folder(&self) -> String {
         self.doc
             .main
             .name
@@ -1882,7 +1875,6 @@ impl<'a> Saver<'a> {
 
         // Which block of the file each stands for.
         let mut at_of: Vec<Option<(usize, bool)>> = Vec::with_capacity(leaves.len());
-        let mut last_break = 0;
         for Placed { leaf, .. } in &leaves {
             let found = match leaf {
                 Leaf::Para(para) => doc.source(para.src).map(|at| (at, self.owns(at, *para))),
@@ -1894,24 +1886,10 @@ impl<'a> Saver<'a> {
                     .get(&opaque.id)
                     .and_then(|object| object.source)
                     .map(|at| (at, self.owns(at, *opaque))),
-                Leaf::PageBreak(src) => {
-                    // An editor that does not carry their numbers still has them in order.
-                    let next = known.sources.iter().copied().find(|at| {
-                        *at >= last_break
-                            && matches!(doc.sources[*at].what, What::PageBreak)
-                            && !self.used.contains(at)
-                    });
-                    let at = doc
-                        .source(*src)
-                        .filter(|at| !self.used.contains(at))
-                        .or(next);
-                    at.inspect(|at| {
-                        self.used.insert(*at);
-                        self.owners.insert(*at, 0);
-                        last_break = *at;
-                    })
-                    .map(|at| (at, true))
-                }
+                Leaf::PageBreak(src) => doc
+                    .source(*src)
+                    .filter(|at| self.used.insert(*at))
+                    .map(|at| (at, true)),
                 Leaf::Rule => None,
             };
             at_of.push(found.filter(|(at, _)| !matches!(doc.sources[*at].what, What::Filler)));
@@ -2194,7 +2172,6 @@ impl<'a> Saver<'a> {
             }
         };
 
-        // Cells that go on downwards from the rows above, by column.
         for (r, row) in table.rows.iter().enumerate() {
             if let Some(to) = anchor[r] {
                 gaps(&mut out, &mut next_gap, to);
