@@ -3272,7 +3272,6 @@ mod tests {
         let sheet = CsvSheet::new(
             "Name,Amount\n\"A & B\",1200\n\"C < D\",-45.5\n".to_owned(),
             None,
-            None,
         );
         let xml = render_csv_docx_document_xml(sheet.data_ref(), "Metrics", 25.0, true, true);
         assert!(xml.contains("<w:tbl>"));
@@ -3308,7 +3307,7 @@ mod tests {
         for i in 0..2_500usize {
             raw.push_str(&format!("{i},Europe,${}.00\n", i * 10 + 100));
         }
-        let sheet = CsvSheet::new(raw, None, None);
+        let sheet = CsvSheet::new(raw, None);
         let pdf = build_csv_pdf_bytes(sheet.data_ref(), "Large.csv", 25.0, true, true);
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));

@@ -169,6 +169,10 @@ impl Engine {
                 at += 1;
             }
         }
+        // Pasting takes a last line break for the end of the row above it.
+        if text.ends_with('\n') {
+            text.push('\n');
+        }
         let merged = sheet.merged_cells.iter().map(rect_of);
         let merged = merged.filter(|m| rect.encloses(m)).map(|m| Rect {
             r1: m.r1 - rect.r1,

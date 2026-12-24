@@ -53,7 +53,7 @@ const INITIAL_WINDOW_END = 96;
 
 /**
  * High-performance virtualized CSV / TSV Data Table.
- * - Shares cached CsvDocument with StatusBar & A4Preview (zero double parsing).
+ * - Shares the tab's CsvSheet with StatusBar & A4Preview (zero double parsing).
  * - Mutates rows/cells directly in memory (zero full-file serialize/re-parse per edit).
  * - Bridges only a ~260-row sliding window of raw string[] arrays to DataTable for large CSVs.
  */

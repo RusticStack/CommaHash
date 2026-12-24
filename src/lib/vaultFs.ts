@@ -49,9 +49,9 @@ export async function scanVaultDirectory(rootPath: string): Promise<VaultScanRes
   for (let i = 0; i < flatNodes.length; i++) {
     const n = flatNodes[i];
     const node: VaultNode = n.isDirectory
-      ? { id: n.id, name: n.name, path: n.path, isDirectory: true, children: [] }
+      ? { id: n.path, name: n.name, path: n.path, isDirectory: true, children: [] }
       : {
-          id: n.id,
+          id: n.path,
           name: n.name,
           path: n.path,
           isDirectory: false,
@@ -84,7 +84,7 @@ export async function scanVaultDirectory(rootPath: string): Promise<VaultScanRes
     assetIndex.set(a.relativePath.toLowerCase(), a.path);
   }
 
-  const signature = [flatNodes.map((n) => n.id), native.assets.map((a) => a.path)]
+  const signature = [flatNodes.map((n) => n.path), native.assets.map((a) => a.path)]
     .map((paths) => paths.join("\n"))
     .join("\n\n");
   return { rootPath: native.rootPath, nodes: roots, noteIndex, assetIndex, allFiles, signature };

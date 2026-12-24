@@ -174,7 +174,8 @@ pub(crate) fn write_text_file(
 
 /// Writes a file through `write`, creating its folder. The new content is written beside the file and then
 /// takes its place, so a crash or a full disk never leaves half a document. Where that is not possible
-/// (a folder that takes no new files, a file another app holds open) the file is written in place.
+/// (a folder that takes no new files, a file another app holds open) the file is written in place; if that
+/// fails halfway, the copy beside it stays.
 pub(crate) fn write_file(
     file_path: &str,
     write: impl Fn(&mut BufWriter<File>) -> io::Result<()>,
@@ -206,18 +207,31 @@ pub(crate) fn write_file(
         w.get_ref().sync_all()
     };
     let temporary = temporary_beside(&target);
-    let replaced = File::create_new(&temporary).and_then(|file| {
-        fill(file)?;
+    let file = match File::create_new(&temporary) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
+            return Err(fail(e));
+        }
+        Err(_) => return File::create(&target).and_then(fill).map_err(fail),
+    };
+    let remove_copy = |e: io::Error| {
+        let _ = fs::remove_file(&temporary);
+        fail(e)
+    };
+    fill(file).map_err(remove_copy)?;
+    let replace = || {
         if let Some(meta) = &existing {
             fs::set_permissions(&temporary, meta.permissions())?;
         }
         fs::rename(&temporary, &target)
-    });
-    if replaced.is_ok() {
+    };
+    if replace().is_ok() {
         return Ok(());
     }
+    let file = File::create(&target).map_err(remove_copy)?;
+    fill(file).map_err(|e| format!("{}. Your text is in `{}`", fail(e), temporary.display()))?;
     let _ = fs::remove_file(&temporary);
-    File::create(&target).and_then(fill).map_err(fail)
+    Ok(())
 }
 
 fn temporary_beside(target: &Path) -> PathBuf {
@@ -321,6 +335,54 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&file, permissions).unwrap();
+
+        // A disk that is full before all of the text is on it.
+        let path = file.to_string_lossy();
+        let saved = write_file(&path, |w| {
+            w.write_all(b"aft")?;
+            Err(io::ErrorKind::StorageFull.into())
+        });
+        assert!(saved.is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows does not replace a file that another app holds open.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_file_in_use_is_written_in_place() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const READ_AND_WRITE: u32 = 3;
+
+        let dir = scratch_dir("in-use");
+        let file = dir.join("note.md");
+        fs::write(&file, "before").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(READ_AND_WRITE)
+            .open(&file)
+            .unwrap();
+        let path = file.to_string_lossy();
+        write_file(&path, |w| w.write_all(b"after")).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "after");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // The text is not lost when the disk fills up during that.
+        let writes = std::cell::Cell::new(0);
+        let failed = write_file(&path, |w| {
+            writes.set(writes.get() + 1);
+            if writes.get() > 1 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            w.write_all(b"newest")
+        });
+        assert!(failed.unwrap_err().contains(".tmp"));
+        let copies = fs::read_dir(&dir).unwrap().flatten();
+        let mut texts: Vec<_> = copies.map(|copy| fs::read_to_string(copy.path()).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["", "newest"]);
+        drop(held);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

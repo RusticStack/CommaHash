@@ -1,5 +1,4 @@
-import { ExportNative } from "commahash-native";
-import { CsvSheet } from "../../lib/csv";
+import { CsvSheet, ExportNative } from "commahash-native";
 import { vaultAssetsToPairs, type ExportOptions } from "./docxExporter";
 
 /**
@@ -9,7 +8,7 @@ import { vaultAssetsToPairs, type ExportOptions } from "./docxExporter";
  */
 export async function generatePdfBytes(options: ExportOptions): Promise<Uint8Array> {
   if (options.kind === "csv") {
-    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, options.docPath);
     try {
       const sheet = options.csvSheet ?? ownedSheet!;
       return sheet.exportPdfBytes(
@@ -43,7 +42,7 @@ export async function generatePdfBytes(options: ExportOptions): Promise<Uint8Arr
  */
 export async function exportPdfToFile(options: ExportOptions, outPath: string): Promise<number> {
   if (options.kind === "csv") {
-    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, options.docPath);
     try {
       const sheet = options.csvSheet ?? ownedSheet!;
       return await sheet.exportPdfToFileAsync(
