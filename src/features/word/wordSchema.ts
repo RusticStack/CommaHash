@@ -56,13 +56,13 @@ const WordAttributes = defineExtension({
 });
 
 /** A page break the user or the file put between two paragraphs. */
-const PageBreak = defineExtension({
+export const PageBreak = defineExtension({
   name: "pageBreak",
   node: { group: "block", atom: true, attrs: { src: { default: null } } },
 });
 
 /** What the file has and the editor cannot edit (a text box, an equation, a field). It moves and goes as one piece. */
-const opaque = (name: string, isInline: boolean) =>
+const kept = (name: string, isInline: boolean) =>
   defineExtension({
     name,
     node: {
@@ -72,11 +72,13 @@ const opaque = (name: string, isInline: boolean) =>
       attrs: { id: { default: "" }, label: { default: "" }, text: { default: "" } },
     },
   });
+export const KeptBlock = kept("docxBlock", false);
+export const KeptInline = kept("docxInline", true);
 
 /** The extensions a Word document is edited with. `views` draws the nodes that are not text. */
-export function wordExtensions(views: RichExtension[] = []): RichExtension[] {
+function wordExtensions(views: RichExtension[] = []): RichExtension[] {
   const replaced = new Set(views.map((view) => view.name));
-  const own = [PageBreak, opaque("docxBlock", false), opaque("docxInline", true)];
+  const own = [PageBreak, KeptBlock, KeptInline];
   return [
     StarterKit.configure({
       heading: { levels: [1, 2, 3, 4, 5, 6] },
