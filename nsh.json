@@ -5,6 +5,10 @@
   "build": 10,
   "theme": "theme.json",
   "singleInstance": true,
+  "updater": {
+    "github": "RusticStack/CommaHash",
+    "publicKey": "b0khjeN2y0yS8l6qnU9Y8HVVCMGsatfQZ1FIWTeomSY="
+  },
   "dependencies": {
     "commahash-native": {
       "path": "ext/commahash-native"

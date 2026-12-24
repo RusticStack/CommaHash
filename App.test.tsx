@@ -96,11 +96,8 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   // Open Command Palette via keyboard shortcut (no permanent search bar in title bar)
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette-dialog");
-  await app.type("id:command-palette-dialog", "Gallery");
-  await app.waitFor("Open UI Component Gallery");
-  await app.press("Open UI Component Gallery");
-  await app.waitFor("CommaHash UI Component Gallery");
-  await app.press("Close gallery");
+  await app.type("id:command-palette-dialog", "theme light");
+  await app.press("Theme: Light");
   await app.waitFor("id:mode-reading");
 
   // Open Theme menu and switch to Dark then Light

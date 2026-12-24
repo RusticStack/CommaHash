@@ -251,7 +251,6 @@ const _exportDialogOpen = signal(false);
 const _exportDefaultFormat = signal<"pdf" | "docx">("pdf");
 const _defaultAppsDialogOpen = signal(false);
 const _settingsDialogOpen = signal(false);
-const _galleryOpen = signal(false);
 const _sidebarView = signal<SidebarView>("files");
 const _sidePanel = signal<SidePanel | null>(null);
 const _fileDragOver = signal(false);
@@ -705,7 +704,6 @@ export const exportDialogOpen = () => _exportDialogOpen();
 export const exportDefaultFormat = () => _exportDefaultFormat();
 export const defaultAppsDialogOpen = () => _defaultAppsDialogOpen();
 export const settingsDialogOpen = () => _settingsDialogOpen();
-export const galleryOpen = () => _galleryOpen();
 export const sidebarView = () => _sidebarView();
 export const sidePanel = () => _sidePanel();
 /** Whether something covers the documents and has the keyboard. */
@@ -716,8 +714,7 @@ export const dialogOpen = () =>
   _renameTargetPath() !== null ||
   _exportDialogOpen() ||
   _defaultAppsDialogOpen() ||
-  _settingsDialogOpen() ||
-  _galleryOpen();
+  _settingsDialogOpen();
 export const fileDragOver = () => _fileDragOver();
 
 /* ── Persistence Helpers ── */
@@ -1301,7 +1298,6 @@ function activateTab(rt: TabRuntime): void {
     }
     _activeTabId.set(rt.id);
     _selectedTreeId.set(treeIdOf(rt.path()));
-    _galleryOpen.set(false);
     _workspaceReady.set(true);
   });
   sessionChanged();
@@ -2520,9 +2516,6 @@ export function setSidebarView(view: SidebarView): void {
 export function toggleSidePanel(panel: SidePanel): void {
   animateLayoutChange();
   _sidePanel.update((shown) => (shown === panel ? null : panel));
-}
-export function setGalleryOpen(open: boolean): void {
-  _galleryOpen.set(open);
 }
 export function setFileDragOver(over: boolean): void {
   _fileDragOver.set(over);

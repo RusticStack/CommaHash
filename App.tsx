@@ -12,6 +12,7 @@ import { TitleBarHeader, useApplicationMenu } from "./src/features/shell/TitleBa
 import { NewFileDialog, OpenFolderDialog, RenameFileDialog } from "./src/features/vault/VaultDialogs";
 import { VaultSidebar } from "./src/features/vault/VaultSidebar";
 import { isSupportedDocument } from "./src/lib/files";
+import { watchForUpdates } from "./src/updates";
 import {
   activeTabId,
   closeSplit,
@@ -20,7 +21,6 @@ import {
   defaultAppsDialogOpen,
   exportDialogOpen,
   fileDragOver,
-  galleryOpen,
   handleDroppedUris,
   initializeWorkspace,
   isSplit,
@@ -35,7 +35,6 @@ import {
   renameTargetPath,
   saveActiveTab,
   setFileDragOver,
-  setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setSettingsDialogOpen,
@@ -60,13 +59,13 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
   ToastViewport,
-  UiGallery,
 } from "./src/ui";
 
 const SIDE_PANEL_WIDTH = 260;
 
 function CommaHashShell() {
   useApplicationMenu();
+  watchForUpdates();
 
   // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it.
   const bindShortcut = (keys: string, run: () => void) => keymap.bind(keys, run, { overFocused: true });
@@ -118,11 +117,7 @@ function CommaHashShell() {
       {/* Single integrated title bar with tabs + minimal controls */}
       <TitleBarHeader />
 
-      {/* Keep workspace mounted via display:none while Gallery is open so closing Gallery never remounts editors */}
-      <View
-        style={{ display: galleryOpen() ? "none" : "flex" }}
-        class="flex-1 min-h-0 flex-col"
-      >
+      <View class="flex-1 min-h-0">
         <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
           <ResizablePanel
             size={sidebarWidth()}
@@ -161,14 +156,6 @@ function CommaHashShell() {
           </ResizablePanel>
         </ResizablePanelGroup>
       </View>
-
-      <If when={galleryOpen()}>
-        <View class="flex-1 min-h-0 px-2 pb-1">
-          <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background">
-            <UiGallery onClose={() => setGalleryOpen(false)} />
-          </View>
-        </View>
-      </If>
 
       <StatusBar />
 

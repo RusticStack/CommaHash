@@ -20,7 +20,6 @@ import {
   saveActiveTab,
   setAutosaveEnabled,
   setDefaultAppsDialogOpen,
-  setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setSettingsDialogOpen,
@@ -38,6 +37,7 @@ import {
   toggleTabViewMode,
   workspaceReady,
 } from "../../store";
+import { showUpdates } from "../../updates";
 import { IconButton, Menu, MenuItem, MenuSeparator, Submenu, type IconName } from "../../ui";
 import { isOfficeKind } from "../../lib/office";
 import { printActiveTab } from "../export/exportTab";
@@ -63,6 +63,8 @@ export function useApplicationMenu(): void {
       onSelect: () => setSettingsDialogOpen(true),
     };
 
+    const updatesItem: DesktopMenuItem = { label: "Check for Updates…", onSelect: showUpdates };
+
     const menus: DesktopMenuItem[] = [];
     if (platform.os === "macos") {
       menus.push({
@@ -70,9 +72,9 @@ export function useApplicationMenu(): void {
         submenu: [
           { role: "about" },
           { type: "separator" },
-          settingsItem,
+          updatesItem,
           { type: "separator" },
-          { label: "UI Component Gallery", onSelect: () => setGalleryOpen(true) },
+          settingsItem,
           { type: "separator" },
           { role: "hide" },
           { role: "hideOthers" },
@@ -226,14 +228,10 @@ export function useApplicationMenu(): void {
           { role: "toggleFullScreen" },
         ],
       },
-      {
-        label: "Help",
-        submenu: [
-          { label: "UI Component Gallery", onSelect: () => setGalleryOpen(true) },
-          ...(platform.os !== "macos" ? [{ type: "separator" as const }, { role: "about" as const }] : []),
-        ],
-      },
     );
+    if (platform.os !== "macos") {
+      menus.push({ label: "Help", submenu: [updatesItem, { type: "separator" }, { role: "about" }] });
+    }
 
     DesktopMenu.setApplicationMenu(menus);
   });
@@ -356,11 +354,7 @@ export function TitleBarHeader() {
               shortcut={keymap.label("mod+,")}
               onSelect={() => setSettingsDialogOpen(true)}
             />
-            <MenuItem
-              label="UI Component Gallery"
-              icon="sparkles"
-              onSelect={() => setGalleryOpen(true)}
-            />
+            <MenuItem label="Check for updates…" icon="download" onSelect={showUpdates} />
           </Menu>
         </View>
 

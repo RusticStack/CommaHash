@@ -14,6 +14,7 @@ import {
   tabKind,
 } from "../../store";
 import { Button, StatusDot } from "../../ui";
+import { openDownloadPage, restartToUpdate, updateState } from "../../updates";
 
 /**
  * Minimal, whisper-quiet bottom status strip integrated into the outer recessed shell.
@@ -54,6 +55,26 @@ export function StatusBar() {
       </Text>
 
       <View class="flex-row items-center gap-2">
+        <If when={updateState().step === "ready"}>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="download"
+            label="Restart to update"
+            testID="status-update"
+            onPress={() => void restartToUpdate()}
+          />
+        </If>
+        <If when={updateState().step === "manual"}>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="download"
+            label="Update available"
+            testID="status-update"
+            onPress={openDownloadPage}
+          />
+        </If>
         <If when={stateLabel()}>
           {(lbl) => (
             <View class="flex-row items-center gap-1.5">

@@ -201,5 +201,6 @@ test("settings change the page, the text and what opens at startup", async () =>
     textWidth: "wide",
     textSize: 18,
     reopenTabs: false,
+    autoUpdate: true,
   });
 });

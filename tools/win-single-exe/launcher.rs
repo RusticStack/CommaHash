@@ -133,8 +133,10 @@ fn is_running(runtime_dir: &Path) -> bool {
     exe.exists() && OpenOptions::new().write(true).open(&exe).is_err()
 }
 
+/// Whether the app is there to start. It may be newer than the one in this file: an update replaces the files of
+/// `runtime_dir` and keeps its name, so nothing here may depend on a file that only this launcher writes.
 fn is_ready(runtime_dir: &Path) -> bool {
-    runtime_dir.join(".ready").exists() && runtime_dir.join("CommaHash.exe").exists()
+    ["CommaHash.exe", "nsh/app.json", "nsh/bundle.nshc"].iter().all(|file| runtime_dir.join(file).exists())
 }
 
 /// Puts the extracted runtime in place: of an incomplete one that is there, or beside a launcher that was faster.
@@ -207,8 +209,6 @@ fn extract_bundle(raw_bundle: &[u8], target_dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not flush {}: {e}", dest.display()))?;
     }
 
-    let marker = target_dir.join(".ready");
-    fs::write(&marker, b"ok").map_err(|e| format!("Could not write ready marker: {e}"))?;
     Ok(())
 }
 

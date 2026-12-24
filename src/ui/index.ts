@@ -23,7 +23,6 @@ export {
   type SelectOption,
 } from "./Controls";
 export { Command, DataTable, ResizablePanel, ResizablePanelGroup, Tree, type TableDensity } from "./DataViews";
-export { UiGallery } from "./Gallery";
 export { Icon, iconDataUri, type ColorToken, type IconName, type IconProps, type IconSize } from "./Icon";
 export { CellField, Field, FormulaField, Input, Textarea, type FieldProps, type InputProps, type TextareaProps } from "./Input";
 export { animateLayoutChange, motionClass, motionDuration } from "./motion";
