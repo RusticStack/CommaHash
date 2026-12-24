@@ -319,7 +319,7 @@ fn font_size(value: &Value) -> Option<i32> {
 }
 
 /// The first of the fonts a CSS list names.
-fn font_family(text: &str) -> Option<String> {
+pub(super) fn font_family(text: &str) -> Option<String> {
     let first = text.split(',').next()?.trim().trim_matches(['"', '\'']);
     (!first.is_empty() && first.len() < 100).then(|| first.to_owned())
 }
