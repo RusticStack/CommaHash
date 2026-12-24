@@ -383,11 +383,12 @@ impl NativeWordPage {
         if !sizes.iter().all(|size| (7.2..=1584.0).contains(size)) {
             return Err("The page must be between 0.1 and 22 inches wide and high".to_owned());
         }
+        // In some files the text reaches over the sides of the page.
         let margins = [
             self.margin_top,
-            self.margin_right,
+            self.margin_right.abs(),
             self.margin_bottom,
-            self.margin_left,
+            self.margin_left.abs(),
         ];
         if !margins.iter().all(|margin| (0.0..=1584.0).contains(margin)) {
             return Err("The page margins must be between 0 and 22 inches".to_owned());
