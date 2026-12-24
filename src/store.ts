@@ -2334,11 +2334,24 @@ export async function deleteVaultFile(targetPath: string): Promise<boolean> {
       cancelAutosave(rt.id);
       if (rt.saving) await rt.saving;
     }
-    await SystemNative.trashFile(targetPath);
+    const canRestore = await SystemNative.trashFile(targetPath);
+    if (!canRestore) {
+      const forGood = await confirmAction({
+        title: `Delete “${name}” for good?`,
+        description: `This drive has no ${TRASH_NAME}, so you cannot restore the file.`,
+        confirmLabel: "Delete",
+        destructive: true,
+      });
+      if (!forGood) {
+        if (rt?.dirty()) scheduleAutosave(rt.id);
+        return false;
+      }
+      await fs.unlink(targetPath);
+    }
     if (rt) await closeTab(rt.id, true);
     forgetRecentFile(targetPath);
     await refreshVault();
-    showToast(`Moved ${name} to the ${TRASH_NAME}`, { tone: "info", timeout: 2200 });
+    showToast(canRestore ? `Moved ${name} to the ${TRASH_NAME}` : `Deleted ${name}`, { tone: "info", timeout: 2200 });
     return true;
   } catch (err) {
     showToast("Could not delete file", {
