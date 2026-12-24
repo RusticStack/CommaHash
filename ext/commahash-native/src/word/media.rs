@@ -13,7 +13,7 @@ use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 
 use super::NativeWordPicture;
 use super::package::{Package, Relation};
-use crate::export::{decode_base64, file_uri_to_local_path, inspect_raster_bytes};
+use crate::export::{decode_base64, file_uri_to_local_path, jpeg_size};
 
 /// Pictures up to this size are handed over in the document itself.
 const MOST_INLINE: usize = 32 * 1024;
@@ -23,7 +23,7 @@ const MOST_PIXELS: u32 = 30_000;
 
 /// The kinds of picture the editor and Word both show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Png,
     Jpeg,
     Gif,
@@ -48,7 +48,7 @@ impl Kind {
         }
     }
 
-    pub(super) fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
@@ -58,7 +58,7 @@ impl Kind {
         }
     }
 
-    pub(super) fn mime(self) -> &'static str {
+    pub(crate) fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
@@ -159,11 +159,11 @@ pub(super) fn show_all(package: &Package, relations: &[Relation]) -> HashMap<Str
 
 /// A picture ready to go into a document.
 #[derive(Debug)]
-pub(super) struct Picture {
-    pub(super) bytes: Vec<u8>,
-    pub(super) kind: Kind,
-    pub(super) width: u32,
-    pub(super) height: u32,
+pub(crate) struct Picture {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) kind: Kind,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 /// Pictures already read, by their `src`, so that saving again does not need the files.
@@ -217,19 +217,19 @@ pub(super) fn read_source(src: &str) -> Result<Vec<u8>, String> {
 
 impl Picture {
     /// Takes in a picture of any kind the editor shows.
-    fn of(bytes: Vec<u8>) -> Result<Self, String> {
+    pub(crate) fn of(bytes: Vec<u8>) -> Result<Self, String> {
         let unknown = || {
             "A picture has a format that Word documents cannot hold. Use PNG, JPEG, GIF, BMP or WebP"
                 .to_owned()
         };
         let kind = Kind::of(&bytes).ok_or_else(unknown)?;
         Ok(if kind == Kind::Jpeg {
-            let raster = inspect_raster_bytes(bytes).ok_or_else(unknown)?;
+            let (width, height) = jpeg_size(&bytes).ok_or_else(unknown)?;
             Picture {
-                width: raster.width,
-                height: raster.height,
-                bytes: raster.bytes,
+                bytes,
                 kind,
+                width,
+                height,
             }
         } else if kind == Kind::WebP {
             // Older versions of Word do not show WebP.

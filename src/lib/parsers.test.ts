@@ -1,9 +1,7 @@
-import { MarkdownDoc, SystemNative } from "commahash-native";
+import { ExportNative, MarkdownDoc, SystemNative, type NativeExportOptions } from "commahash-native";
+import fs from "fs/promises";
 import { expect, test } from "nsh/test";
 import path from "path";
-import { exportDocxToFile, generateDocxBytes } from "../features/export/docxExporter";
-import { preparePngForPdfAsync } from "../features/export/imageBytes";
-import { exportPdfToFile, generatePdfBytes } from "../features/export/pdfExporter";
 import { iconDataUri } from "../ui/Icon";
 import {
   CsvSheet,
@@ -17,13 +15,29 @@ import { classifyDocument, fileUriToPath, pathToFileUri, relativeMarkdownPath } 
 import {
   computeDocumentStats,
   extractFrontmatter,
-  paginateMarkdownForA4,
-  parseMarkdownBlocks,
   preprocessObsidianForPreview,
-  splitMarkdownIntoReadingChunks,
   toggleTaskInMarkdown,
 } from "./obsidian";
 import { scanVaultDirectory } from "./vaultFs";
+
+const SAMPLE_VAULT = path.resolve("sample-vault");
+const TEST_EXPORTS = path.resolve(".nsh", "test-parsers");
+
+const a4 = (title: string): NativeExportOptions => ({
+  title,
+  marginMm: 25,
+  showHeader: true,
+  showFooter: true,
+  includeFrontmatter: true,
+  docPath: path.join(SAMPLE_VAULT, title),
+  vaultRoot: SAMPLE_VAULT,
+  vaultAssets: [],
+});
+
+/** What a file that an export wrote starts with. */
+async function startOf(file: string, length: number): Promise<string> {
+  return new TextDecoder().decode((await fs.readFile(file)).subarray(0, length));
+}
 
 test("CSV parser handles quotes, numeric detection, sorting, filtering, and round-trip serialization", () => {
   const raw = 'Name,Amount,Note\n"Alpha, Inc.",1200,"Line 1\nLine 2"\nBeta,450,Simple\nGamma,2800,"Quoted ""ok"""\n';
@@ -84,19 +98,18 @@ test("Obsidian frontmatter, callouts, comments, task toggling, and A4 pagination
   const toggled = toggleTaskInMarkdown(md, 0, true);
   expect(toggled.includes("- [x] First item")).toBe(true);
 
-  const blocks = parseMarkdownBlocks(md, { includeFrontmatter: true });
-  expect(blocks.some((b) => b.kind === "frontmatter")).toBe(true);
-  expect(blocks.some((b) => b.kind === "callout")).toBe(true);
-  expect(blocks.some((b) => b.kind === "pagebreak")).toBe(true);
-
-  const pages = paginateMarkdownForA4(md, { marginMm: 25, includeFrontmatter: true });
-  expect(pages.length).toBe(2);
-  expect(pages[1].includes("Page Two")).toBe(true);
+  const doc = new MarkdownDoc(md);
+  expect(doc.layOutA4(a4("Plan.md"))).toBe(2);
+  expect(doc.a4PageAt(0)?.startsWith("---\ntitle: Sprint Plan")).toBe(true);
+  expect(doc.a4PageAt(1)).toBe("## Page Two\nDetails on page two.");
+  expect(doc.a4PageAt(2) ?? null).toBeNull();
+  doc.dispose();
 });
 
-test("DOCX and PDF exporters produce valid archives and documents for Markdown + embedded image and CSV", async () => {
-  const sampleVault = path.resolve("sample-vault");
-  const docPath = path.join(sampleVault, "Welcome.md");
+test("PDF and DOCX files of a note with an image and of a table have what they say", async () => {
+  await fs.mkdir(TEST_EXPORTS, { recursive: true });
+  const pdf = path.join(TEST_EXPORTS, "out.pdf");
+  const docx = path.join(TEST_EXPORTS, "out.docx");
   const md = [
     "---",
     "title: Export Test",
@@ -118,68 +131,31 @@ test("DOCX and PDF exporters produce valid archives and documents for Markdown +
     "Confirmed pagination.",
   ].join("\n");
 
-  const pdfBytes = await generatePdfBytes({
-    title: "Export Test.md",
-    kind: "markdown",
-    content: md,
-    docPath,
-    vaultRoot: sampleVault,
-    marginMm: 25,
-    showHeader: true,
-    showFooter: true,
-    includeFrontmatter: true,
-  });
-  const pdfTextHead = new TextDecoder().decode(pdfBytes.subarray(0, 16));
-  const pdfTextTail = new TextDecoder().decode(pdfBytes.subarray(Math.max(0, pdfBytes.length - 64)));
-  expect(pdfTextHead.startsWith("%PDF-1.4")).toBe(true);
-  expect(pdfTextTail.includes("%%EOF")).toBe(true);
-  expect(pdfBytes.length).toBeGreaterThan(2000);
+  const doc = new MarkdownDoc(md);
+  const written = await doc.exportPdfToFileAsync(pdf, a4("Export Test.md"));
+  expect(written.missingCharacters).toBe(0);
+  expect(written.bytes).toBeGreaterThan(2000);
+  expect((await fs.readFile(pdf)).length).toBe(written.bytes);
+  expect(await startOf(pdf, 8)).toBe("%PDF-1.4");
+  expect(await doc.exportDocxToFileAsync(docx, a4("Export Test.md"))).toBeGreaterThan(2500);
+  expect(await startOf(docx, 4)).toBe("PK\x03\x04");
+  doc.dispose();
 
-  const docxBytes = await generateDocxBytes({
-    title: "Export Test.md",
-    kind: "markdown",
-    content: md,
-    docPath,
-    vaultRoot: sampleVault,
-    marginMm: 25,
-    showHeader: true,
-    showFooter: true,
-    includeFrontmatter: true,
-  });
-  // ZIP local file header signature PK\x03\x04
-  expect(docxBytes[0]).toBe(0x50);
-  expect(docxBytes[1]).toBe(0x4b);
-  expect(docxBytes[2]).toBe(0x03);
-  expect(docxBytes[3]).toBe(0x04);
-  expect(docxBytes.length).toBeGreaterThan(2500);
+  // No font has a sign for a number that stands for nothing.
+  const unknown = new MarkdownDoc("a \u0378 b");
+  expect((await unknown.exportPdfToFileAsync(pdf, a4("Unknown.md"))).missingCharacters).toBe(1);
+  unknown.dispose();
 
-  // Also test CSV export to PDF & DOCX
-  const csvPdf = await generatePdfBytes({
-    title: "Metrics.csv",
-    kind: "csv",
-    content: "Region,ARR\nNorth America,2340000\nEurope,1610000\n",
-    docPath: null,
-    vaultRoot: sampleVault,
-    marginMm: 25,
-    showHeader: true,
-    showFooter: true,
-    includeFrontmatter: false,
-  });
-  expect(new TextDecoder().decode(csvPdf.subarray(0, 8))).toBe("%PDF-1.4");
-
-  const csvDocx = await generateDocxBytes({
-    title: "Metrics.csv",
-    kind: "csv",
-    content: "Region,ARR\nNorth America,2340000\nEurope,1610000\n",
-    docPath: null,
-    vaultRoot: sampleVault,
-    marginMm: 25,
-    showHeader: true,
-    showFooter: true,
-    includeFrontmatter: false,
-  });
-  expect(csvDocx[0]).toBe(0x50);
-  expect(csvDocx[1]).toBe(0x4b);
+  const sheet = await CsvSheet.fromFileAsync(path.join(SAMPLE_VAULT, "Quarterly Metrics.csv"));
+  const csvPdf = await sheet.exportPdfToFileAsync(pdf, "Quarterly Metrics.csv", 25, true, true);
+  expect(csvPdf.missingCharacters).toBe(0);
+  expect(await startOf(pdf, 8)).toBe("%PDF-1.4");
+  expect(await sheet.exportDocxToFileAsync(docx, "Quarterly Metrics.csv", 25, true, true)).toBeGreaterThan(1500);
+  expect(await startOf(docx, 4)).toBe("PK\x03\x04");
+  const rows = ExportNative.csvPageRows(25, true, true);
+  expect(rows.first).toBeGreaterThan(20);
+  expect(rows.others).toBeGreaterThanOrEqual(rows.first);
+  sheet.dispose();
 });
 
 test("cross-platform path, URI, and file classification helpers work on Windows, macOS, and Linux", () => {
@@ -255,27 +231,9 @@ test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markd
     "C",
     "K",
   ]);
-
-  // Verify Reading View section chunking preserves global task offsets and code fences
-  const bigMd = [
-    "---\ntitle: Chunk Test\n---",
-    "# Section 1",
-    "- [ ] Task 0",
-    "```md\n# Fake heading in fence\n- [ ] Not a task\n```",
-    "x".repeat(400),
-    "## Section 2",
-    "- [x] Task 1",
-    "- [ ] Task 2",
-  ].join("\n");
-  const chunks = splitMarkdownIntoReadingChunks(bigMd, 300);
-  expect(chunks.length).toBe(2);
-  expect(chunks[0].hasFrontmatter).toBe(true);
-  expect(chunks[0].taskOffset).toBe(0);
-  expect(chunks[1].hasFrontmatter).toBe(false);
-  expect(chunks[1].taskOffset).toBe(1);
 });
 
-test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work end-to-end", async () => {
+test("native Rust async CSV loader and vault scanner work end-to-end", async () => {
   const sampleVault = path.resolve("sample-vault");
   const scan = await scanVaultDirectory(sampleVault);
   expect(scan.allFiles.length).toBeGreaterThanOrEqual(4);
@@ -294,13 +252,6 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
     sheet.dispose();
   }
 
-  const fs = await import("fs/promises");
-  const pngBytes = await fs.readFile(path.join(sampleVault, "assets", "architecture-overview.png"));
-  const prepared = await preparePngForPdfAsync(pngBytes);
-  expect(prepared).not.toBeNull();
-  expect(prepared!.width).toBeGreaterThan(0);
-  expect(prepared!.height).toBeGreaterThan(0);
-
   const defaultApps = await SystemNative.getDefaultAppsStatus();
   expect(defaultApps.formats.length).toBe(13);
   expect([".docx", ".xlsx"].every((ext) => defaultApps.formats.some((f) => f.ext === ext))).toBe(true);
@@ -310,135 +261,26 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(Array.isArray(SystemNative.launchFileArgs())).toBe(true);
 });
 
-test("v1.5.0 MarkdownDoc arena, direct-to-disk Rust save/export, and iconDataUri cache work cleanly", async () => {
-  const fs = await import("fs/promises");
-  const sampleVault = path.resolve("sample-vault");
-  const welcomePath = path.join(sampleVault, "Welcome.md");
-  const csvPath = path.join(sampleVault, "Quarterly Metrics.csv");
-  const tmpDir = path.resolve(".nsh", "test-v150");
-  await fs.mkdir(tmpDir, { recursive: true });
+test("a note and a table opened from disk are saved as they were, and icons are cached", async () => {
+  await fs.mkdir(TEST_EXPORTS, { recursive: true });
+  expect(iconDataUri("fileText", "#e4e4e7ff")).toBe(iconDataUri("fileText", "#e4e4e7ff"));
 
-  // 1. IconDataUri memoization returns identical cached string reference
-  const u1 = iconDataUri("fileText", "#e4e4e7ff");
-  const u2 = iconDataUri("fileText", "#e4e4e7ff");
-  expect(u1).toBe(u2);
+  const welcome = path.join(SAMPLE_VAULT, "Welcome.md");
+  const doc = await MarkdownDoc.fromFileAsync(welcome);
+  expect(doc.len).toBeGreaterThan(500);
+  expect(doc.stats().words).toBeGreaterThan(50);
+  expect(doc.rawFrontmatterYaml()).not.toBeNull();
+  expect(doc.readingChunkCount(3200)).toBeGreaterThanOrEqual(1);
+  expect(doc.readingChunkAt(3200, 0)?.markdown.length ?? 0).toBeGreaterThan(100);
+  const copy = path.join(TEST_EXPORTS, "copy.md");
+  expect(await doc.saveToFileAsync(copy)).toBe(doc.len);
+  doc.dispose();
 
-  // 2. MarkdownDoc off-thread load, cached queries, task toggle, save, and direct-to-disk PDF/DOCX export
-  const mdDoc = await MarkdownDoc.fromFileAsync(welcomePath);
-  try {
-    expect(mdDoc.len).toBeGreaterThan(500);
-    expect(mdDoc.isEmpty).toBe(false);
-    expect(mdDoc.stats().words).toBeGreaterThan(50);
-    expect(mdDoc.rawFrontmatterYaml()).not.toBeNull();
-    expect(mdDoc.readingChunkCount(3200)).toBeGreaterThanOrEqual(1);
-    expect(mdDoc.readingChunkAt(3200, 0)?.markdown.length ?? 0).toBeGreaterThan(100);
-    expect(mdDoc.a4PageCount(25, true)).toBe(3);
-    expect(mdDoc.a4PageAt(25, true, 0)?.length ?? 0).toBeGreaterThan(50);
-
-    const mdSavePath = path.join(tmpDir, "welcome-copy.md");
-    const savedMdBytes = await mdDoc.saveToFileAsync(mdSavePath);
-    expect(savedMdBytes).toBe(mdDoc.len);
-
-    const mdPdfPath = path.join(tmpDir, "welcome-direct.pdf");
-    const mdPdfSize = await exportPdfToFile(
-      {
-        title: "Welcome.md",
-        kind: "markdown",
-        content: "",
-        markdownDoc: mdDoc,
-        docPath: welcomePath,
-        vaultRoot: sampleVault,
-        marginMm: 25,
-        showHeader: true,
-        showFooter: true,
-        includeFrontmatter: true,
-      },
-      mdPdfPath,
-    );
-    expect(mdPdfSize).toBeGreaterThan(2000);
-    const mdPdfHead = new TextDecoder().decode((await fs.readFile(mdPdfPath)).subarray(0, 8));
-    expect(mdPdfHead).toBe("%PDF-1.4");
-
-    const mdDocxPath = path.join(tmpDir, "welcome-direct.docx");
-    const mdDocxSize = await exportDocxToFile(
-      {
-        title: "Welcome.md",
-        kind: "markdown",
-        content: "",
-        markdownDoc: mdDoc,
-        docPath: welcomePath,
-        vaultRoot: sampleVault,
-        marginMm: 25,
-        showHeader: true,
-        showFooter: true,
-        includeFrontmatter: true,
-      },
-      mdDocxPath,
-    );
-    expect(mdDocxSize).toBeGreaterThan(2500);
-    const mdDocxRaw = await fs.readFile(mdDocxPath);
-    expect(mdDocxRaw[0]).toBe(0x50);
-    expect(mdDocxRaw[1]).toBe(0x4b);
-  } finally {
-    mdDoc.dispose();
-  }
-
-  // 3. CsvSheet direct-to-disk Rust save and off-thread PDF/DOCX export
-  const sheet = await CsvSheet.fromFileAsync(csvPath);
-  try {
-    const csvSavePath = path.join(tmpDir, "metrics-copy.csv");
-    const savedCsvBytes = await sheet.saveToFileAsync(csvSavePath);
-    expect(savedCsvBytes).toBeGreaterThan(500);
-    const reloaded = await CsvSheet.fromFileAsync(csvSavePath);
-    expect(reloaded.rowCount).toBe(sheet.rowCount);
-    reloaded.dispose();
-
-    const csvPdfPath = path.join(tmpDir, "metrics-direct.pdf");
-    const csvPdfSize = await exportPdfToFile(
-      {
-        title: "Quarterly Metrics.csv",
-        kind: "csv",
-        content: "",
-        csvSheet: sheet,
-        docPath: csvPath,
-        vaultRoot: sampleVault,
-        marginMm: 25,
-        showHeader: true,
-        showFooter: true,
-        includeFrontmatter: false,
-      },
-      csvPdfPath,
-    );
-    expect(csvPdfSize).toBeGreaterThan(1000);
-
-    const csvDocxPath = path.join(tmpDir, "metrics-direct.docx");
-    const csvDocxSize = await exportDocxToFile(
-      {
-        title: "Quarterly Metrics.csv",
-        kind: "csv",
-        content: "",
-        csvSheet: sheet,
-        docPath: csvPath,
-        vaultRoot: sampleVault,
-        marginMm: 25,
-        showHeader: true,
-        showFooter: true,
-        includeFrontmatter: false,
-      },
-      csvDocxPath,
-    );
-    expect(csvDocxSize).toBeGreaterThan(1500);
-  } finally {
-    sheet.dispose();
-    for (const f of [
-      "welcome-copy.md",
-      "welcome-direct.pdf",
-      "welcome-direct.docx",
-      "metrics-copy.csv",
-      "metrics-direct.pdf",
-      "metrics-direct.docx",
-    ]) {
-      await fs.unlink(path.join(tmpDir, f)).catch(() => {});
-    }
-  }
+  const sheet = await CsvSheet.fromFileAsync(path.join(SAMPLE_VAULT, "Quarterly Metrics.csv"));
+  const csvCopy = path.join(TEST_EXPORTS, "copy.csv");
+  expect(await sheet.saveToFileAsync(csvCopy)).toBeGreaterThan(500);
+  const reloaded = await CsvSheet.fromFileAsync(csvCopy);
+  expect(reloaded.rowCount).toBe(sheet.rowCount);
+  reloaded.dispose();
+  sheet.dispose();
 });

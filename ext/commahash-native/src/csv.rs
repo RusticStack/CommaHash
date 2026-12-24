@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
+use crate::export::Paper;
 use crate::textio::{NativeTextFormat, encode, is_utf8, read_text_file, write_file};
+use crate::workbook::NativePrintResult;
 
 /// Column metadata inferred from CSV headers and sampled rows.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -2111,64 +2113,7 @@ impl CsvSheet {
         csv_text(&self.data, "\n")
     }
 
-    /// Renders a complete OOXML `word/document.xml` string for this CSV sheet natively in Rust.
-    pub fn render_docx_document_xml(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> String {
-        crate::export::render_csv_docx_document_xml(
-            &self.data,
-            &title,
-            margin_mm,
-            show_header,
-            show_footer,
-        )
-    }
-
-    /// Renders PDF 1.4 A4 page content streams for this CSV sheet natively in Rust.
-    pub fn render_pdf_page_streams(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> Vec<String> {
-        crate::export::render_csv_pdf_page_streams(
-            &self.data,
-            &title,
-            margin_mm,
-            show_header,
-            show_footer,
-        )
-    }
-
-    /// Builds a complete binary PDF 1.4 document (`Uint8Array`) for this CSV sheet in Rust.
-    pub fn export_pdf_bytes(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> Vec<u8> {
-        crate::export::build_csv_pdf_bytes(&self.data, &title, margin_mm, show_header, show_footer)
-    }
-
-    /// Builds a complete binary OOXML `.docx` archive (`Uint8Array`) for this CSV sheet in Rust.
-    pub fn export_docx_bytes(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> Vec<u8> {
-        crate::export::build_csv_docx_bytes(&self.data, &title, margin_mm, show_header, show_footer)
-    }
-
-    /// Generates and writes a complete A4 PDF 1.4 file directly to disk on a background OS thread
-    /// with parallel page compression and zero QuickJS heap allocation. Returns bytes written.
+    /// Writes the table as a PDF, on a thread of its own.
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         out_path: String,
@@ -2176,24 +2121,22 @@ impl CsvSheet {
         margin_mm: f64,
         show_header: bool,
         show_footer: bool,
-    ) -> Result<u64, String> {
+    ) -> Result<NativePrintResult, String> {
         let data = this.with(|s| Arc::clone(&s.data));
         blocking(move || {
-            let bytes = crate::export::build_csv_pdf_bytes(
-                &data,
-                &title,
+            let paper = Paper {
+                title: &title,
                 margin_mm,
-                show_header,
-                show_footer,
-            );
-            crate::export::write_bytes_to_file(&out_path, &bytes)
+                header: show_header,
+                footer: show_footer,
+            };
+            crate::export::export_csv_pdf(&data, paper, &out_path)
         })
         .await
         .map_err(|err| format!("Background CSV PDF export failed: {err}"))?
     }
 
-    /// Generates and writes a complete OOXML `.docx` file directly to disk on a background OS thread
-    /// with native Rust DEFLATE/CRC-32 and zero QuickJS heap allocation. Returns bytes written.
+    /// Writes the table as a Word document, on a thread of its own. Gives the size of the file in bytes.
     pub async fn export_docx_to_file_async(
         this: Instance<Self>,
         out_path: String,
@@ -2204,14 +2147,13 @@ impl CsvSheet {
     ) -> Result<u64, String> {
         let data = this.with(|s| Arc::clone(&s.data));
         blocking(move || {
-            let bytes = crate::export::build_csv_docx_bytes(
-                &data,
-                &title,
+            let paper = Paper {
+                title: &title,
                 margin_mm,
-                show_header,
-                show_footer,
-            );
-            crate::export::write_bytes_to_file(&out_path, &bytes)
+                header: show_header,
+                footer: show_footer,
+            };
+            crate::export::export_csv_docx(&data, paper, &out_path)
         })
         .await
         .map_err(|err| format!("Background CSV DOCX export failed: {err}"))?

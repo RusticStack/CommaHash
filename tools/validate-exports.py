@@ -47,8 +47,10 @@ def main() -> int:
     if not raw_pdf.startswith(b"%PDF-1.4"):
         print("error: PDF missing %PDF-1.4 header", file=sys.stderr)
         return 1
-    for marker in (b"xref", b"startxref", b"%%EOF", b"/Subtype /Image", b"/Filter /FlateDecode"):
-        if marker not in raw_pdf:
+    # Names stand with or without a space between them.
+    packed_pdf = raw_pdf.replace(b" ", b"")
+    for marker in (b"xref", b"startxref", b"%%EOF", b"/Subtype/Image", b"/Filter/FlateDecode"):
+        if marker not in packed_pdf:
             print(f"error: PDF missing expected marker: {marker!r}", file=sys.stderr)
             return 1
 
