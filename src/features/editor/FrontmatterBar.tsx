@@ -1,9 +1,15 @@
 import { computed, signal, Text, View } from "nsh";
-import { parseYamlProperties, type FrontmatterProperty } from "../../lib/obsidian";
+import { parseYamlProperties, type FrontmatterProperty, type PropertyChange } from "../../lib/obsidian";
 import { noteMaxWidth } from "../../settings";
 import { tabRawFrontmatterYaml } from "../../store";
-import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
+import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, showToast, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
+
+/** What was typed as a property's value: a number or a truth value if it reads as one, else a text. */
+function typedValue(text: string): string | number | boolean {
+  if (text === "true" || text === "false") return text === "true";
+  return text !== "" && String(Number(text)) === text ? Number(text) : text;
+}
 
 /**
  * Soft, collapsible Obsidian Properties (YAML Frontmatter) card above the live editor.
@@ -14,8 +20,8 @@ export function FrontmatterBar(props: {
   /** Whether a property is being added. It opens the card, also in a note without properties. */
   adding: boolean;
   onAddingChange: (adding: boolean) => void;
-  /** Sets a property, or removes it with `null`. */
-  onEditProperty: (key: string, value: FrontmatterProperty["value"] | null) => void;
+  /** Changes a property. False if the note writes it in a way that this cannot change. */
+  onEditProperty: (key: string, change: PropertyChange) => boolean;
 }) {
   const expanded = signal(false);
   const newKey = signal("");
@@ -36,8 +42,13 @@ export function FrontmatterBar(props: {
     const isList = k === "tags" || k === "aliases" || Array.isArray(existing);
     const items = v.split(",").map((s) => s.trim());
     // More items join those the note has.
-    const value = isList ? [...new Set([existing ?? [], items].flat().map(String))].filter(Boolean) : v;
-    props.onEditProperty(k, value);
+    if (!props.onEditProperty(k, isList ? { add: items.filter(Boolean) } : typedValue(v))) {
+      showToast(`“${k}” was not changed`, {
+        description: "The note writes it over several lines. Change it in Source.",
+        tone: "warning",
+      });
+      return;
+    }
     newKey.set("");
     newVal.set("");
     props.onAddingChange(false);

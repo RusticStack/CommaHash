@@ -69,6 +69,7 @@ export function ExportDialog() {
 
   effect(() => {
     if (exportDialogOpen()) {
+      pickedPath = null;
       const fmt = exportDefaultFormat();
       format.set(fmt);
       destPath.set(computeDefaultPath(fmt));
@@ -122,6 +123,8 @@ export function ExportDialog() {
       return;
     }
 
+    // The answer was for this time only.
+    pickedPath = null;
     exporting.set(true);
     error.set(null);
     try {

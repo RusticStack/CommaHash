@@ -17,14 +17,17 @@ All notable changes to **CommaHash** are documented in this file.
 - What is typed while a document is saved, closed or changed by another program is kept.
 - CSV tables keep the rows nobody edited exactly as they were.
 - Deleting a file for good asks first, and so does an export that would replace a file.
-- A checkbox in Reading view changes the line you pressed.
+- A checkbox in Reading view changes the line you pressed. Where it is not certain which one that is, nothing changes and the app says so.
+- Adding a tag or an alias leaves the rest of the list as it was written, with its comments and quotes.
+- A note that a view cannot read no longer takes the whole window down: its tab says so and opens it in Source.
 
 ### PDF and Word exports of notes and tables
 
 - Nothing is cut off at the end of a page or in a note's tables, and the columns of a CSV table are as wide as their text needs.
 - Letters of every script are in the PDF. A message says so when no font on the computer has a character.
 - Comments stay out. Nested lists, callouts, links, footnotes and image sizes come out as the note shows them.
-- The A4 preview has the same pages as the PDF.
+- The A4 preview has the same pages as the PDF, and long notes open in it without a wait.
+- Properties over several lines are exported with all their text.
 
 ### Markdown
 

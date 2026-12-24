@@ -21,7 +21,7 @@ pub use export::{
 };
 pub use markdown::{
     MarkdownDoc, MarkdownNative, NativeDocumentStats, NativeExtractedFrontmatter,
-    NativeFrontmatterProp, NativeHeading, NativeReadingChunk,
+    NativeFrontmatterProp, NativeHeading, NativeReadingChunk, NativeTaskPress,
 };
 pub use search::{NativeSearchFile, NativeSearchLine, NativeSearchResult, SearchNative};
 pub use system::{

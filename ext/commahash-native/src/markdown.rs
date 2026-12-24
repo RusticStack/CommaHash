@@ -43,8 +43,9 @@ pub struct NativeReadingChunk {
     pub key: String,
     /// Chunk Markdown source text.
     pub markdown: String,
-    /// Global count of task checkboxes appearing before this chunk.
-    pub task_offset: u32,
+    /// The lines of the note's body it has: the first, and the one after the last.
+    pub first_line: u32,
+    pub end_line: u32,
     /// Whether this chunk carries the document's YAML frontmatter block.
     pub has_frontmatter: bool,
 }
@@ -64,6 +65,11 @@ pub struct NativeFrontmatterProp {
     pub bool_val: bool,
     /// String array items (populated for `"array"`).
     pub list_val: Vec<String>,
+    /// Its first line in the YAML, and the line after its last.
+    pub line: u32,
+    pub end: u32,
+    /// Whether the value above is all there is, so that writing it anew loses nothing.
+    pub is_whole: bool,
 }
 
 /// Extracted YAML frontmatter result.
@@ -75,6 +81,20 @@ pub struct NativeExtractedFrontmatter {
     pub raw_yaml: Option<String>,
     /// Markdown body following the closing `---` fence.
     pub body: String,
+}
+
+/// A press on a checkbox in a view of a note or of a section of it.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct NativeTaskPress {
+    /// The text behind every checkbox in the view.
+    pub shown: Vec<String>,
+    /// Which of them was pressed.
+    pub index: u32,
+    /// Whether it is to be ticked.
+    pub checked: bool,
+    /// The lines of the note's body in the view: the first, and the one after the last. All without the second.
+    pub first_line: u32,
+    pub end_line: Option<u32>,
 }
 
 /* ── What the exports are made from ── */
@@ -241,9 +261,14 @@ fn find_frontmatter_bounds(md: &str) -> Option<FrontmatterBounds> {
             } else {
                 bytes.len()
             };
-            return Some(FrontmatterBounds {
+            let yaml_end = yaml_end.max(yaml_start);
+            // Between two rules can be any text. Without a property in it, it is no header.
+            let yaml = &md[yaml_start..yaml_end];
+            let is_header =
+                yaml.trim().is_empty() || yaml.lines().any(|line| yaml_key(line).is_some());
+            return is_header.then_some(FrontmatterBounds {
                 yaml_start,
-                yaml_end: yaml_end.max(yaml_start),
+                yaml_end,
                 body_start,
             });
         }
@@ -330,6 +355,7 @@ fn text_prop(key: String, text: String) -> NativeFrontmatterProp {
         key,
         value_kind: "string".to_owned(),
         str_val: text,
+        is_whole: true,
         ..Default::default()
     }
 }
@@ -339,6 +365,7 @@ fn list_prop(key: String, items: Vec<String>) -> NativeFrontmatterProp {
         key,
         value_kind: "array".to_owned(),
         list_val: items,
+        is_whole: true,
         ..Default::default()
     }
 }
@@ -349,6 +376,7 @@ fn scalar_prop(key: String, raw: &str) -> NativeFrontmatterProp {
             key,
             value_kind: "boolean".to_owned(),
             bool_val: value,
+            is_whole: true,
             ..Default::default()
         };
     }
@@ -364,6 +392,7 @@ fn scalar_prop(key: String, raw: &str) -> NativeFrontmatterProp {
             key,
             value_kind: "number".to_owned(),
             num_val: value,
+            is_whole: true,
             ..Default::default()
         };
     }
@@ -373,32 +402,200 @@ fn scalar_prop(key: String, raw: &str) -> NativeFrontmatterProp {
 fn parse_yaml_properties(yaml: &str) -> Vec<NativeFrontmatterProp> {
     let lines: Vec<&str> = yaml.lines().collect();
     let mut props = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let found = yaml_key(lines[i]);
-        i += 1;
-        let Some((key, value)) = found else {
+    let mut at = 0;
+    while at < lines.len() {
+        let start = at;
+        at += 1;
+        let Some((key, value)) = yaml_key(lines[start]) else {
             continue;
         };
-        let value = without_yaml_comment(value.trim());
-        if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-            props.push(list_prop(key, yaml_items(inner)));
-        } else if value.is_empty() {
-            let mut items = Vec::new();
-            while let Some(item) = lines.get(i).and_then(|line| yaml_list_item(line)) {
-                items.push(yaml_text(without_yaml_comment(item)));
-                i += 1;
-            }
-            props.push(if items.is_empty() {
-                text_prop(key, String::new())
-            } else {
-                list_prop(key, items)
-            });
-        } else {
-            props.push(scalar_prop(key, value));
-        }
+        let value = yaml_value(value);
+        at = yaml_value_end(value, &lines, at);
+        let prop = read_yaml_value(key, value, &lines[start + 1..at]);
+        props.push(NativeFrontmatterProp {
+            line: start as u32,
+            end: at as u32,
+            ..prop
+        });
     }
     props
+}
+
+/// What stands in a line after the colon, without a comment. `#work` and `#ff0000` are kept, though YAML has them
+/// for comments too.
+fn yaml_value(text: &str) -> &str {
+    let text = text.trim();
+    let is_comment = text
+        .strip_prefix('#')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']));
+    if is_comment {
+        ""
+    } else {
+        without_yaml_comment(text)
+    }
+}
+
+/// Whether a line is only a comment or empty.
+fn is_yaml_text(line: &str) -> bool {
+    let text = line.trim_start();
+    !text.is_empty() && !text.starts_with('#')
+}
+
+/// The brackets that are open after a line, and the quote that is, when so many and that one were before it.
+fn yaml_open_after(line: &str, (mut depth, mut quote): (u32, Option<char>)) -> (u32, Option<char>) {
+    let mut last = ',';
+    let mut escaped = false;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(_), _) if escaped => escaped = false,
+            (Some('"'), '\\') => escaped = true,
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') if matches!(last, ',' | '[' | '{' | ':') => quote = Some(c),
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') => depth = depth.saturating_sub(1),
+            (None, _) => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
+        }
+    }
+    (depth, quote)
+}
+
+/// Where a property ends whose value starts right before the line `start`: behind the brackets it opens, or else
+/// behind what is set in or listed below it.
+fn yaml_value_end(value: &str, lines: &[&str], start: usize) -> usize {
+    if value.starts_with(['[', '{']) {
+        let mut open = yaml_open_after(value, (0, None));
+        for (at, line) in lines.iter().enumerate().skip(start) {
+            if open.0 == 0 {
+                break;
+            }
+            open = yaml_open_after(without_yaml_comment(line), open);
+            if open.0 == 0 {
+                return at + 1;
+            }
+        }
+    }
+    let mut end = start;
+    for (at, line) in lines.iter().enumerate().skip(start) {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) && yaml_list_item(line).is_none() {
+            break;
+        }
+        end = at + 1;
+    }
+    end
+}
+
+/// The value of a property: what stands behind its colon, and the lines below that belong to it.
+fn read_yaml_value(key: String, value: &str, below: &[&str]) -> NativeFrontmatterProp {
+    // Its text with all lines, of which this app cannot write every form.
+    let in_part = |prop: NativeFrontmatterProp| NativeFrontmatterProp {
+        is_whole: false,
+        ..prop
+    };
+    let texts = || below.iter().copied().filter(|line| is_yaml_text(line));
+    let in_brackets = |text: &str| {
+        let inner = text
+            .strip_prefix('[')
+            .and_then(|text| text.strip_suffix(']'));
+        inner.map(yaml_items)
+    };
+
+    let header = value.trim_start_matches(['|', '>']);
+    let is_block = value.len() == header.len() + 1
+        && header
+            .bytes()
+            .all(|b| matches!(b, b'+' | b'-' | b'0'..=b'9'));
+    if is_block {
+        let filled = below.iter().filter(|line| !line.trim().is_empty());
+        let column = filled.map(|line| indent_of(line).0).min().unwrap_or(0);
+        let text: Vec<String> = below.iter().map(|line| outdented(line, column)).collect();
+        return in_part(text_prop(key, text.join("\n").trim_end().to_owned()));
+    }
+    if texts().next().is_none() {
+        return match in_brackets(value) {
+            Some(items) => list_prop(key, items),
+            None => scalar_prop(key, value),
+        };
+    }
+
+    let first_item = texts().next().filter(|line| yaml_list_item(line).is_some());
+    if value.is_empty()
+        && let Some(first) = first_item
+    {
+        let column = indent_of(first).0;
+        let mut items: Vec<String> = Vec::new();
+        let mut is_whole = true;
+        for line in texts() {
+            let item = yaml_list_item(line).filter(|_| indent_of(line).0 == column);
+            if let Some(item) = item {
+                let item = yaml_value(item);
+                let is_text = yaml_key(item).is_none()
+                    && !item.is_empty()
+                    && !item.starts_with(['[', '{', '|', '>', '&', '*', '!']);
+                is_whole &= is_text;
+                items.push(yaml_text(item));
+            } else if let Some(last) = items.last_mut() {
+                is_whole = false;
+                last.push_str(", ");
+                last.push_str(line.trim());
+            }
+        }
+        let prop = list_prop(key, items);
+        return if is_whole { prop } else { in_part(prop) };
+    }
+    let is_map = value.is_empty();
+    let lines = std::iter::once(value).chain(texts().map(|line| without_yaml_comment(line.trim())));
+    let lines: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
+    let text = lines.join(if is_map { ", " } else { " " });
+    in_part(match in_brackets(&text) {
+        Some(items) => list_prop(key, items),
+        None => text_prop(key, yaml_text(&text)),
+    })
+}
+
+/// YAML with more items in one of its lists, each given as it is to be written. Every line there was stays. `None`
+/// where the list is written over several lines in brackets, or is none.
+fn add_to_yaml_list(yaml: &str, key: &str, items: &[String]) -> Option<String> {
+    let mut lines: Vec<String> = yaml.split('\n').map(str::to_owned).collect();
+    let prop = parse_yaml_properties(yaml)
+        .into_iter()
+        .find(|prop| prop.key == key && prop.value_kind == "array")?;
+    let (start, end) = (prop.line as usize, prop.end as usize);
+    let first = lines[start + 1..end]
+        .iter()
+        .find(|line| yaml_list_item(line).is_some());
+    let head = &lines[start];
+    let value = yaml_value(yaml_key(head)?.1);
+    if value.is_empty()
+        && let Some(first) = first
+    {
+        let indent = first[..first.len() - first.trim_start().len()].to_owned();
+        let added = items.iter().map(|item| format!("{indent}- {item}"));
+        lines.splice(end..end, added.collect::<Vec<_>>());
+        return Some(lines.join("\n"));
+    }
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?;
+    // The value is a part of its line.
+    let close = value.as_ptr() as usize - head.as_ptr() as usize + value.len() - 1;
+    let between = match inner.trim_end() {
+        "" => "",
+        inner if inner.ends_with(',') => " ",
+        _ => ", ",
+    };
+    let line = format!(
+        "{}{between}{}{}",
+        &head[..close],
+        items.join(", "),
+        &head[close..]
+    );
+    lines[start] = line;
+    Some(lines.join("\n"))
 }
 
 /// The property a line starts and what follows its colon.
@@ -489,11 +686,13 @@ impl Line<'_> {
         self.text.trim_start().starts_with('>')
     }
 
-    /// The line as it is inside the quote it belongs to.
+    /// The line as it is inside the quote it belongs to. Quotes further in than anyone writes count as one.
     fn in_quote(&self) -> Line<'_> {
+        const MOST: usize = 32;
+        let (depth, _) = unquoted(&self.text, usize::MAX);
         Line {
             start: self.start,
-            text: Cow::Borrowed(unquoted(&self.text, 1).1),
+            text: Cow::Borrowed(unquoted(&self.text, depth.saturating_sub(MOST).max(1)).1),
             cuts: Vec::new(),
             code: self.code,
             hidden: self.hidden,
@@ -582,6 +781,8 @@ fn read_lines(text: &str) -> Vec<Line<'_>> {
     let mut lines = Vec::with_capacity(raw.len());
     let mut fence: Option<(Fence, usize)> = None;
     let mut in_comment = false;
+    // The quotes the last text is in, and the column that the text of its list starts in.
+    let mut list = (0, 0);
 
     for (i, &(start, line)) in raw.iter().enumerate() {
         let mut read = Line {
@@ -612,7 +813,21 @@ fn read_lines(text: &str) -> Vec<Line<'_>> {
                 fence = None;
             }
             let (depth, inner) = unquoted(line, usize::MAX);
-            if let Some((open, _)) = Fence::open(after_marks(inner).1) {
+            let (indent, text) = indent_of(inner);
+            let column = if list.0 == depth { list.1 } else { 0 };
+            // Set in further than that, it is code of its own kind.
+            let is_far_in = indent >= column + 4;
+            if !text.is_empty() {
+                let (content, text) = after_marks(inner);
+                let is_item = text.len() < inner.trim_start().len();
+                let content = if is_item && !is_far_in {
+                    content
+                } else {
+                    column.min(indent)
+                };
+                list = (depth, content);
+            }
+            if let Some((open, _)) = Fence::open(after_marks(inner).1).filter(|_| !is_far_in) {
                 fence = Some((open, depth));
                 read.code = Some(CodeLine::Open);
                 lines.push(read);
@@ -920,7 +1135,7 @@ fn task_of(text: &str) -> Option<(bool, &str)> {
         _ => return None,
     };
     let after = rest[1..].strip_prefix(']')?;
-    let text = after.trim_start();
+    let text = after.trim_start_matches([' ', '\t']);
     (text.len() < after.len() && !text.is_empty()).then_some((checked, text))
 }
 
@@ -995,10 +1210,35 @@ impl Lists {
     }
 }
 
-/// The checkboxes as Reading view numbers them: the line each is in, and the byte of its sign.
+/// A checkbox of a note.
+struct TaskBox {
+    /// The lines of its text.
+    lines: Range<usize>,
+    /// The byte of its sign in the note's text.
+    at: usize,
+}
+
+impl TaskBox {
+    /// The letters and digits of its text, by which it is known in a view.
+    fn letters(&self, lines: &[Line<'_>], links: &Links) -> String {
+        let quoted = |line: &Line<'_>| unquoted(&line.text, usize::MAX).1.to_owned();
+        let first = quoted(&lines[self.lines.start]);
+        let (_, text) = after_marks(&first);
+        let text = task_of(text).map_or("", |(_, text)| text);
+        let text = joined(text, &lines[self.lines.start + 1..self.lines.end], false);
+        let runs = inline_runs(&text, links);
+        runs.iter().map(|run| letters_of(&run.text)).collect()
+    }
+}
+
+fn letters_of(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The checkboxes as Reading view numbers them.
 ///
 /// It does not count those in callouts, nor what only looks like a checkbox in code and comments.
-fn task_boxes(lines: &[Line<'_>]) -> Vec<(usize, usize)> {
+fn task_boxes(lines: &[Line<'_>]) -> Vec<TaskBox> {
     let box_of = |line: &Line<'_>, goes_on: bool| {
         let (_, quoted) = unquoted(&line.text, usize::MAX);
         let (_, text) = after_marks(quoted);
@@ -1026,7 +1266,11 @@ fn task_boxes(lines: &[Line<'_>]) -> Vec<(usize, usize)> {
             if parse_callout_header(text).is_none() {
                 let quoted =
                     (start..at).filter(|at| !lines[*at].hidden && lines[*at].code.is_none());
-                boxes.extend(quoted.filter_map(|at| Some((at, box_of(&lines[at], false)?))));
+                boxes.extend(quoted.filter_map(|line| {
+                    let at = box_of(&lines[line], false)?;
+                    let lines = line..line + 1;
+                    Some(TaskBox { lines, at })
+                }));
             }
         } else if line.code.is_some() {
             if lists.enter_item(&line.text).is_none() {
@@ -1037,8 +1281,11 @@ fn task_boxes(lines: &[Line<'_>]) -> Vec<(usize, usize)> {
             lists.leave(indent);
         } else if lists.enter_item(&line.text).is_some() {
             // The text after a checkbox can start in the next line.
-            let goes_on = text_end(lines, at, &lists) > at;
-            boxes.extend(box_of(line, goes_on).map(|at| (start, at)));
+            let end = text_end(lines, at, &lists);
+            boxes.extend(box_of(line, end > at).map(|at| TaskBox {
+                lines: start..end,
+                at,
+            }));
         } else if !lists.in_text {
             lists.leave(indent);
             // Set in this far it is code, which has no next line.
@@ -1275,12 +1522,51 @@ fn definitions(lines: &[Line<'_>]) -> Vec<Definition> {
     found
 }
 
+/// What links and footnotes go by. Footnotes have numbers in the order in which the text names them.
+fn links_of(lines: &[Line<'_>], definitions: &[Definition]) -> Links {
+    let mut links = Links::new();
+    for definition in definitions.iter().rev() {
+        if let Some(address) = &definition.address {
+            links.insert(definition.name.clone(), address.clone());
+        }
+    }
+    let notes = definitions.iter().filter(|one| one.address.is_none());
+    let mut left: HashSet<&str> = notes.clone().map(|one| one.name.as_str()).collect();
+    if left.is_empty() {
+        return links;
+    }
+    let texts = lines
+        .iter()
+        .filter(|line| line.code.is_none() && !line.hidden);
+    let named = texts.flat_map(|line| {
+        line.text.match_indices("[^").filter_map(|(at, _)| {
+            let (name, after) = line.text[at + 1..].split_once(']')?;
+            let is_note = after.starts_with(':') && line.text[..at].trim().is_empty();
+            (!is_note).then(|| definition_name(name))
+        })
+    });
+    let mut number = 0;
+    for name in named.chain(notes.map(|one| one.name.clone())) {
+        if left.remove(name.as_str()) {
+            number += 1;
+            links.insert(name, number.to_string());
+        }
+    }
+    links
+}
+
+/// The definitions of a note by their names. The first of a name counts.
+fn by_name(definitions: &[Definition]) -> HashMap<&str, &Definition> {
+    let named = definitions.iter().rev();
+    named.map(|one| (one.name.as_str(), one)).collect()
+}
+
 /// The definitions that a piece of a note names but does not hold, to put after it.
 fn missing_definitions(
     piece: &str,
     held: &Range<usize>,
     lines: &[Line<'_>],
-    all: &[Definition],
+    all: &HashMap<&str, &Definition>,
 ) -> String {
     let mut out = String::new();
     if all.is_empty() {
@@ -1298,7 +1584,7 @@ fn missing_definitions(
     let mut wanted = names_in(piece);
     let mut seen = HashSet::new();
     while let Some(name) = wanted.pop() {
-        let definition = all.iter().find(|definition| definition.name == name);
+        let definition = all.get(name.as_str());
         let Some(definition) = definition.filter(|_| seen.insert(name)) else {
             continue;
         };
@@ -1336,6 +1622,8 @@ struct Mark {
 struct Piece {
     run: Run,
     mark: Option<Mark>,
+    /// Where the piece is in the text that was read, if it shows just what is there.
+    source: Option<usize>,
 }
 
 fn mark_at(text: &str, at: usize) -> Option<Mark> {
@@ -1364,6 +1652,8 @@ fn mark_at(text: &str, at: usize) -> Option<Mark> {
 
 /// Gives the text between marks that belong together its look, as CommonMark pairs them.
 fn apply_marks(pieces: &mut [Piece]) {
+    // Up to where nothing pairs with marks of a kind, so that no two look through the same pieces.
+    let mut tried: HashMap<(char, bool, usize), usize> = HashMap::new();
     let mut at = 0;
     while at < pieces.len() {
         let Some(close) = pieces[at].mark.filter(|mark| mark.closes && mark.left > 0) else {
@@ -1376,10 +1666,12 @@ fn apply_marks(pieces: &mut [Piece]) {
                 && !(open.count.is_multiple_of(3) && close.count.is_multiple_of(3));
             open.sign == close.sign && open.opens && open.left > 0 && !is_odd
         };
-        let start = (0..at)
+        let kind = (close.sign, close.opens, close.count % 3);
+        let start = (tried.get(&kind).copied().unwrap_or(0)..at)
             .rev()
             .find(|start| pieces[*start].mark.is_some_and(pairs));
         let Some(start) = start else {
+            tried.insert(kind, at);
             at += 1;
             continue;
         };
@@ -1432,7 +1724,9 @@ fn web_address(text: &str) -> Option<usize> {
 }
 
 /// A link a text starts with: how long it is and what it shows.
-fn link_at(text: &str, links: &Links) -> Option<(usize, Vec<Run>)> {
+///
+/// `depth` is how many links it is in, of which nobody writes many.
+fn link_at(text: &str, links: &Links, depth: usize) -> Option<(usize, Vec<Run>)> {
     if let Some(rest) = text.strip_prefix("[[") {
         let (inner, _) = rest.split_once("]]")?;
         let (target, label) = inner.split_once('|').unwrap_or((inner, ""));
@@ -1454,7 +1748,7 @@ fn link_at(text: &str, links: &Links) -> Option<(usize, Vec<Run>)> {
         let is_link = is_address && !inner.contains(char::is_whitespace);
         return is_link.then(|| (inner.len() + 2, vec![run]));
     }
-    let inner = text.strip_prefix('[')?;
+    let inner = text.strip_prefix('[').filter(|_| depth < 4)?;
     let label = &inner[..closing_bracket(inner)?];
     if label.starts_with('^') {
         return None;
@@ -1470,7 +1764,7 @@ fn link_at(text: &str, links: &Links) -> Option<(usize, Vec<Run>)> {
         let name = name.filter(|name| !name.trim().is_empty()).unwrap_or(label);
         Some((links.get(&definition_name(name))?.clone(), length))
     })?;
-    let mut runs = inline_runs(label, links);
+    let mut runs = merged(read_inline(label, links, depth + 1));
     if runs.is_empty() {
         runs.push(Run::plain(address.as_str()));
     }
@@ -1502,21 +1796,44 @@ fn footnote_at(text: &str, links: &Links, is_start: bool) -> Option<(usize, Vec<
 
 /// The text of a paragraph, a cell or an item with its looks and links.
 fn inline_runs(text: &str, links: &Links) -> Vec<Run> {
+    merged(read_inline(text, links, 0))
+}
+
+/// Pieces that look the same as one.
+fn merged(pieces: Vec<Piece>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for Piece { run, .. } in pieces {
+        match runs.last_mut() {
+            _ if run.text.is_empty() => {}
+            Some(last) if last.looks_like(&run) => last.text.push_str(&run.text),
+            _ => runs.push(run),
+        }
+    }
+    runs
+}
+
+fn read_inline(text: &str, links: &Links, depth: usize) -> Vec<Piece> {
     let mut pieces: Vec<Piece> = Vec::new();
+    // What is only text, up to `at`.
     let mut plain = String::new();
     let mut at = 0;
+    let flush = |plain: &mut String, at: usize, pieces: &mut Vec<Piece>| {
+        if !plain.is_empty() {
+            pieces.push(Piece {
+                source: Some(at - plain.len()),
+                run: Run::plain(std::mem::take(plain)),
+                mark: None,
+            });
+        }
+    };
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         let mut mark = None;
         let found = match c {
             '\\' => {
                 let next = rest[1..].chars().next();
-                if let Some(sign) = next.filter(char::is_ascii_punctuation) {
-                    plain.push(sign);
-                    at += 2;
-                    continue;
-                }
-                None
+                next.filter(char::is_ascii_punctuation)
+                    .map(|sign| (2, vec![Run::plain(sign)]))
             }
             '`' => {
                 let Some((length, code)) = code_span(rest) else {
@@ -1537,7 +1854,7 @@ fn inline_runs(text: &str, links: &Links) -> Vec<Run> {
                 let label = image_label(&image.alt, &image.src);
                 (image.length, vec![Run::plain(label)])
             }),
-            '[' | '<' => link_at(rest, links).or_else(|| footnote_at(rest, links, at == 0)),
+            '[' | '<' => link_at(rest, links, depth).or_else(|| footnote_at(rest, links, at == 0)),
             'h' if !text[..at].ends_with(char::is_alphanumeric) => {
                 web_address(rest).map(|length| {
                     let mut run = Run::plain(&rest[..length]);
@@ -1556,30 +1873,17 @@ fn inline_runs(text: &str, links: &Links) -> Vec<Run> {
             at += c.len_utf8();
             continue;
         };
-        if !plain.is_empty() {
-            pieces.push(Piece {
-                run: Run::plain(std::mem::take(&mut plain)),
-                mark: None,
-            });
-        }
-        pieces.extend(runs.into_iter().map(|run| Piece { run, mark }));
+        flush(&mut plain, at, &mut pieces);
+        pieces.extend(runs.into_iter().map(|run| Piece {
+            run,
+            mark,
+            source: None,
+        }));
         at += length;
     }
-    pieces.push(Piece {
-        run: Run::plain(plain),
-        mark: None,
-    });
+    flush(&mut plain, at, &mut pieces);
     apply_marks(&mut pieces);
-
-    let mut runs: Vec<Run> = Vec::new();
-    for Piece { run, .. } in pieces {
-        match runs.last_mut() {
-            _ if run.text.is_empty() => {}
-            Some(last) if last.looks_like(&run) => last.text.push_str(&run.text),
-            _ => runs.push(run),
-        }
-    }
-    runs
+    pieces
 }
 
 /* ── Blocks ── */
@@ -1600,21 +1904,7 @@ pub(crate) fn read_note(source: &str, include_frontmatter: bool) -> Note<'_> {
     let properties = yaml.map(parse_yaml_properties).unwrap_or_default();
     let lines = read_lines(&source[body_start(source)..]);
     let definitions = definitions(&lines);
-    let mut links = Links::new();
-    let mut footnotes = 0;
-    for definition in &definitions {
-        let target = definition.address.clone().unwrap_or_else(|| {
-            footnotes += 1;
-            let name = definition.name.trim_start_matches('^');
-            let is_number = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
-            if is_number {
-                name.to_owned()
-            } else {
-                footnotes.to_string()
-            }
-        });
-        links.insert(definition.name.clone(), target);
-    }
+    let links = links_of(&lines, &definitions);
     let mut blocks = Vec::new();
     if !properties.is_empty() {
         blocks.push(Block {
@@ -1816,7 +2106,7 @@ fn outdented(line: &str, columns: usize) -> String {
     }
     let (indent, text) = indent_of(line);
     let kept = indent.saturating_sub(columns);
-    format!("{:kept$}{text}", "")
+    " ".repeat(kept) + text
 }
 
 fn whole_image(text: &str) -> Option<ImageAt> {
@@ -1836,11 +2126,18 @@ fn read_code(lines: &[Line<'_>], first: usize) -> BlockKind {
     }
 }
 
+/// Word opens no table with more columns.
+pub(crate) const MOST_COLUMNS: usize = 63;
+
 fn is_table_at(lines: &[Line<'_>], at: usize) -> bool {
-    lines[at].text.contains('|')
-        && lines
-            .get(at + 1)
-            .is_some_and(|next| next.code.is_none() && is_table_separator(&next.text))
+    let head = &lines[at].text;
+    let marks = lines
+        .get(at + 1)
+        .filter(|next| head.contains('|') && next.code.is_none() && is_table_separator(&next.text));
+    marks.is_some_and(|marks| {
+        let count = split_table_row(head).len();
+        count == split_table_row(&marks.text).len() && count <= MOST_COLUMNS
+    })
 }
 
 fn read_table(lines: &[Line<'_>], first: usize, links: &Links) -> BlockKind {
@@ -1984,9 +2281,14 @@ impl Note<'_> {
             line: self.lines.len(),
             chars: 0,
         };
+        let named = by_name(&self.definitions);
+        let mut last_cut = None;
         let pages = starts.iter().enumerate().map(|(i, start)| {
             let next = starts.get(i + 1).unwrap_or(&end);
-            let sheet = self.sheet(*start, *next, &numbers);
+            let mut sheet = self.sheet(*start, *next, &numbers, &mut last_cut);
+            let missing =
+                missing_definitions(&sheet, &(start.line..next.line), &self.lines, &named);
+            sheet.push_str(&missing);
             match self.yaml {
                 Some(yaml) if i == 0 => format!("---\n{yaml}\n---\n\n{sheet}"),
                 _ => sheet,
@@ -1995,15 +2297,37 @@ impl Note<'_> {
         pages.collect()
     }
 
-    fn sheet(&self, start: Place, end: Place, numbers: &HashMap<usize, (usize, u32)>) -> String {
+    /// The first block that a line is in.
+    fn block_at(&self, line: usize) -> Option<&Block> {
+        let at = self.blocks.partition_point(|block| block.lines.end <= line);
+        self.blocks
+            .get(at)
+            .filter(|block| block.lines.contains(&line))
+    }
+
+    /// The text at a line and where it can be cut. The last one is kept: a long text goes over many pages.
+    fn cut_at<'a, 'c>(&'a self, line: usize, last: &'c mut Option<CutText<'a>>) -> &'c CutText<'a> {
+        let known = last.take().filter(|cut| cut.line == line);
+        last.insert(known.unwrap_or_else(|| {
+            let text = self.text_at(line);
+            let places = cuts_in(&text.text, &self.links);
+            CutText { line, text, places }
+        }))
+    }
+
+    fn sheet<'a>(
+        &'a self,
+        start: Place,
+        end: Place,
+        numbers: &HashMap<usize, (usize, u32)>,
+        last_cut: &mut Option<CutText<'a>>,
+    ) -> String {
         let mut out: Vec<String> = Vec::new();
         let mut at = start.line;
         let mut column = self.lines.get(at).map_or(0, |line| indent_of(&line.text).0);
         let cut_by = |place: Place| {
-            self.blocks.iter().find(move |block| {
-                let has_line = block.lines.contains(&place.line);
-                has_line && (block.lines.start < place.line || place.chars > 0)
-            })
+            self.block_at(place.line)
+                .filter(|block| block.lines.start < place.line || place.chars > 0)
         };
 
         // What the page before began goes on with the same head.
@@ -2024,10 +2348,11 @@ impl Note<'_> {
             }
         }
         if start.chars > 0 {
-            let text = self.text_at(start.line);
-            let from = split_at(&text.text, start.chars, &self.links);
+            let cut = self.cut_at(start.line, last_cut);
+            let text = &cut.text;
+            let from = cut.after(start.chars);
             let to = if end.line == start.line {
-                split_at(&text.text, end.chars, &self.links)
+                cut.after(end.chars)
             } else {
                 text.text.len()
             };
@@ -2072,9 +2397,9 @@ impl Note<'_> {
         }
 
         if end.chars > 0 && at <= end.line {
-            let text = self.text_at(end.line);
-            let to = split_at(&text.text, end.chars, &self.links);
-            let shown = text.quoted(text.text[..to].trim_end());
+            let cut = self.cut_at(end.line, last_cut);
+            let text = &cut.text;
+            let shown = text.quoted(text.text[..cut.after(end.chars)].trim_end());
             let shown = format!("{}{}", text.before, &shown[text.quotes.len()..]);
             out.push(outdented(&shown, column));
         }
@@ -2084,21 +2409,17 @@ impl Note<'_> {
         {
             out.push(String::from(fence.sign).repeat(fence.count));
         }
-        let mut sheet = out.join("\n").trim_matches('\n').to_owned();
-        let held = start.line..end.line;
-        let missing = missing_definitions(&sheet, &held, &self.lines, &self.definitions);
-        sheet.push_str(&missing);
-        sheet
+        out.join("\n").trim_matches('\n').to_owned()
     }
 
     fn text_at(&self, line: usize) -> TextAt<'_> {
-        let block = self.blocks.iter().find(|block| block.lines.contains(&line));
-        let lines = block.and_then(|block| match &block.kind {
+        let lines = self.block_at(line).and_then(|block| match &block.kind {
             BlockKind::Paragraph(_) => Some(block.lines.clone()),
             BlockKind::Quote(items)
             | BlockKind::Callout { body: items, .. }
             | BlockKind::List(items) => {
-                let item = items.iter().find(|item| item.lines.contains(&line));
+                let at = items.partition_point(|item| item.lines.end <= line);
+                let item = items.get(at).filter(|item| item.lines.contains(&line));
                 item.map(|item| item.lines.clone())
             }
             _ => None,
@@ -2136,27 +2457,42 @@ impl TextAt<'_> {
     }
 }
 
-/// Where to cut a text so that its first part shows at least so many characters and no look or link is torn.
-fn split_at(text: &str, chars: usize, links: &Links) -> usize {
-    let shown = |part: &str| -> String {
-        let runs = inline_runs(part, links);
-        let signs = runs.iter().flat_map(|run| run.text.chars());
-        signs.filter(|c| !c.is_whitespace()).collect()
-    };
-    let whole = shown(text);
+/// The text at a line of a note, and where it can be cut.
+struct CutText<'a> {
+    line: usize,
+    text: TextAt<'a>,
+    /// The places, each after the characters that are shown before it, not counting blanks.
+    places: Vec<(usize, usize)>,
+}
+
+impl CutText<'_> {
+    /// Where the text goes on after at least so many characters.
+    fn after(&self, chars: usize) -> usize {
+        let at = self.places.partition_point(|(count, _)| *count < chars);
+        let place = self.places.get(at);
+        place.map_or(self.text.text.len(), |(_, byte)| *byte)
+    }
+}
+
+/// Where a text can be cut without tearing a word, a look or a link, each with the characters shown before it.
+fn cuts_in(text: &str, links: &Links) -> Vec<(usize, usize)> {
+    let mut places = Vec::new();
     let mut count = 0;
     let mut before = ' ';
-    for (at, c) in text.char_indices() {
-        if count >= chars && (c.is_whitespace() || breaks_anywhere(c) || breaks_anywhere(before)) {
-            let head = shown(&text[..at]);
-            if head.chars().count() >= chars && head + &shown(&text[at..]) == whole {
-                return at;
+    for piece in read_inline(text, links, 0) {
+        let source = piece
+            .source
+            .filter(|_| piece.run.looks_like(&Run::default()));
+        for (at, c) in piece.run.text.char_indices() {
+            let is_end = c.is_whitespace() || breaks_anywhere(c) || breaks_anywhere(before);
+            if let Some(source) = source.filter(|_| is_end) {
+                places.push((count, source + at));
             }
+            count += usize::from(!c.is_whitespace());
+            before = c;
         }
-        count += usize::from(!c.is_whitespace());
-        before = c;
     }
-    text.len()
+    places
 }
 
 /* ── What the views ask for ── */
@@ -2217,15 +2553,105 @@ fn compute_document_stats_str(source: &str) -> NativeDocumentStats {
     }
 }
 
-/// The note with one of its checkboxes ticked or cleared, if that changes it.
-fn toggle_task_in(markdown: &str, target_index: u32, checked: bool) -> Option<String> {
+/// The note with the checkbox ticked or cleared that was pressed. `None` if it is not certain which one that is.
+fn toggle_task_in(markdown: &str, press: &NativeTaskPress) -> Option<String> {
     let start = body_start(markdown);
     let lines = read_lines(&markdown[start..]);
-    let (_, at) = *task_boxes(&lines).get(target_index as usize)?;
-    let at = start + at;
+    let at = start + pressed_box(&lines, press)?;
     let is_checked = markdown.as_bytes()[at] != b' ';
-    let sign = if checked { 'x' } else { ' ' };
-    (is_checked != checked).then(|| format!("{}{sign}{}", &markdown[..at], &markdown[at + 1..]))
+    let sign = if press.checked { 'x' } else { ' ' };
+    (is_checked != press.checked)
+        .then(|| format!("{}{sign}{}", &markdown[..at], &markdown[at + 1..]))
+}
+
+/// The byte of the checkbox that was pressed.
+///
+/// The view reads the note with a parser of its own, which does not always see the same checkboxes. So they are told by
+/// their texts, and by their order only where the view has the same ones.
+fn pressed_box(lines: &[Line<'_>], press: &NativeTaskPress) -> Option<usize> {
+    let shown: Vec<String> = press.shown.iter().map(|text| letters_of(text)).collect();
+    let index = press.index as usize;
+    let wanted = shown.get(index)?;
+    let definitions = definitions(lines);
+    let links = links_of(lines, &definitions);
+    let mut footnotes = definitions.iter().filter(|one| one.address.is_none());
+    let end = press.end_line.map_or(lines.len(), |end| end as usize);
+    let section = press.first_line as usize..end.min(lines.len());
+
+    // Every line that looks like a checkbox with this text counts, also in code and HTML.
+    let same = |text: &&String| *text == wanted;
+    let count = shown.iter().filter(same).count();
+    let nth = shown[..index].iter().filter(same).count();
+    let look_alikes = |lines_in: Range<usize>| -> Vec<usize> {
+        lines_in
+            .filter_map(|line| seeming_box(lines, line, wanted, &links))
+            .collect()
+    };
+    if !wanted.is_empty() {
+        let found = look_alikes(section.clone());
+        // Footnotes stand behind the text in a view, so the order can be another.
+        if found.len() > count || count > 1 && footnotes.next().is_some() {
+            return None;
+        }
+        if found.len() == count {
+            return Some(found[nth]);
+        }
+    }
+
+    let mut boxes = task_boxes(lines);
+    boxes.retain(|one| section.contains(&one.lines.start));
+    let own: Vec<String> = boxes.iter().map(|one| one.letters(lines, &links)).collect();
+    let known: HashSet<&String> = own.iter().collect();
+    let seen: HashSet<&String> = shown.iter().collect();
+    let fits = |at: usize| {
+        let (own, shown) = (&own[at], &shown[at]);
+        // A formula or a tag shows less than is written.
+        let written = lines[boxes[at].lines.clone()].iter();
+        let mut written = written.flat_map(|line| line.text.chars());
+        let is_read_otherwise = !seen.contains(own)
+            && !known.contains(shown)
+            && shown.chars().all(|c| written.any(|other| other == c));
+        own == shown || is_read_otherwise
+    };
+    if own.len() == shown.len() && (0..own.len()).all(fits) {
+        return Some(boxes[index].at);
+    }
+    // One in a footnote can be from elsewhere in the note.
+    let found = look_alikes(0..lines.len());
+    (found.len() == 1 && count == 1 && !wanted.is_empty()).then(|| found[0])
+}
+
+/// The byte of the sign if a line looks like a checkbox with a text, given as its letters.
+fn seeming_box(lines: &[Line<'_>], at: usize, wanted: &str, links: &Links) -> Option<usize> {
+    let line = &lines[at];
+    let (_, quoted) = unquoted(&line.text, usize::MAX);
+    let note = quoted.trim_start().strip_prefix("[^");
+    let quoted = note
+        .and_then(|note| note.split_once("]:"))
+        .map_or(quoted, |(_, note)| note);
+    let (_, text) = after_marks(quoted);
+    let is_item = text.len() < quoted.trim_start().len();
+    let (_, first) = task_of(text).filter(|_| is_item)?;
+    let letters = |text: &str| -> String {
+        let runs = inline_runs(text, links);
+        runs.iter().map(|run| letters_of(&run.text)).collect()
+    };
+    if !wanted.starts_with(&letters(first)) {
+        return None;
+    }
+    // The text goes on in the next lines, though not always as far as it seems.
+    let mut whole = first.to_owned();
+    let below = lines[at + 1..].iter();
+    for line in below.take_while(|line| !line.text.trim().is_empty()) {
+        if letters_of(&whole).len() >= wanted.len() * 2 + 100 {
+            break;
+        }
+        whole.push(' ');
+        whole.push_str(unquoted(&line.text, usize::MAX).1.trim_start());
+    }
+    letters(&whole)
+        .starts_with(wanted)
+        .then(|| line.source_byte(line.text.len() - text.len() + 1))
 }
 
 /// The heading a line is, if it starts at its very left as the outline wants it.
@@ -2255,11 +2681,11 @@ fn reading_chunks_of(source: &str, target_chunk_chars: u32) -> Vec<NativeReading
     let has_frontmatter = find_frontmatter_bounds(source).is_some();
     let body_start = body_start(source);
     let lines = read_lines(&source[body_start..]);
-    let boxes = task_boxes(&lines);
     let definitions = definitions(&lines);
 
     // The first line and byte of each section.
     let mut starts = vec![(0, 0)];
+    let named = by_name(&definitions);
     for (at, line) in lines.iter().enumerate() {
         let start = body_start + line.start;
         let is_full = starts
@@ -2280,13 +2706,14 @@ fn reading_chunks_of(source: &str, target_chunk_chars: u32) -> Vec<NativeReading
         // Behind code that never ends they would be code too.
         let is_open = matches!(lines[end - 1].code, Some(CodeLine::Open | CodeLine::Inside));
         if !is_open {
-            let missing = missing_definitions(&markdown, &(first..end), &lines, &definitions);
+            let missing = missing_definitions(&markdown, &(first..end), &lines, &named);
             markdown.push_str(&missing);
         }
         NativeReadingChunk {
             key: format!("sec-{at}"),
             markdown,
-            task_offset: boxes.partition_point(|(line, _)| *line < first) as u32,
+            first_line: first as u32,
+            end_line: end as u32,
             has_frontmatter: at == 0 && has_frontmatter,
         }
     });
@@ -2500,9 +2927,9 @@ impl MarkdownDoc {
         sheets.get(index as usize).cloned()
     }
 
-    /// Toggles the N-th task checkbox in-place in Rust, invalidates caches, and returns whether it changed.
-    pub fn toggle_task(&mut self, target_index: u32, checked: bool) -> bool {
-        if let Some(updated) = toggle_task_in(&self.source, target_index, checked) {
+    /// Ticks or clears the checkbox that was pressed. False if nothing changed, as it is not certain which one that is.
+    pub fn toggle_task(&mut self, press: NativeTaskPress) -> bool {
+        if let Some(updated) = toggle_task_in(&self.source, &press) {
             self.source = Arc::new(updated);
             self.clear_caches();
             true
@@ -2591,9 +3018,15 @@ impl MarkdownNative {
         out
     }
 
-    /// Toggles the `target_index`-th Markdown task checkbox outside fenced code blocks.
-    pub fn toggle_task_in_markdown(markdown: String, target_index: u32, checked: bool) -> String {
-        toggle_task_in(&markdown, target_index, checked).unwrap_or(markdown)
+    /// The note with the checkbox ticked or cleared that was pressed, or `null` if it is not certain which one that is.
+    pub fn toggle_task_in_markdown(markdown: String, press: NativeTaskPress) -> Option<String> {
+        toggle_task_in(&markdown, &press)
+    }
+
+    /// YAML with more items in one of its lists, each given as it is to be written. Every line there was stays.
+    /// `null` where the list is written in a way that has no place to add to.
+    pub fn add_to_yaml_list(yaml: String, key: String, items: Vec<String>) -> Option<String> {
+        add_to_yaml_list(&yaml, &key, &items)
     }
 }
 
@@ -2646,12 +3079,28 @@ mod tests {
             .collect()
     }
 
+    fn press(shown: &[&str], index: u32, checked: bool) -> NativeTaskPress {
+        NativeTaskPress {
+            shown: shown.iter().map(|text| (*text).to_owned()).collect(),
+            index,
+            checked,
+            ..NativeTaskPress::default()
+        }
+    }
+
     /// Every line with a checkbox that a press can reach, in the order Reading view counts them.
     fn pressed(md: &str) -> Vec<String> {
-        let changed = (0..).map_while(|at| {
+        let start = body_start(md);
+        let boxes = task_boxes(&read_lines(&md[start..]));
+        let changed = boxes.iter().filter_map(|one| {
             let next = [true, false]
                 .iter()
-                .find_map(|on| toggle_task_in(md, at, *on))?;
+                .map(|on| {
+                    let sign = if *on { "x" } else { " " };
+                    let (before, after) = md.split_at(start + one.at);
+                    format!("{before}{sign}{}", &after[1..])
+                })
+                .find(|next| next != md)?;
             let mut lines = md.lines().zip(next.lines());
             lines
                 .find(|(old, new)| old != new)
@@ -2711,8 +3160,9 @@ mod tests {
         assert!(preview.contains("Keep it  fast"));
         assert!(!preview.contains("hidden"));
 
-        let toggled = MarkdownNative::toggle_task_in_markdown(md.to_owned(), 0, true);
-        assert!(toggled.contains("- [x] Task 0"));
+        let press = press(&["Task 0", "Task 1"], 0, true);
+        let toggled = MarkdownNative::toggle_task_in_markdown(md.to_owned(), press);
+        assert!(toggled.unwrap().contains("- [x] Task 0"));
 
         // The outline jumps to lines of the whole file.
         let headings = headings_of(md);
@@ -2769,11 +3219,102 @@ mod tests {
                 "* - [x] sixth"
             ]
         );
-        assert_eq!(toggle_task_in("---\na: 1\n---\n- [x] done", 0, true), None);
+        let done = press(&["done"], 0, true);
+        assert_eq!(toggle_task_in("---\na: 1\n---\n- [x] done", &done), None);
         assert_eq!(
-            toggle_task_in("---\n- [ ] a\n---\n- [ ] done", 0, true).unwrap(),
+            toggle_task_in(
+                "---\n- [ ] a\n---\n- [ ] done",
+                &press(&["a", "done"], 1, true)
+            )
+            .unwrap(),
             "---\n- [ ] a\n---\n- [x] done"
         );
+    }
+
+    #[test]
+    fn a_checkbox_is_known_by_its_text_where_a_view_sees_others() {
+        for (md, shown, index, ticked) in [
+            // The view has a heading, a comment and a text where the note seems to have checkboxes.
+            ("- [ ] a\n\t- \n- [ ] b", &["b"][..], 0, Some("- [x] b")),
+            ("<!--\n- [ ] x\n-->\n\n- [ ] y", &["y"], 0, Some("- [x] y")),
+            ("- [ ]\u{A0}a\n- [ ] b", &["b"], 0, Some("- [x] b")),
+            // The text ends where HTML begins.
+            ("- [ ] b\n<div>\n- [ ] b", &["b"], 0, None),
+            ("- [ ] one\n<div>", &["one"], 0, Some("- [x] one")),
+            // Which one of two that say the same is not certain.
+            ("<!--\n- [ ] x\n-->\n\n- [ ] x", &["x"], 0, None),
+            ("- [ ] x\n- [ ] x", &["x", "x"], 1, Some("- [x] x")),
+            // One that the view has and the note does not.
+            ("- [ ] a", &["b", "a"], 0, None),
+            ("- [ ] a", &["b"], 0, None),
+            (
+                "- [ ] one **two** [[N|three]]\n  four",
+                &["one two three four"],
+                0,
+                Some("- [x] one **two** [[N|three]]"),
+            ),
+            // Read differently, but in the same place.
+            ("- [ ] $x$\n- [ ] b", &["", "b"], 0, Some("- [x] $x$")),
+        ] {
+            let next = toggle_task_in(md, &press(shown, index, true));
+            let changed = next.as_deref().map(|next| {
+                let mut lines = md.lines().zip(next.lines());
+                lines.find(|(old, new)| old != new).unwrap().1
+            });
+            assert_eq!(changed, ticked, "{md}");
+        }
+
+        let md = "- [ ] a\n# S\n- [ ] a\n";
+        let in_section = NativeTaskPress {
+            first_line: 1,
+            end_line: Some(3),
+            ..press(&["a"], 0, true)
+        };
+        assert_eq!(
+            toggle_task_in(md, &in_section).unwrap(),
+            "- [ ] a\n# S\n- [x] a\n"
+        );
+    }
+
+    #[test]
+    fn a_fence_that_is_set_in_too_far_opens_no_code() {
+        let texts = |md: &str| -> Vec<bool> {
+            let lines = read_lines(md);
+            lines.iter().map(|line| line.code.is_none()).collect()
+        };
+        assert_eq!(texts("    ```\ntext"), [true, true]);
+        assert_eq!(texts("   ```\ncode"), [false, false]);
+        assert_eq!(
+            texts("- a\n\n  - b\n\n    ```\n    code"),
+            [true, true, true, true, false, false]
+        );
+        assert_eq!(texts("- a\n\ntext\n\n    ```\ntext"), [true; 6]);
+        assert_eq!(texts("> - a\n>   ```\n> code"), [true, false, false]);
+    }
+
+    #[test]
+    fn hostile_notes_are_read_without_a_crash() {
+        let deep = |count: usize| "> ".repeat(count) + "end";
+        let links = "[a ".repeat(3_000) + "x" + &"](u)".repeat(3_000);
+        for md in [
+            deep(3_000),
+            ">".repeat(20_000) + "end",
+            links,
+            "a* ".repeat(20_000),
+            " ".repeat(70_000) + "end",
+            format!("- a\n{}end", " ".repeat(70_000)),
+            [
+                "| a ".repeat(5_000),
+                "|-|".to_owned(),
+                "| b |\n".repeat(100),
+            ]
+            .join("\n"),
+        ] {
+            let note = read_note(&md, true);
+            assert!(!note.blocks.is_empty());
+            let preview = MarkdownNative::preprocess_obsidian_for_preview(md + " %%c%%");
+            assert!(preview.contains("end") || preview.contains('a'));
+        }
     }
 
     #[test]
@@ -2939,6 +3480,80 @@ mod tests {
     }
 
     #[test]
+    fn properties_have_all_the_text_of_their_values() {
+        let value = |yaml: &str| {
+            let props = parse_yaml_properties(yaml);
+            let prop = &props[0];
+            let value = if prop.value_kind == "array" {
+                format!("{:?}", prop.list_val)
+            } else {
+                prop.str_val.clone()
+            };
+            // Every line belongs to it, but for a last one that starts another property.
+            let rest = usize::from(props.len() > 1);
+            assert_eq!(prop.end as usize, yaml.lines().count() - rest, "{yaml}");
+            (value, prop.is_whole)
+        };
+        for (yaml, shown, is_whole) in [
+            ("tags:\n  # work\n  - a\n\n  - b", r#"["a", "b"]"#, true),
+            (
+                "tags: # mine\n- a\n# more\n- b\nx: 1",
+                r#"["a", "b"]"#,
+                true,
+            ),
+            ("tags: [\n  a, # one\n  b\n]\nx: 1", r#"["a", "b"]"#, false),
+            (
+                "by:\n  - name: Bob\n    role: x\n  - Al",
+                r#"["name: Bob, role: x", "Al"]"#,
+                false,
+            ),
+            ("by:\n  name: Bob\n  role: x", "name: Bob, role: x", false),
+            (
+                "text: |\n  one\n    two\n\n  # three",
+                "one\n  two\n\n# three",
+                false,
+            ),
+            ("text: one\n  two", "one two", false),
+            ("color: #ff0000", "#ff0000", true),
+        ] {
+            assert_eq!(value(yaml), (shown.to_owned(), is_whole), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn more_items_join_a_list_and_every_line_stays() {
+        let add = |yaml: &str| add_to_yaml_list(yaml, "tags", &["new".to_owned()]);
+        for (yaml, next) in [
+            (
+                "tags:\n  # work\n  - \"007\"\n\n  - b # why\nx: 1",
+                "tags:\n  # work\n  - \"007\"\n\n  - b # why\n  - new\nx: 1",
+            ),
+            (
+                "tags: # mine\n- name: Bob\n  role: x",
+                "tags: # mine\n- name: Bob\n  role: x\n- new",
+            ),
+            ("tags: [a, \"]\"] # [x]", "tags: [a, \"]\", new] # [x]"),
+            ("a: ü\ntags: []", "a: ü\ntags: [new]"),
+            ("tags: [a,]", "tags: [a, new]"),
+        ] {
+            assert_eq!(add(yaml).as_deref(), Some(next));
+        }
+        assert_eq!(add("tags: [\n  a\n]"), None);
+        assert_eq!(add("tags: one"), None);
+    }
+
+    #[test]
+    fn a_text_between_two_rules_is_no_header() {
+        let md = "---\nOne\n---\nTwo";
+        assert_eq!(raw_frontmatter_yaml_of(md), None);
+        assert_eq!(compute_document_stats_str(md).words, 4);
+        assert_eq!(
+            raw_frontmatter_yaml_of("---\n\n---\nTwo").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
     fn reading_chunks_preserve_fences_and_task_offsets() {
         let big_md = [
             "---\ntitle: Chunk Test\n---",
@@ -2956,9 +3571,9 @@ mod tests {
         let chunks = reading_chunks_of(&big_md, 300);
         assert_eq!(chunks.len(), 2);
         assert!(chunks[0].has_frontmatter);
-        assert_eq!(chunks[0].task_offset, 0);
+        assert_eq!((chunks[0].first_line, chunks[0].end_line), (0, 10));
         assert!(!chunks[1].has_frontmatter);
-        assert_eq!(chunks[1].task_offset, 1);
+        assert_eq!((chunks[1].first_line, chunks[1].end_line), (10, 13));
         assert!(chunks[1].markdown.starts_with("## Section 2"));
     }
 

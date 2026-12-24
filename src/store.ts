@@ -1,4 +1,4 @@
-import { CsvSheet, MarkdownDoc, SystemNative, TextNative, type NativeTextFormat } from "commahash-native";
+import { CsvSheet, MarkdownDoc, SystemNative, TextNative, type NativeTaskPress, type NativeTextFormat } from "commahash-native";
 import fs from "fs/promises";
 import { batch, Clipboard, computed, effect, Picker, platform, setColorScheme, signal, Storage, untracked, type Signal } from "nsh";
 import path from "path";
@@ -1821,12 +1821,12 @@ export function updateTabContent(tabId: string, nextContent: string, options?: {
   scheduleAutosave(tabId);
 }
 
-/** Toggles a Markdown task checkbox directly in Rust (zero full-doc JS copy for large Reading View notes). */
-export function toggleMarkdownTabTask(tabId: string, globalIndex: number, checked: boolean): void {
+/** Ticks or clears the checkbox of a note that was pressed. False if it is not certain which one that is. */
+export function toggleMarkdownTabTask(tabId: string, press: NativeTaskPress): boolean {
   const rt = getRuntime(tabId);
-  if (!rt || rt.kind() === "csv") return;
+  if (!rt || rt.kind() === "csv") return false;
   if (!rt.mdContentMaterialized && rt.mdDoc) {
-    if (!rt.mdDoc.toggleTask(globalIndex, checked)) return;
+    if (!rt.mdDoc.toggleTask(press)) return false;
     rt.revision++;
     batch(() => {
       rt.mdVersion.update((v) => v + 1);
@@ -1834,10 +1834,12 @@ export function toggleMarkdownTabTask(tabId: string, globalIndex: number, checke
       rt.docStats.set(rt.mdDoc!.stats());
     });
     scheduleAutosave(tabId);
-    return;
+    return true;
   }
-  const next = toggleTaskInMarkdown(tabContent(tabId), globalIndex, checked);
+  const next = toggleTaskInMarkdown(tabContent(tabId), press);
+  if (next === null) return false;
   updateTabContent(tabId, next, { external: true });
+  return true;
 }
 
 /* ── Direct In-Memory Native Rust CSV Mutations (Zero Full-File Serialize/Re-Parse!) ── */

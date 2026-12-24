@@ -262,7 +262,7 @@ fn text_keeps_its_looks_and_links_in_the_pdf() {
 
 #[test]
 fn footnotes_have_raised_numbers() {
-    let md = "One[^1], [two][^long] and [^none].\n\n[^1]: First *note*.\n[^long]: Second\n[^14]: Third\n";
+    let md = "One[^b], [two][^1] and [^none].\n\n[^1]: Second\n[^b]: First *note*.\n[^14]: Third\n";
     let xml = part(&docx(md, None), "word/document.xml");
     let paragraphs = xml.split("</w:p>").map(|paragraph| {
         let texts = paragraph.split("<w:t").skip(1);
@@ -276,11 +276,52 @@ fn footnotes_have_raised_numbers() {
         shown,
         [
             "One¹, [two]² and [^none].",
-            "¹ First note.",
             "² Second",
-            "¹⁴ Third"
+            "¹ First note.",
+            "³ Third"
         ]
     );
+}
+
+#[test]
+fn notes_that_show_nothing_or_little_are_exported() {
+    for md in [
+        "",
+        ">",
+        "> ---",
+        "> %%x%%",
+        "> [a]: b",
+        "> [!note]",
+        "```\n```",
+        "- ",
+        "---",
+    ] {
+        assert_eq!(pages(&print(md)).len(), 1, "{md}");
+        part(&docx(md, None), "word/document.xml");
+    }
+    let xml = part(
+        &docx("---\ntext: |\n  one\n  two\n---\n", None),
+        "word/document.xml",
+    );
+    assert!(xml.contains("one") && xml.contains("two"));
+    let xml = part(&docx("---\nOne\n---\nTwo", None), "word/document.xml");
+    assert!(xml.contains("One") && xml.contains("Two"));
+}
+
+#[test]
+fn word_documents_have_no_table_that_word_cannot_open() {
+    let row = |count: usize| vec!["a"; count].join("|") + "\n";
+    let marks = |count: usize| vec!["-"; count].join("|") + "\n";
+    let columns = |count: usize| {
+        let md = row(count) + &marks(count) + &row(count);
+        let xml = part(&docx(&md, None), "word/document.xml");
+        xml.matches("<w:gridCol ").count()
+    };
+    assert_eq!((columns(63), columns(64)), (63, 0));
+
+    let sheet = CsvSheet::new(vec!["a"; 64].join(","), None);
+    let error = export_csv_docx(sheet.data_ref(), PAPER, "never written.docx").unwrap_err();
+    assert!(error.contains("63 columns"), "{error}");
 }
 
 #[test]

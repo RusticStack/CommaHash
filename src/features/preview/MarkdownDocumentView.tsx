@@ -1,3 +1,4 @@
+import type { NativeTaskPress } from "commahash-native";
 import fs from "fs/promises";
 import {
   computed,
@@ -28,6 +29,7 @@ import { classifyDocument, isImageFile, isInsideFolder, resolveImageSource } fro
 import {
   markMatches,
   parseNote,
+  tasksOf,
   wikilinkParts,
   type CalloutData,
   type FindMarks,
@@ -52,7 +54,7 @@ import {
   vaultRoot,
 } from "../../store";
 import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
-import { Badge, Button, Icon, Surface, Toggle, type ColorToken } from "../../ui";
+import { Badge, Button, Icon, showToast, Surface, Toggle, type ColorToken } from "../../ui";
 import { motionClass } from "../../ui/motion";
 import { bindFindKey, FindBar } from "../editor/FindBar";
 import { DocumentModeControls, isCompactPane } from "../shell/DocumentWorkspace";
@@ -281,13 +283,15 @@ export function MarkdownContent(props: {
   includeFrontmatter?: boolean;
   /** It is shown inside another note. */
   embedded?: boolean;
-  onToggleTask?: (index: number, checked: boolean) => void;
+  onToggleTask?: (press: NativeTaskPress) => void;
   /** The text to mark. */
   marks?: FindMarks | null;
   /** The current match is shown: `place` is the view to bring into sight. */
   onFound?: (place: ViewRef, found: FoundData) => void;
 }) {
-  const parsed = computed(() => parseNote(props.source, props.isMdx ?? false, token("page-highlight")));
+  const parsed = computed(() =>
+    parseNote(props.source, props.isMdx ?? false, token("page-highlight"), props.includeFrontmatter !== false),
+  );
   const document = computed(() => (props.marks ? markMatches(parsed(), props.marks) : parsed()));
 
   const renderCustom = (node: TextViewCustomNode) => {
@@ -445,7 +449,9 @@ export function MarkdownContent(props: {
       {...look()}
       {...rendering}
       document={document()}
-      onTaskPress={({ index, checked }) => props.onToggleTask?.(index, checked)}
+      onTaskPress={({ index, checked }) =>
+        props.onToggleTask?.({ shown: tasksOf(parsed()).map((task) => task.text), index, checked, firstLine: 0 })
+      }
       class={
         props.compact
           ? "gap-2.5 text-sm leading-6 text-page-foreground"
@@ -502,6 +508,14 @@ export function MarkdownReadingView(props: { tabId: string }) {
   });
 
   const isMdx = () => tabKind(props.tabId) === "mdx";
+
+  const toggleTask = (press: NativeTaskPress) => {
+    if (toggleMarkdownTabTask(props.tabId, press)) return;
+    showToast("The checkbox was not changed", {
+      description: "Its place in the note is not certain. Change it in Live or Source.",
+      tone: "warning",
+    });
+  };
 
   /* ── Find ── */
 
@@ -616,9 +630,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
                     scroller?.scrollTo({ y: Math.max(0, top + PAGE_TOP), animated: false }),
                   )
                 }
-                onToggleTask={(index, checked) => {
-                  toggleMarkdownTabTask(props.tabId, index, checked);
-                }}
+                onToggleTask={toggleTask}
               />
             </View>
           </Scroll>
@@ -648,10 +660,9 @@ export function MarkdownReadingView(props: { tabId: string }) {
                       list?.scrollToIndex({ index: stub().index, viewOffset: -top, animated: false }),
                     )
                   }
-                  onToggleTask={(localIdx, checked) => {
-                    const globalIdx = (chunk()?.taskOffset ?? 0) + localIdx;
-                    toggleMarkdownTabTask(props.tabId, globalIdx, checked);
-                  }}
+                  onToggleTask={(press) =>
+                    toggleTask({ ...press, firstLine: chunk()?.firstLine ?? 0, endLine: chunk()?.endLine })
+                  }
                 />
               </View>
             );

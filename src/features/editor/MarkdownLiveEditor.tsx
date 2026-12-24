@@ -31,11 +31,7 @@ import {
 } from "nsh/base";
 import { resolveImageSource } from "../../lib/files";
 import { LiveMarkdownBridge } from "../../lib/liveMarkdown";
-import {
-  extractFrontmatter,
-  withProperty,
-  type FrontmatterProperty,
-} from "../../lib/obsidian";
+import { extractFrontmatter, withProperty, type PropertyChange } from "../../lib/obsidian";
 import {
   activeTabId,
   markTabDirty,
@@ -109,9 +105,15 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   // A second document, never shown: it tells how the editor writes a piece of Markdown.
   let scratch: RichEditorSession | null = null;
   const canonicalize = (text: string) => {
-    scratch ??= createRichEditor({ extensions, content: "", format: "markdown", editable: true });
-    scratch.setContent(text, "markdown");
-    return scratch.getMarkdown();
+    try {
+      scratch ??= createRichEditor({ extensions, content: "", format: "markdown", editable: true });
+      scratch.setContent(text, "markdown");
+      return scratch.getMarkdown();
+    } catch {
+      // The parser fails on a few texts. As they are, they count as changed, and what the editor has is written.
+      scratch = null;
+      return text;
+    }
   };
 
   const resolveImage = (src: string) => {
@@ -433,11 +435,14 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     session.focus();
   };
 
-  const editProperty = (key: string, value: FrontmatterProperty["value"] | null) => {
+  const editProperty = (key: string, change: PropertyChange): boolean => {
     flushMarkdownToStore();
-    setHead(splitSource(withProperty(tabContent(props.tabId), key, value)).head);
+    const next = withProperty(tabContent(props.tabId), key, change);
+    if (next === null) return false;
+    setHead(splitSource(next).head);
     pendingSync = true;
     flushMarkdownToStore();
+    return true;
   };
 
   /* ── Find ── */

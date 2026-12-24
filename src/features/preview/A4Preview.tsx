@@ -228,6 +228,7 @@ export function A4Preview(props: { tabId: string }) {
                   source={mdPageSource(item().pageIndex)}
                   docPath={docPath()}
                   isMdx={kind() === "mdx"}
+                  includeFrontmatter={item().pageIndex === 0}
                   compact
                 />
               </View>

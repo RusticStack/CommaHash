@@ -7,7 +7,7 @@ import {
   type TextViewInline,
 } from "nsh/base";
 import { findMatches } from "./find";
-import { preprocessObsidianForPreview } from "./obsidian";
+import { extractFrontmatter, preprocessObsidianForPreview } from "./obsidian";
 
 const OBSIDIAN_EXTENSIONS: MarkdownExtension[] = [
   { name: "callout", container: "callout" },
@@ -112,13 +112,31 @@ function withHighlights(run: Run, color: string): Run {
   return result;
 }
 
-/** What Reading view and the A4 pages show for a piece of a note, its highlights in `highlightColor`. */
-export function parseNote(source: string, isMdx: boolean, highlightColor: string): TextViewDocument {
-  const document = TextView.parse(
-    preprocessObsidianForPreview(source),
-    { frontmatter: true, alerts: true, math: true, mdx: isMdx, html: !isMdx },
-    OBSIDIAN_EXTENSIONS,
-  );
+/** An MDX file is no Markdown while a tag in it is still open: until then it is read without its components. */
+function readMdx(read: (mdx: boolean) => TextViewDocument): TextViewDocument {
+  try {
+    return read(true);
+  } catch {
+    return read(false);
+  }
+}
+
+/**
+ * What Reading view and the A4 pages show for a piece of a note, its highlights in `highlightColor`.
+ * `isStart` is false for a piece from the middle, where a rule at the top starts no properties.
+ */
+export function parseNote(source: string, isMdx: boolean, highlightColor: string, isStart = true): TextViewDocument {
+  const markdown = preprocessObsidianForPreview(source);
+  const frontmatter = isStart && extractFrontmatter(source).rawYaml !== null;
+  const read = (mdx: boolean) =>
+    TextView.parse(markdown, { frontmatter, alerts: true, math: true, mdx, html: !mdx }, OBSIDIAN_EXTENSIONS);
+  let document: TextViewDocument;
+  try {
+    document = isMdx ? readMdx(read) : read(false);
+  } catch {
+    // The parser fails on a few notes, such as ones with lists in lists that nobody would write. Their text shows.
+    document = { blocks: [{ type: "codeBlock", code: source }] };
+  }
   return changeDocument(document, { run: (run, kind) => (kind === "text" ? withHighlights(run, highlightColor) : run) });
 }
 
@@ -194,6 +212,26 @@ export function runTexts(document: TextViewDocument): string[] {
     },
   });
   return texts;
+}
+
+/** The checkboxes of a document with the text behind each, in the order in which `TextView` counts them. */
+export function tasksOf(document: TextViewDocument): { text: string; checked: boolean }[] {
+  const tasks: { text: string; checked: boolean }[] = [];
+  const walk = (blocks: TextViewBlock[]) => {
+    for (const block of blocks) {
+      if (block.type === "blockquote" || block.type === "details") walk(block.children);
+      if (block.type !== "list") continue;
+      for (const { checked, children } of block.items) {
+        const [first] = children;
+        const text = first?.type === "paragraph" ? first.content.map(textOf).join("") : "";
+        if (checked !== undefined) tasks.push({ text, checked });
+        walk(children);
+      }
+    }
+  };
+  walk(document.blocks);
+  document.footnotes?.forEach((note) => walk(note.children));
+  return tasks;
 }
 
 /** The document with every match marked, and a `found` node where the current one is. */

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::*;
 
 use crate::csv::CsvData;
-use crate::markdown::{BlockKind, NativeFrontmatterProp, Note, read_note};
+use crate::markdown::{BlockKind, MOST_COLUMNS, NativeFrontmatterProp, Note, read_note};
 use crate::textio::write_file;
 use crate::word::media::Picture;
 use crate::workbook::NativePrintResult;
@@ -141,6 +141,12 @@ pub(crate) fn export_csv_docx(
     paper: Paper<'_>,
     out_path: &str,
 ) -> Result<u64, String> {
+    let columns = data.headers_slice().len();
+    if columns > MOST_COLUMNS {
+        return Err(format!(
+            "A table in Word has at most {MOST_COLUMNS} columns, and this one has {columns}. Export it as a PDF, or open it as an Excel workbook."
+        ));
+    }
     let bytes = docx::write_csv(data, paper).map_err(not_written)?;
     write_bytes_to_file(out_path, &bytes)
 }

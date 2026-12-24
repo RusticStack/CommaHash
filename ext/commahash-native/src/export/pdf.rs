@@ -778,8 +778,11 @@ impl<'a> Pager<'a> {
     /// Prints rows one after the other. `keeps` is for ones that stay on one page if they can.
     fn rows(&mut self, rows: &[Row<'_>], keeps: bool) {
         let height: f64 = rows.iter().map(|row| row.height).sum();
-        if keeps && height <= self.full_height() {
-            self.make_room(height, rows[0].place);
+        if let Some(first) = rows
+            .first()
+            .filter(|_| keeps && height <= self.full_height())
+        {
+            self.make_room(height, first.place);
         }
         for row in rows {
             self.make_room(row.height, row.place);
@@ -789,13 +792,16 @@ impl<'a> Pager<'a> {
 
     /// Prints rows in a frame, which goes on over the next pages if it has to.
     fn framed(&mut self, mut rows: &[Row<'_>], frame: &Frame) {
+        let Some(first) = rows.first() else {
+            return;
+        };
         let around = frame.above + frame.below;
         let height = |rows: &[Row<'_>]| rows.iter().map(|row| row.height).sum::<f64>() + around;
         let whole = height(rows);
         if whole <= self.full_height() {
-            self.make_room(whole, rows[0].place);
+            self.make_room(whole, first.place);
         } else {
-            self.make_room(height(&rows[..rows.len().min(3)]), rows[0].place);
+            self.make_room(height(&rows[..rows.len().min(3)]), first.place);
         }
         let left = self.paper.margin();
         while !rows.is_empty() {

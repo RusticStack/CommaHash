@@ -619,6 +619,9 @@ test("an export asks before it replaces a file", async () => {
   await app.press("id:confirm-export-btn");
   await app.waitFor("id:reveal-export-btn", SLOW);
   expect(new TextDecoder().decode((await fs.readFile(file)).subarray(0, 8))).toBe("%PDF-1.4");
+  // The next one asks again.
+  await app.press("id:confirm-export-btn");
+  await app.waitUntil(() => asked.length === 3, SLOW);
 });
 
 test("a checkbox pressed in Reading view is ticked in its own line", async () => {
@@ -630,6 +633,49 @@ test("a checkbox pressed in Reading view is ticked in its own line", async () =>
   expect(app.count("role:checkbox")).toBe(2);
   await app.press("role:checkbox >> nth=1");
   await saves(app, path.join(dir, "Note.md"), note.replace("1) [ ]", "1) [x]"));
+});
+
+test("a checkbox after ones that the note only seems to have is ticked in its own line", async () => {
+  const note = "> [!todo] Box\n> - [ ] in a box\n\n<!--\n- [ ] in a comment\n-->\n\n- [ ] first\n- [ ] last\n";
+  const dir = await makeVault("seeming-tasks", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:last", SLOW);
+  await app.press(`role:checkbox >> nth=${app.count("role:checkbox") - 1}`);
+  await saves(app, path.join(dir, "Note.md"), note.replace("[ ] last", "[x] last"));
+});
+
+test("a note that the editor cannot read opens in Source and leaves the others alone", async () => {
+  // The Markdown parser of NSH 0.11 fails on a list in a list like this one.
+  const note = "Intro\n\n1. one\n    ```\n- two\n";
+  const dir = await makeVault("unreadable", { "Bad.md": note, "Good.md": "Fine\n" });
+  const app = await openVault(dir, ["Bad.md", "Good.md"]);
+  await app.press("label:Bad.md");
+  await app.waitFor("Live cannot show this document", SLOW);
+  await app.press("id:mode-reading");
+  await app.waitFor("1 min read", SLOW);
+  expect(app.count("Live cannot show this document")).toBe(0);
+  await app.press("id:mode-live");
+  await app.press("Open in Source");
+  await app.waitFor("label:Source editor for Bad.md", SLOW);
+  expect(await fs.readFile(path.join(dir, "Bad.md"), "utf8")).toBe(note);
+  await app.clear("label:Source editor for Bad.md");
+  await app.type("label:Source editor for Bad.md", "Good again");
+  await app.press("id:mode-live");
+  await app.waitFor("label:Rich editor for Bad.md", SLOW);
+  expect(app.count("Live cannot show this document")).toBe(0);
+});
+
+test("more tags join those of a note where they are", async () => {
+  const note = '---\ntags:\n  # work\n  - "007"\n---\n\nText\n';
+  const dir = await makeVault("more-tags", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("label:Expand properties");
+  await app.press("Add property");
+  await app.type("label:Property key", "tags");
+  await app.type("label:Property value", "new, 007");
+  await app.press("Add");
+  await saves(app, path.join(dir, "Note.md"), note.replace('"007"\n', '"007"\n  - new\n'));
 });
 
 test("a note embedded in another shows its text, not its properties and marks", async () => {

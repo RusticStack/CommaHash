@@ -1,4 +1,4 @@
-import { MarkdownNative, type NativeFrontmatterProp } from "commahash-native";
+import { MarkdownNative, type NativeFrontmatterProp, type NativeTaskPress } from "commahash-native";
 import type { ColorToken, IconName } from "../ui/Icon";
 
 /* ── Obsidian Callout Definitions (all 13 families + aliases) ── */
@@ -43,7 +43,9 @@ const CALLOUT_DEFS: Record<string, CalloutSpec> = {
 };
 
 /** Text that YAML would take for something else, or cut, if it stood without quotes. */
-const RE_YAML_NEEDS_QUOTES = /^[*&@!|>%`"']|^[-?](\s|$)|^\s|\s$|[:[\]{}#\r\n]/;
+const RE_YAML_NEEDS_QUOTES = /^[*&@!|>%`"',]|^[-?](\s|$)|^\s|\s$|[:[\]{}#\r\n]/;
+/** Text that YAML would read as a number, a truth value or nothing. */
+const RE_YAML_NO_TEXT = /^([-+]?(0x[\da-f]+|0o?[0-7]+|\d[\d_]*\.?\d*(e[-+]?\d+)?|\.\d+(e[-+]?\d+)?|\.inf)|\.nan|~|null|true|false)$/i;
 
 export function resolveCalloutSpec(rawType: string): CalloutSpec {
   const key = rawType.trim().toLowerCase();
@@ -77,9 +79,12 @@ function mapNativeProp(p: NativeFrontmatterProp): FrontmatterProperty {
   return { key: p.key, value: p.strVal };
 }
 
-export function parseYamlProperties(yamlText: string): FrontmatterProperty[] {
-  const wrapped = `---\n${yamlText}\n---\n`;
-  return MarkdownNative.extractFrontmatter(wrapped).properties.map(mapNativeProp);
+function nativeProperties(yaml: string): NativeFrontmatterProp[] {
+  return MarkdownNative.extractFrontmatter(`---\n${yaml}\n---\n`).properties;
+}
+
+export function parseYamlProperties(yaml: string): FrontmatterProperty[] {
+  return nativeProperties(yaml).map(mapNativeProp);
 }
 
 export function extractFrontmatter(markdown: string): ExtractedFrontmatter {
@@ -91,7 +96,11 @@ export function extractFrontmatter(markdown: string): ExtractedFrontmatter {
   };
 }
 
-const yamlText = (text: string) => (RE_YAML_NEEDS_QUOTES.test(text) ? JSON.stringify(text) : text);
+const yamlText = (text: string) =>
+  RE_YAML_NEEDS_QUOTES.test(text) || RE_YAML_NO_TEXT.test(text) ? JSON.stringify(text) : text;
+
+/** What becomes of a property: its new value, more items for its list, or `null` to take it out. */
+export type PropertyChange = FrontmatterProperty["value"] | { add: string[] } | null;
 
 export function serializeFrontmatter(properties: FrontmatterProperty[]): string {
   const lines = properties.flatMap(({ key, value }) =>
@@ -102,30 +111,41 @@ export function serializeFrontmatter(properties: FrontmatterProperty[]): string 
   return lines.join("\n");
 }
 
-/** Sets one property in YAML text, or takes it out with `null`. Every other line stays as the user wrote it. */
-export function editYamlProperty(yaml: string, key: string, value: FrontmatterProperty["value"] | null): string {
+/**
+ * Changes one property in YAML text. Every other line stays as the user wrote it.
+ * Gives `null` where the value is written in a way that a change here would lose a part of it.
+ */
+export function editYamlProperty(yaml: string, key: string, change: PropertyChange): string | null {
   const lines = yaml === "" ? [] : yaml.split("\n");
-  const written = [key, JSON.stringify(key), `'${key.replaceAll("'", "''")}'`];
-  const isKey = (line: string) => written.some((k) => line.startsWith(k) && /^\s*:(\s|$)/.test(line.slice(k.length)));
-  const start = lines.findIndex(isKey);
+  const old = nativeProperties(yaml).find((p) => p.key === key);
+  let value = change;
+  if (value !== null && typeof value === "object" && "add" in value) {
+    const isList = old?.valueKind === "array";
+    const before = old ? [mapNativeProp(old).value].flat().map(String).filter(Boolean) : [];
+    const more = [...new Set(value.add)].filter((item) => !before.includes(item));
+    if (isList) {
+      // A list in brackets has commas between its items.
+      const written = more.map((item) => (item.includes(",") ? JSON.stringify(item) : yamlText(item)));
+      return more.length === 0 ? yaml : MarkdownNative.addToYamlList(yaml, key, written) ?? null;
+    }
+    value = [...before, ...more];
+  }
   const next = value === null ? [] : serializeFrontmatter([{ key, value }]).split("\n");
-  if (start < 0) return [...lines, ...next].join("\n");
-
-  // Its value goes on over the indented lines and list items below it.
-  let end = start + 1;
-  while (end < lines.length && /^(\s|-(\s|$)|$)/.test(lines[end])) end++;
-  while (end > start + 1 && lines[end - 1].trim() === "") end--;
-  lines.splice(start, end - start, ...next);
+  if (!old) return [...lines, ...next].join("\n");
+  if (value !== null && !old.isWhole) return null;
+  lines.splice(old.line, old.end - old.line, ...next);
   return lines.join("\n");
 }
 
-/** The document with one property set, or taken out with `null`. */
-export function withProperty(source: string, key: string, value: FrontmatterProperty["value"] | null): string {
+/** The document with one property changed, or `null` where that would lose a part of it. */
+export function withProperty(source: string, key: string, change: PropertyChange): string | null {
   const { rawYaml, body } = extractFrontmatter(source);
-  const yaml = editYamlProperty(rawYaml ?? "", key, value);
+  const yaml = editYamlProperty(rawYaml ?? "", key, change);
+  if (yaml === null) return null;
   if (yaml.trim() === "") return rawYaml === null ? source : body.replace(/^\n/, "");
   if (rawYaml === null || rawYaml.trim() === "") return `---\n${yaml}\n---\n${body.startsWith("\n") ? "" : "\n"}${body}`;
-  const at = source.indexOf(rawYaml);
+  // The YAML starts in the second line.
+  const at = source.indexOf("\n") + 1;
   return source.slice(0, at) + yaml + source.slice(at + rawYaml.length);
 }
 
@@ -139,9 +159,9 @@ export function preprocessObsidianForPreview(markdown: string): string {
   return MarkdownNative.preprocessObsidianForPreview(markdown);
 }
 
-/** Toggles the N-th Markdown task checkbox (`- [ ]` <-> `- [x]`) in source text via Rust. */
-export function toggleTaskInMarkdown(markdown: string, targetIndex: number, checked: boolean): string {
-  return MarkdownNative.toggleTaskInMarkdown(markdown, targetIndex, checked);
+/** The note with the checkbox ticked or cleared that was pressed, or `null` if it is not certain which one that is. */
+export function toggleTaskInMarkdown(markdown: string, press: NativeTaskPress): string | null {
+  return MarkdownNative.toggleTaskInMarkdown(markdown, press) ?? null;
 }
 
 /* ── Reading Statistics (Native Rust) ── */

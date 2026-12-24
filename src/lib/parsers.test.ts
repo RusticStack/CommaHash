@@ -10,6 +10,7 @@ import {
   preprocessObsidianForPreview,
   toggleTaskInMarkdown,
 } from "./obsidian";
+import { parseNote, tasksOf } from "./noteDocument";
 import { scanVaultDirectory } from "./vaultFs";
 
 const SAMPLE_VAULT = path.resolve("sample-vault");
@@ -66,8 +67,8 @@ test("Obsidian frontmatter, callouts, comments, task toggling, and A4 pagination
   expect(preprocessed.includes(":::callout[Watch Out]{type=warning}")).toBe(true);
   expect(preprocessed.includes(":::pagebreak")).toBe(true);
 
-  const toggled = toggleTaskInMarkdown(md, 0, true);
-  expect(toggled.includes("- [x] First item")).toBe(true);
+  const press = { shown: tasksOf(parseNote(md, false, "")).map((task) => task.text), index: 0, checked: true, firstLine: 0 };
+  expect(toggleTaskInMarkdown(md, press)?.includes("- [x] First item")).toBe(true);
 
   const doc = new MarkdownDoc(md);
   expect(doc.layOutA4(a4("Plan.md"))).toBe(2);
