@@ -14,10 +14,10 @@ Reduced motion turns every line below into an instant change.
 
 | Screen | Change | Motion |
 | --- | --- | --- |
-| Shell | Sidebar or side panel opens or closes | `animateLayoutChange`, `base` |
-| Shell | Split view opens or closes | `animateLayoutChange`, `base` |
+| Shell | Sidebar or side panel opens or closes | `animateLayoutChange` |
+| Shell | Split view opens or closes | `animateLayoutChange` |
 | Shell | Splitter dragged | None: follows the pointer 1:1 |
-| Shell | Active pane changes | Its title goes from muted to foreground, `transition-colors`, `fast` |
+| Shell | Active pane changes | Its title goes from muted to foreground, `motionClass.row` |
 | Sidebar | Files / Search | The segmented control's one indicator slides; the content swaps at once, for the keyboard is already in the field |
 | Sidebar | Search runs | The count line changes in place; rows do not animate, results change with every key |
 | Sidebar | Row hovered, pressed | Wash, `motionClass.row` |
@@ -30,8 +30,8 @@ Reduced motion turns every line below into an instant change.
 | Word and spreadsheet | Color, borders and other menus open, close | Grow from the trigger, `motionClass.popup` |
 | Spreadsheet | Selection moves, cells scroll or zoom | None: they follow the keys, wheel and pointer 1:1 |
 | Spreadsheet | A cell starts or stops being edited | None: the field takes the place of the cell, with its look |
-| Spreadsheet | Scroll bar hovered, dragged | Its thumb darkens, `transition-opacity`, `base` |
+| Spreadsheet | Scroll bar hovered, dragged | Its thumb darkens, `transition-opacity` |
 | Spreadsheet | Another sheet is shown | The line under the tabs slides; the cells swap at once |
-| Spreadsheet | Chart hovered, selected | Its border and handles fade in, `transition-colors`, `fast` |
+| Spreadsheet | Chart hovered, selected | Its border and handles fade in, `transition-colors` |
 | Spreadsheet | Formula help appears | None: it follows what is typed |
 | Settings | Page color changes | None: a document recoloring in steps would flicker |
