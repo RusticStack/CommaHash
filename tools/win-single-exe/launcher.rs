@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::time::Duration;
 
 const FOOTER_MAGIC: &[u8; 8] = b"CHPKEND1";
 const PAYLOAD_MAGIC: &[u8; 5] = b"CHPK\x01";
@@ -158,13 +159,20 @@ fn install_runtime(extracted: &Path, app_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether another launcher may still be extracting into `dir`. An older one was stopped halfway.
+fn is_being_extracted(dir: &fs::DirEntry) -> bool {
+    dir.file_name().to_string_lossy().contains(".tmp.")
+        && dir
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().map_or(true, |age| age < Duration::from_secs(3600)))
+}
+
 fn cleanup_old_runtimes(root: &Path, keep_name: &str) {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
             let path = entry.path();
-            if name_str != keep_name && !name_str.contains(".tmp.") && !is_running(&path) {
+            if entry.file_name() != keep_name && !is_being_extracted(&entry) && !is_running(&path) {
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -287,7 +295,10 @@ fn run() -> Result<(), String> {
 
         let tmp_dir = root.join(format!("{fingerprint}.tmp.{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
-        extract_bundle(&raw_bundle, &tmp_dir)?;
+        if let Err(err) = extract_bundle(&raw_bundle, &tmp_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
 
         install_runtime(&tmp_dir, &app_dir)?;
         cleanup_old_runtimes(&root, &fingerprint);
