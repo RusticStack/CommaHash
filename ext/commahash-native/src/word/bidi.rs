@@ -1,7 +1,7 @@
 //! Text from right to left: the order its signs stand in on a line and the shapes Arabic letters take in a word.
 
 /// Whether a sign belongs to a script written from right to left.
-pub(super) fn is_rtl(c: char) -> bool {
+pub(crate) fn is_rtl(c: char) -> bool {
     matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
         && !matches!(c, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
 }
@@ -17,7 +17,7 @@ fn is_unit(c: char) -> bool {
 }
 
 /// The places of a line's signs from left to right, each with whether it runs from right to left.
-pub(super) fn visual(signs: &[char], from_right: bool) -> Vec<(usize, bool)> {
+pub(crate) fn visual(signs: &[char], from_right: bool) -> Vec<(usize, bool)> {
     let base = u8::from(from_right);
     // Even levels run from left to right, odd ones from right to left; numbers stay as they are inside both.
     // With each level goes the side its text counts for: numbers among such letters count for the right.
@@ -98,7 +98,7 @@ pub(super) fn visual(signs: &[char], from_right: bool) -> Vec<(usize, bool)> {
 }
 
 /// The bracket that closes what this one opens, for text from right to left.
-pub(super) fn mirrored(c: char) -> Option<char> {
+pub(crate) fn mirrored(c: char) -> Option<char> {
     Some(match c {
         '(' => ')',
         ')' => '(',
@@ -185,7 +185,7 @@ fn is_mark(c: char) -> bool {
 /// The signs to draw for a text: Arabic letters in the shapes they take, everything else as it is. The second
 /// of each pair is the letter itself, for fonts without the shape. `has_both` says whether there is a sign for lam
 /// and alef in one.
-pub(super) fn shaped(text: &str, mut has_both: impl FnMut(char) -> bool) -> Vec<(char, char)> {
+pub(crate) fn shaped(text: &str, mut has_both: impl FnMut(char) -> bool) -> Vec<(char, char)> {
     let signs: Vec<char> = text.chars().collect();
     if !signs.iter().any(|c| matches!(c, '\u{0600}'..='\u{06FF}')) {
         return signs.into_iter().map(|c| (c, c)).collect();

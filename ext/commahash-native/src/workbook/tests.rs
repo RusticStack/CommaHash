@@ -74,11 +74,19 @@ fn clipboard() -> MutexGuard<'static, ()> {
 fn search_reads_rows_and_leads_back_to_their_cells() {
     let mut book = blank();
     let one = first(&book);
-    fill(&mut book, one, "B2", &[&["Rent", "1200"], &["", ""], &["Food", "=C2/4"]]);
+    fill(
+        &mut book,
+        one,
+        "B2",
+        &[&["Rent", "1200"], &["", ""], &["Food", "=C2/4"]],
+    );
     let two = book.add_sheet(None, None).unwrap();
     put(&mut book, two, "D5", "Rent paid");
 
-    assert_eq!(rows::to_text(&book.engine), "Rent\t1200\nFood\t300\nRent paid\n");
+    assert_eq!(
+        rows::to_text(&book.engine),
+        "Rent\t1200\nFood\t300\nRent paid\n"
+    );
     let place = |line, text: &str| {
         let found = book.place_of_line(line, text.to_owned())?;
         Some((found.sheet, found.range.row_start, found.range.col_start))

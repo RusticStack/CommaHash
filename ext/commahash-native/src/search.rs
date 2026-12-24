@@ -155,7 +155,11 @@ fn cut_line(line: &str, line_number: usize, (start, end): Span) -> NativeSearchL
     let lead = before[from..].trim_start();
     NativeSearchLine {
         line: line_number as u32,
-        before: if from > 0 { format!("…{lead}") } else { lead.to_owned() },
+        before: if from > 0 {
+            format!("…{lead}")
+        } else {
+            lead.to_owned()
+        },
         matched: line[start..end].to_owned(),
         after: after[..to].trim_end().to_owned(),
     }
@@ -227,7 +231,12 @@ fn files_of(roots: Vec<String>) -> Vec<NativeVaultFile> {
         .collect()
 }
 
-fn search_files(roots: Vec<String>, query: &str, match_case: bool, limit: usize) -> NativeSearchResult {
+fn search_files(
+    roots: Vec<String>,
+    query: &str,
+    match_case: bool,
+    limit: usize,
+) -> NativeSearchResult {
     let needle = Needle::new(query, match_case);
     let files = files_of(roots);
     let mut found = over_files(&files, |file| {
@@ -268,7 +277,11 @@ fn path_key(path: &Path) -> String {
         }
     }
     let text = clean.to_string_lossy().replace('\\', "/");
-    if cfg!(target_os = "linux") { text } else { text.to_lowercase() }
+    if cfg!(target_os = "linux") {
+        text
+    } else {
+        text.to_lowercase()
+    }
 }
 
 fn percent_decoded(href: &str) -> String {
@@ -444,7 +457,8 @@ mod tests {
     use super::*;
 
     fn folder(name: &str, files: &[(&str, &str)]) -> String {
-        let root = std::env::temp_dir().join(format!("commahash-search-{name}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("commahash-search-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for (path, text) in files {
             let file = root.join(path);
@@ -456,7 +470,13 @@ mod tests {
 
     #[test]
     fn finds_text_in_every_folder_and_script() {
-        let one = folder("one", &[("a.md", "first\nBudget and budget\n"), ("sub/b.csv", "x,BUDGET\n")]);
+        let one = folder(
+            "one",
+            &[
+                ("a.md", "first\nBudget and budget\n"),
+                ("sub/b.csv", "x,BUDGET\n"),
+            ],
+        );
         let two = folder("two", &[("c.md", "ação ÉPICA\n"), ("d.md", "nothing\n")]);
         let roots = vec![one.clone(), two.clone()];
 
@@ -485,19 +505,36 @@ mod tests {
             &[
                 ("Plan.md", "# Plan\n[[Plan]]\n"),
                 ("wiki.md", "see [[plan|the plan]] and [[Plan#Goals]]\n"),
-                ("sub/rel.md", "go [there](../Plan.md) or [web](https://x.y/Plan.md)\n"),
+                (
+                    "sub/rel.md",
+                    "go [there](../Plan.md) or [web](https://x.y/Plan.md)\n",
+                ),
                 ("sub/encoded.md", "[x](<../Plan.md>)\n"),
                 ("other.md", "[[Planner]] plan\n"),
-                ("table.md", "| [[Plan\\|the plan]] | [x](Plan.md \"see (it)\") |\n"),
+                (
+                    "table.md",
+                    "| [[Plan\\|the plan]] | [x](Plan.md \"see (it)\") |\n",
+                ),
                 ("Copy (1).md", "[it](Copy%20(1).md)\n"),
-                ("copies.md", "([a](Copy%20(1).md), [b](<Copy (1).md>)) and [[Copy (1)]]\n"),
+                (
+                    "copies.md",
+                    "([a](Copy%20(1).md), [b](<Copy (1).md>)) and [[Copy (1)]]\n",
+                ),
             ],
         );
         let target = Path::new(&root).join("Plan.md");
         let found = find_backlinks(vec![root.clone()], &target.to_string_lossy());
         let mut names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.count)).collect();
         names.sort_unstable();
-        assert_eq!(names, [("encoded.md", 1), ("rel.md", 1), ("table.md", 2), ("wiki.md", 2)]);
+        assert_eq!(
+            names,
+            [
+                ("encoded.md", 1),
+                ("rel.md", 1),
+                ("table.md", 2),
+                ("wiki.md", 2)
+            ]
+        );
 
         let target = Path::new(&root).join("Copy (1).md");
         let found = find_backlinks(vec![root.clone()], &target.to_string_lossy());

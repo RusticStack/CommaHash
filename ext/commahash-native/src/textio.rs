@@ -209,7 +209,12 @@ pub(crate) fn write_file(
     let temporary = temporary_beside(&target);
     let file = match File::create_new(&temporary) {
         Ok(file) => file,
-        Err(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ) =>
+        {
             return Err(fail(e));
         }
         Err(_) => return File::create(&target).and_then(fill).map_err(fail),
@@ -379,7 +384,9 @@ mod tests {
         });
         assert!(failed.unwrap_err().contains(".tmp"));
         let copies = fs::read_dir(&dir).unwrap().flatten();
-        let mut texts: Vec<_> = copies.map(|copy| fs::read_to_string(copy.path()).unwrap()).collect();
+        let mut texts: Vec<_> = copies
+            .map(|copy| fs::read_to_string(copy.path()).unwrap())
+            .collect();
         texts.sort();
         assert_eq!(texts, ["", "newest"]);
         drop(held);

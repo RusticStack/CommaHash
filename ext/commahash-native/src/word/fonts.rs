@@ -122,7 +122,7 @@ fn installed() -> &'static Database {
 }
 
 /// A font that is in use.
-pub(super) struct Face {
+pub(crate) struct Face {
     data: Vec<u8>,
     index: u32,
     name: String,
@@ -220,16 +220,16 @@ impl Face {
 
 /// The font for a piece of text and what has to be imitated because no font has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Choice {
-    pub(super) face: usize,
+pub(crate) struct Choice {
+    pub(crate) face: usize,
     pub(super) thick: bool,
     pub(super) slant: bool,
 }
 
 /// The fonts of a PDF.
 #[derive(Default)]
-pub(super) struct Fonts {
-    pub(super) faces: Vec<Face>,
+pub(crate) struct Fonts {
+    pub(crate) faces: Vec<Face>,
     opened: HashMap<ID, Option<usize>>,
     chosen: HashMap<(String, bool, bool), Choice>,
     substitutes: HashMap<char, Option<usize>>,
@@ -282,7 +282,7 @@ impl Fonts {
     }
 
     /// The font for text; an error when the computer has none.
-    pub(super) fn choose(
+    pub(crate) fn choose(
         &mut self,
         name: &str,
         bold: bool,
@@ -320,7 +320,7 @@ impl Fonts {
     }
 
     /// The code and width of a sign in a font, or in another one when that font does not have it.
-    pub(super) fn glyph(&mut self, face: usize, c: char) -> Option<(usize, u16, f32)> {
+    pub(crate) fn glyph(&mut self, face: usize, c: char) -> Option<(usize, u16, f32)> {
         if let Some((code, width)) = self.faces[face].glyph(c) {
             return Some((face, code, width));
         }
@@ -525,7 +525,7 @@ pub(super) fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
 
 impl Face {
     /// The objects of the font in a PDF; the first is the font itself, and `first` its number.
-    pub(super) fn objects(&self, at: usize, first: usize) -> Option<Vec<Vec<u8>>> {
+    pub(crate) fn objects(&self, at: usize, first: usize) -> Option<Vec<Vec<u8>>> {
         let face = Parsed::parse(&self.data, self.index).ok()?;
         let units = f32::from(face.units_per_em().max(1));
         let scaled = |n: i16| (f32::from(n) / units * 1000.0).round();
@@ -628,7 +628,7 @@ impl Face {
         ])
     }
 
-    pub(super) fn is_used(&self) -> bool {
+    pub(crate) fn is_used(&self) -> bool {
         !self.used.is_empty()
     }
 }

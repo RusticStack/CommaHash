@@ -1,3 +1,4 @@
+import fs from "fs/promises";
 import { effect, signal, Text, View } from "nsh";
 import path from "path";
 import { getBaseNameWithoutExt } from "../../lib/files";
@@ -30,6 +31,7 @@ import {
 import {
   Button,
   Checkbox,
+  confirmAction,
   Dialog,
   Field,
   SegmentedTab,
@@ -62,6 +64,8 @@ export function ExportDialog() {
   const exporting = signal(false);
   const lastExportedPath = signal<string | null>(null);
   const error = signal<string | null>(null);
+  /** The path from the system's save dialog, which asks before a file is replaced. */
+  let pickedPath: string | null = null;
 
   effect(() => {
     if (exportDialogOpen()) {
@@ -90,6 +94,7 @@ export function ExportDialog() {
     const dir = destPath() ? path.dirname(destPath()) : vaultRoot() ?? safeHomeDir();
     const picked = await pickNativeSaveFile(`${base}.${format()}`, format(), dir);
     if (picked) {
+      pickedPath = picked;
       destPath.set(picked);
       error.set(null);
     }
@@ -101,6 +106,19 @@ export function ExportDialog() {
     const outPath = destPath().trim();
     if (!outPath) {
       error.set("Choose a destination path for the exported file.");
+      return;
+    }
+
+    if (
+      outPath !== pickedPath &&
+      (await fs.exists(outPath)) &&
+      !(await confirmAction({
+        title: `Replace “${path.basename(outPath)}”?`,
+        description: "There is already a file with this name. Exporting replaces it.",
+        confirmLabel: "Replace",
+        destructive: true,
+      }))
+    ) {
       return;
     }
 

@@ -1,3 +1,4 @@
+import { ExportNative } from "commahash-native";
 import { computed, List, Text, View } from "nsh";
 import {
   A4_MARGIN_MM,
@@ -26,6 +27,7 @@ import {
   Select,
   Toggle,
 } from "../../ui";
+import { a4Options } from "../export/exportTab";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
 import { MarkdownContent } from "./MarkdownDocumentView";
 
@@ -61,35 +63,25 @@ export function A4Preview(props: { tabId: string }) {
 
   const mdPages = computed<MdA4PageItem[]>(() => {
     if (kind() === "csv") return [];
-    const count = tabMarkdownDoc(props.tabId).a4PageCount(marginMm(), a4IncludeFrontmatter());
-    // Store only lightweight page index stubs (zero eager 800-page Markdown string marshaling!)
-    const stubs = new Array<MdA4PageItem>(count);
-    for (let pageIndex = 0; pageIndex < count; pageIndex++) {
-      stubs[pageIndex] = { key: `md-page-${pageIndex}`, pageIndex };
-    }
-    return stubs;
+    const count = tabMarkdownDoc(props.tabId).layOutA4(a4Options(props.tabId));
+    return Array.from({ length: count }, (_, pageIndex) => ({ key: `md-page-${pageIndex}`, pageIndex }));
   });
+  /** The text of a page, which only a note that is laid out has. */
+  const mdPageSource = (pageIndex: number) =>
+    pageIndex < mdPages().length ? tabMarkdownDoc(props.tabId).a4PageAt(pageIndex) ?? "" : "";
 
   const csvPages = computed<CsvA4PageItem[]>(() => {
     if (kind() !== "csv") return [];
-    const sheet = tabCsvSheet(props.tabId);
-    const rowsPerPage = a4MarginPreset() === "narrow" ? 28 : a4MarginPreset() === "wide" ? 18 : 22;
-    const rowLen = sheet.rowCount;
-    const total = Math.max(1, rowLen);
-    const pageCount = Math.ceil(total / rowsPerPage);
-    // Store only lightweight page bounds (zero eager row materialization across 2,000+ pages!)
-    const chunks = new Array<CsvA4PageItem>(pageCount);
-    for (let p = 0; p < pageCount; p++) {
-      const startIdx = p * rowsPerPage;
-      chunks[p] = {
-        key: `csv-page-${startIdx + 1}`,
-        startIdx,
-        endIdx: Math.min(rowLen, startIdx + rowsPerPage),
-        startRow: startIdx + 1,
-        pageIndex: p,
-      };
-    }
-    return chunks;
+    const { rowCount } = tabCsvSheet(props.tabId);
+    const rows = ExportNative.csvPageRows(marginMm(), a4ShowHeader(), a4ShowFooter());
+    const pages: CsvA4PageItem[] = [];
+    let startIdx = 0;
+    do {
+      const endIdx = Math.min(rowCount, startIdx + (startIdx === 0 ? rows.first : rows.others));
+      pages.push({ key: `csv-page-${startIdx + 1}`, startIdx, endIdx, startRow: startIdx + 1, pageIndex: pages.length });
+      startIdx = endIdx;
+    } while (startIdx < rowCount);
+    return pages;
   });
 
   const totalPages = () =>
@@ -214,17 +206,10 @@ export function A4Preview(props: { tabId: string }) {
                 </If>
 
                 <MarkdownContent
-                  source={
-                    tabMarkdownDoc(props.tabId).a4PageAt(
-                      marginMm(),
-                      a4IncludeFrontmatter(),
-                      item().pageIndex,
-                    ) ?? ""
-                  }
+                  source={mdPageSource(item().pageIndex)}
                   docPath={docPath()}
                   isMdx={kind() === "mdx"}
                   compact
-                  includeFrontmatter={item().pageIndex === 0 && a4IncludeFrontmatter()}
                 />
               </View>
 
@@ -293,7 +278,7 @@ export function A4Preview(props: { tabId: string }) {
                       <View class="flex-row border-b border-page-border/35 last:border-b-0 bg-page">
                         <Each of={row()} key={(_, c) => `c-${c}`}>
                           {(cell) => (
-                            <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs tabular-nums text-page-foreground">
+                            <Text class="flex-1 min-w-0 truncate px-2.5 py-0.5 text-xs tabular-nums text-page-foreground">
                               {cell()}
                             </Text>
                           )}

@@ -12,7 +12,6 @@ use super::model::{Block, Marks, points};
 use super::page::Section;
 use super::read::{Document, What};
 use super::styles::{Counters, number_in};
-use crate::export::prepare_png_for_pdf_internal;
 
 /// The room between the text and the notes at the foot of a page.
 const NOTE_GAP: f32 = 12.0;
@@ -703,7 +702,10 @@ impl Press {
 /* ── The file ── */
 
 /// Does the same to every item, on all processors.
-fn on_all<T: Sync, R: Send>(items: &[T], work: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
+pub(crate) fn on_all<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(items.len().max(1));
@@ -754,8 +756,25 @@ fn jpeg_channels(bytes: &[u8]) -> (u8, bool) {
     (3, adobe)
 }
 
-/// The object of a picture, and the one that says where it is see-through.
-fn picture_objects(picture: &Picture, mask: usize) -> Vec<Vec<u8>> {
+/// The packed pixels of a PNG.
+fn png_data(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 8;
+    while let Some(&[a, b, c, d, ref name @ ..]) = bytes.get(at..at + 8) {
+        let length = u32::from_be_bytes([a, b, c, d]) as usize;
+        let Some(data) = bytes[at + 8..].get(..length) else {
+            break;
+        };
+        if name == b"IDAT" {
+            out.extend_from_slice(data);
+        }
+        at += length + 12;
+    }
+    out
+}
+
+/// The object of a picture, and the one that says where it is see-through. `None` when it cannot be read.
+pub(crate) fn picture_objects(picture: &Picture, mask: usize) -> Option<Vec<Vec<u8>>> {
     let (width, height) = (picture.width, picture.height);
     let entries = |space: &str| {
         format!(
@@ -775,10 +794,10 @@ fn picture_objects(picture: &Picture, mask: usize) -> Vec<Vec<u8>> {
             (4, false) => ("DeviceCMYK", ""),
             _ => ("DeviceRGB", ""),
         };
-        return vec![raw(
+        return Some(vec![raw(
             format!("{}{turned}/Filter/DCTDecode", entries(space)),
             &picture.bytes,
-        )];
+        )]);
     }
     // A plain PNG goes in as it is: what follows its header says whether something in it is see-through.
     let has_tint = picture
@@ -788,33 +807,26 @@ fn picture_objects(picture: &Picture, mask: usize) -> Vec<Vec<u8>> {
         .any(|name| name == b"tRNS");
     if picture.kind == Kind::Png
         && !has_tint
-        && matches!(picture.bytes.get(24..26), Some([8, 0 | 2]))
-        && let Some(png) =
-            prepare_png_for_pdf_internal(&picture.bytes).filter(|png| png.mode == "passthrough")
+        && let Some([8, color @ (0 | 2), _, _, 0]) = picture.bytes.get(24..29)
     {
-        let space = if png.colors == 3 {
-            "DeviceRGB"
+        let (space, channels) = if *color == 2 {
+            ("DeviceRGB", 3)
         } else {
-            "DeviceGray"
+            ("DeviceGray", 1)
         };
         let how = format!(
-            "/Filter/FlateDecode/DecodeParms<</Predictor 15/Colors {}/BitsPerComponent 8/Columns {width}>>",
-            png.colors
+            "/Filter/FlateDecode/DecodeParms<</Predictor 15/Colors {channels}/BitsPerComponent 8/Columns {width}>>"
         );
-        return vec![raw(format!("{}{how}", entries(space)), &png.idat)];
+        return Some(vec![raw(
+            format!("{}{how}", entries(space)),
+            &png_data(&picture.bytes),
+        )]);
     }
-    let Some(image) = decode(&picture.bytes) else {
-        // One white dot in its place.
-        return vec![raw(
-            "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray"
-                .to_owned(),
-            &[255],
-        )];
-    };
+    let image = decode(&picture.bytes)?;
     let see_through =
         image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel[3] != 255);
     if !see_through {
-        return vec![stream(&entries("DeviceRGB"), &image.to_rgb8())];
+        return Some(vec![stream(&entries("DeviceRGB"), &image.to_rgb8())]);
     }
     let pixels = image.to_rgba8();
     let colors: Vec<u8> = pixels
@@ -822,17 +834,17 @@ fn picture_objects(picture: &Picture, mask: usize) -> Vec<Vec<u8>> {
         .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
         .collect();
     let alpha: Vec<u8> = pixels.pixels().map(|pixel| pixel[3]).collect();
-    vec![
+    Some(vec![
         stream(
             &format!("{}/SMask {mask} 0 R", entries("DeviceRGB")),
             &colors,
         ),
         stream(&entries("DeviceGray"), &alpha),
-    ]
+    ])
 }
 
 /// An address in the letters a PDF can hold.
-fn address(link: &str) -> String {
+pub(crate) fn address(link: &str) -> String {
     let mut out = String::with_capacity(link.len());
     for byte in link.trim().bytes() {
         match byte {
@@ -869,7 +881,11 @@ fn assemble(press: &Press, leaves: Vec<Leaf>, areas: &[Area]) -> Result<Vec<u8>,
     resources.push_str(">>/XObject<<");
     let first = objects.len() + 1;
     let pictures = on_all(&press.pictures, |at, picture| {
-        picture_objects(picture, first + at * 2 + 1)
+        picture_objects(picture, first + at * 2 + 1).unwrap_or_else(|| {
+            // One white dot in its place.
+            let dot = "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray";
+            vec![stream(dot, &[255])]
+        })
     });
     for (at, mut picture) in pictures.into_iter().enumerate() {
         resources.push_str(&format!("/P{at} {} 0 R", objects.len() + 1));

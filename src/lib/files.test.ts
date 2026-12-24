@@ -8,7 +8,7 @@ import {
   resolveImageSource,
   sanitizeFileName,
 } from "./files";
-import { editYamlProperty, withProperty } from "./obsidian";
+import { editYamlProperty, parseYamlProperties, withProperty } from "./obsidian";
 
 const WINDOWS = path.sep === "\\";
 const root = WINDOWS ? "C:\\Vault" : "/vault";
@@ -57,4 +57,22 @@ test("changing a property leaves the other lines of the YAML alone", () => {
   expect(editYamlProperty(yaml, "new", true)).toBe(`${yaml}\nnew: true`);
   expect(withProperty("---\na: 1\n---\n\nBody\n", "a", 2)).toBe("---\na: 2\n---\n\nBody\n");
   expect(withProperty("Body\n", "a", 2)).toBe("---\na: 2\n---\n\nBody\n");
+});
+
+test("a property is read as it was written, whatever its text and name look like", () => {
+  const values = [
+    "* star", "& and", "@home", "!now", "| pipe", "> more", "% off", "`code`", '"quoted"', "'single'", "- dash", "-",
+    "? what", " spaces ", "two\nlines", "a # b", "a: b", "C:\\Notes", "[x]", "-5 degrees", "plain, text",
+  ];
+  for (const value of values) {
+    expect(parseYamlProperties(editYamlProperty("", "key", value))).toEqual([{ key: "key", value }]);
+  }
+  expect(parseYamlProperties(editYamlProperty("", "list", values))).toEqual([{ key: "list", value: values }]);
+
+  const yaml = editYamlProperty(editYamlProperty("", "due date", "soon"), "größe: netto", 5);
+  expect(parseYamlProperties(yaml)).toEqual([
+    { key: "due date", value: "soon" },
+    { key: "größe: netto", value: 5 },
+  ]);
+  expect(editYamlProperty(yaml, "größe: netto", null)).toBe("due date: soon");
 });

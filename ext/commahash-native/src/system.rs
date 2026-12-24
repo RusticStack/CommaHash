@@ -358,13 +358,29 @@ fn print_file(title: &str) -> Result<PathBuf, String> {
     }
     let name: String = title
         .chars()
-        .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(80)
         .collect();
-    let name = if name.trim().is_empty() { "Document" } else { name.trim() };
+    let name = if name.trim().is_empty() {
+        "Document"
+    } else {
+        name.trim()
+    };
     // A program may still have the last print of the same document open.
     (1..1000)
-        .map(|n| folder.join(if n == 1 { format!("{name}.pdf") } else { format!("{name} ({n}).pdf") }))
+        .map(|n| {
+            folder.join(if n == 1 {
+                format!("{name}.pdf")
+            } else {
+                format!("{name} ({n}).pdf")
+            })
+        })
         .find(|path| !path.exists() || std::fs::remove_file(path).is_ok())
         .ok_or_else(|| "The folder for printing is full.".to_owned())
 }
@@ -646,9 +662,17 @@ mod os_impl {
         if read_str(hkcu, &ext_sub, "").is_some_and(|prog_id| is_commahash_prog_id(&prog_id)) {
             hkcu_delete_value(hkcu, &ext_sub, "");
         }
-        hkcu_delete_value(hkcu, &format!(r"{ext_sub}\OpenWithProgids"), win_prog_id(def.group));
+        hkcu_delete_value(
+            hkcu,
+            &format!(r"{ext_sub}\OpenWithProgids"),
+            win_prog_id(def.group),
+        );
         hkcu_delete_value(hkcu, &format!(r"{APPLICATION_KEY}\SupportedTypes"), def.ext);
-        hkcu_delete_value(hkcu, &format!(r"{CAPABILITIES_KEY}\FileAssociations"), def.ext);
+        hkcu_delete_value(
+            hkcu,
+            &format!(r"{CAPABILITIES_KEY}\FileAssociations"),
+            def.ext,
+        );
     }
 
     fn is_commahash_prog_id(prog_id: &str) -> bool {
@@ -660,7 +684,11 @@ mod os_impl {
     fn store_app_name(prog_id: &str) -> Option<String> {
         let classes = RegKey::predef(HKEY_CLASSES_ROOT);
         // Such as `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`.
-        let id = read_str(&classes, &format!(r"{prog_id}\Application"), "AppUserModelID")?;
+        let id = read_str(
+            &classes,
+            &format!(r"{prog_id}\Application"),
+            "AppUserModelID",
+        )?;
         let (package, _) = id.split_once('_')?;
         package.rsplit('.').next().map(str::to_owned)
     }
@@ -674,8 +702,10 @@ mod os_impl {
         }
         let lower = prog_id.to_ascii_lowercase();
         if lower.starts_with("appx") {
-            return store_app_name(prog_id)
-                .map_or_else(|| "Another app".to_owned(), |name| friendly_handler_name(&name));
+            return store_app_name(prog_id).map_or_else(
+                || "Another app".to_owned(),
+                |name| friendly_handler_name(&name),
+            );
         }
         if lower.contains("vscode") || lower.contains("code.exe") {
             return "VS Code".to_owned();
@@ -824,7 +854,12 @@ mod os_impl {
 
         // 2. Register Applications\CommaHash.exe for Windows "Open with" (uses main app icon)
         hkcu_set_str(&hkcu, APPLICATION_KEY, "FriendlyAppName", "CommaHash");
-        hkcu_set_str(&hkcu, &format!(r"{APPLICATION_KEY}\DefaultIcon"), "", &app_icon);
+        hkcu_set_str(
+            &hkcu,
+            &format!(r"{APPLICATION_KEY}\DefaultIcon"),
+            "",
+            &app_icon,
+        );
         hkcu_set_str(
             &hkcu,
             &format!(r"{APPLICATION_KEY}\shell\open\command"),
@@ -1441,8 +1476,14 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn a_store_app_is_not_taken_for_notepad() {
-        assert_eq!(os_impl::friendly_handler_name("AppX0of1an2unknown3app"), "Another app");
-        assert_eq!(os_impl::friendly_handler_name("Applications\\Notepad.exe"), "Windows Notepad");
+        assert_eq!(
+            os_impl::friendly_handler_name("AppX0of1an2unknown3app"),
+            "Another app"
+        );
+        assert_eq!(
+            os_impl::friendly_handler_name("Applications\\Notepad.exe"),
+            "Windows Notepad"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -1450,7 +1491,10 @@ mod tests {
     fn a_file_on_a_network_drive_is_not_deleted_for_good() {
         let file = std::env::temp_dir().join(format!("commahash-trash-{}.md", std::process::id()));
         std::fs::write(&file, "x").unwrap();
-        let on_share = format!(r"\\localhost\{}", file.to_string_lossy().replacen(':', "$", 1));
+        let on_share = format!(
+            r"\\localhost\{}",
+            file.to_string_lossy().replacen(':', "$", 1)
+        );
         // Only administrators reach their own drives this way.
         if Path::new(&on_share).exists() {
             assert_eq!(move_to_trash(Path::new(&on_share)), Ok(false));
@@ -1490,7 +1534,11 @@ mod tests {
     fn a_print_gets_a_file_of_its_own() {
         let title = format!("a/b: {}?", std::process::id());
         let first = print_file(&title).unwrap();
-        assert!(first.to_string_lossy().ends_with(&format!("a_b_ {}_.pdf", std::process::id())));
+        assert!(
+            first
+                .to_string_lossy()
+                .ends_with(&format!("a_b_ {}_.pdf", std::process::id()))
+        );
         std::fs::write(&first, "x").unwrap();
         assert_eq!(print_file(&title).unwrap(), first);
         assert!(!first.exists());

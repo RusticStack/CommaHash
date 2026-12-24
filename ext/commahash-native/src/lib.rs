@@ -16,14 +16,10 @@ mod workbook;
 use nsh_core::prelude::*;
 
 pub use csv::{CsvNative, CsvSheet, NativeCsvColumnMeta};
-pub use export::{
-    ExportNative, NativeAssetPair, NativeDocxHyperlink, NativeDocxImageInput, NativeDocxXmlOutput,
-    NativeImageRef, NativePdfImageInput, NativePreparedPng,
-};
+pub use export::{ExportNative, NativeAssetPair, NativeExportOptions, NativePageRows};
 pub use markdown::{
-    MarkdownDoc, MarkdownNative, NativeDocumentStats, NativeExportBlock,
-    NativeExtractedFrontmatter, NativeFrontmatterProp, NativeHeading, NativeInlineRun,
-    NativeListItem, NativeReadingChunk,
+    MarkdownDoc, MarkdownNative, NativeDocumentStats, NativeExtractedFrontmatter,
+    NativeFrontmatterProp, NativeHeading, NativeReadingChunk,
 };
 pub use search::{NativeSearchFile, NativeSearchLine, NativeSearchResult, SearchNative};
 pub use system::{

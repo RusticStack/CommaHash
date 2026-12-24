@@ -304,18 +304,40 @@ mod tests {
     fn only_the_folders_of_tools_are_left_out() {
         let root = std::env::temp_dir().join(format!("commahash-vault-{}", std::process::id()));
         let deep = "a/b/c/d/e/f/g/h/i/j/k";
-        for folder in ["build", "dist", "target", deep, "node_modules/x", "rust/target/doc"] {
+        for folder in [
+            "build",
+            "dist",
+            "target",
+            deep,
+            "node_modules/x",
+            "rust/target/doc",
+        ] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
             std::fs::write(root.join(folder).join("note.md"), "x").unwrap();
         }
         std::fs::write(root.join("rust/target/CACHEDIR.TAG"), "").unwrap();
 
         let found = scan_vault_sync_internal(root.to_string_lossy().into_owned());
-        let mut paths: Vec<_> = found.all_files.iter().map(|f| f.relative_path.as_str()).collect();
+        let mut paths: Vec<_> = found
+            .all_files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
         paths.sort_unstable();
         let deep_note = format!("{deep}/note.md");
-        assert_eq!(paths, [deep_note.as_str(), "build/note.md", "dist/note.md", "target/note.md"]);
-        assert_eq!(list_subdirs_sync_internal(&root.join("rust").to_string_lossy()), []);
+        assert_eq!(
+            paths,
+            [
+                deep_note.as_str(),
+                "build/note.md",
+                "dist/note.md",
+                "target/note.md"
+            ]
+        );
+        assert_eq!(
+            list_subdirs_sync_internal(&root.join("rust").to_string_lossy()),
+            []
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

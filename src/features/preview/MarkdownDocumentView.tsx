@@ -24,7 +24,7 @@ import {
   type TextViewImage,
 } from "nsh/base";
 import path from "path";
-import { isImageFile, isInsideFolder, resolveImageSource } from "../../lib/files";
+import { classifyDocument, isImageFile, isInsideFolder, resolveImageSource } from "../../lib/files";
 import {
   markMatches,
   parseNote,
@@ -34,11 +34,7 @@ import {
   type FoundData,
   type MatchData,
 } from "../../lib/noteDocument";
-import {
-  parseYamlProperties,
-  preprocessObsidianForPreview,
-  resolveCalloutSpec,
-} from "../../lib/obsidian";
+import { extractFrontmatter, parseYamlProperties, resolveCalloutSpec } from "../../lib/obsidian";
 import {
   activeTabId,
   findNote,
@@ -178,9 +174,8 @@ function NoteImage(props: { src: string; alt: string; width?: number }) {
   );
   const box = () => {
     const size = natural();
-    const asked = props.width && Number.isFinite(props.width) ? props.width : undefined;
-    const width = Math.min(IMAGE_MAX_WIDTH, asked ?? size?.width ?? 520);
-    return { width, height: Math.round(width * (size && size.width > 0 ? size.height / size.width : 0.56)) };
+    const width = Math.min(IMAGE_MAX_WIDTH, props.width ?? size?.width ?? 520);
+    return { width, aspectRatio: size?.width && size.height ? size.width / size.height : 16 / 9 };
   };
   return (
     <Image
@@ -192,18 +187,14 @@ function NoteImage(props: { src: string; alt: string; width?: number }) {
   );
 }
 
-function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) {
+/** The width that `|300` or `|300x200` behind an image's name asks for. */
+const askedWidth = (hint: string | undefined) => parseInt(hint ?? "", 10) || undefined;
+
+function ObsidianEmbedView(props: { rawInner: string; docPath: string | null; embedded?: boolean }) {
   const parts = () => props.rawInner.split("|");
   const target = () => (parts()[0] ?? "").split("#")[0].trim();
-  const sizeHint = () => parts()[1]?.trim();
 
   const isImg = () => isImageFile(target());
-  const widthNum = () => {
-    const hint = sizeHint();
-    if (!hint) return undefined;
-    const m = /^(\d+)/.exec(hint);
-    return m ? Number(m[1]) : undefined;
-  };
 
   const notePath = () => {
     if (isImg()) return null;
@@ -211,19 +202,22 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
   };
 
   const embeddedNote = resource(notePath, async (p) => {
-    const raw = await fs.readFile(p, "utf8");
-    return raw.slice(0, 1200);
+    const { body } = extractFrontmatter(await fs.readFile(p, "utf8"));
+    return body.slice(0, 1200);
   });
 
   if (isImg()) {
     const uri = () => resolveImageSource(target(), props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     return (
       <View class="my-3 gap-1.5">
-        <NoteImage src={uri()} alt={target()} width={widthNum()} />
+        <NoteImage src={uri()} alt={target()} width={askedWidth(parts()[1])} />
         <Text class="text-xs text-page-muted-foreground/80">{target()}</Text>
       </View>
     );
   }
+
+  // Notes can embed each other: only the first one is shown.
+  if (props.embedded) return <Text class="text-sm text-page-muted-foreground">{target()}</Text>;
 
   return (
     <Surface variant="page" class="my-2 p-3.5 gap-2">
@@ -248,10 +242,12 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
         }
       >
         {(text) => (
-          <TextView
-            markdown={preprocessObsidianForPreview(text())}
-            options={{ frontmatter: false, alerts: true }}
-            class="gap-1.5 text-xs leading-5 text-page-muted-foreground"
+          <MarkdownContent
+            source={text()}
+            docPath={notePath()}
+            isMdx={classifyDocument(notePath() ?? "") === "mdx"}
+            compact
+            embedded
           />
         )}
       </If>
@@ -274,6 +270,8 @@ export function MarkdownContent(props: {
   isMdx?: boolean;
   compact?: boolean;
   includeFrontmatter?: boolean;
+  /** It is shown inside another note. */
+  embedded?: boolean;
   onToggleTask?: (index: number, checked: boolean) => void;
   /** The text to mark. */
   marks?: FindMarks | null;
@@ -303,7 +301,7 @@ export function MarkdownContent(props: {
         );
       case "embed": {
         const inner = node.attributes?.["1"] ?? node.text ?? "";
-        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} />;
+        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} embedded={props.embedded} />;
       }
       case "wikilink": {
         const { target, label } = wikilinkParts(node);
@@ -377,8 +375,7 @@ export function MarkdownContent(props: {
     const resolved = resolveImageSource(image.src, props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     const altParts = (image.alt ?? "").split("|");
     const altText = altParts[0] || "Embedded image";
-    const widthFromAlt = altParts[1] ? Number(altParts[1]) : undefined;
-    const width = typeof image.width === "number" ? image.width : widthFromAlt;
+    const width = typeof image.width === "number" ? image.width : askedWidth(altParts[1]);
     return (
       <View class="my-3 gap-1.5">
         <NoteImage src={resolved} alt={altText} width={width} />

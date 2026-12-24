@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
+use crate::export::Paper;
 use crate::textio::{NativeTextFormat, encode, is_utf8, read_text_file, write_file};
+use crate::workbook::NativePrintResult;
 
 /// Column metadata inferred from CSV headers and sampled rows.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -567,7 +569,11 @@ fn write_csv<W: std::io::Write>(data: &CsvData, w: &mut W, newline: &str) -> std
         }
         let base = r * data.col_count;
         let spans = data.spans[base..base + data.col_count].iter();
-        write_record(w, spans.map(|span| span.as_str(&data.arena)), data.delimiter)?;
+        write_record(
+            w,
+            spans.map(|span| span.as_str(&data.arena)),
+            data.delimiter,
+        )?;
     }
     if data.final_newline {
         w.write_all(newline.as_bytes())?;
@@ -837,7 +843,10 @@ fn finalize_parsed_arena(
     }
 
     let total_records = record_starts.len();
-    let open_quote = row_raw_ranges.last().copied().filter(|_| ended_in_open_quote);
+    let open_quote = row_raw_ranges
+        .last()
+        .copied()
+        .filter(|_| ended_in_open_quote);
 
     // Extract headers from record 0
     let header_raw = Some(row_raw_ranges[0]);
@@ -889,10 +898,7 @@ fn finalize_parsed_arena(
             };
             let r_len = e - s;
             let raw = row_raw_ranges[r];
-            if r_len == 1
-                && max_cols > 1
-                && raw_spans[s].as_str(&arena).trim().is_empty()
-            {
+            if r_len == 1 && max_cols > 1 && raw_spans[s].as_str(&arena).trim().is_empty() {
                 blank_lines.push(BlankLine {
                     above: rows_kept,
                     raw,
@@ -1945,7 +1951,9 @@ impl CsvSheet {
         for r in 0..data.row_count {
             let base = r * data.col_count;
             next_spans.extend_from_slice(&data.spans[base..base + at]);
-            let cell = cells.get(r).map_or(CellSpan::EMPTY, |cell| data.alloc_str(cell));
+            let cell = cells
+                .get(r)
+                .map_or(CellSpan::EMPTY, |cell| data.alloc_str(cell));
             next_spans.push(cell);
             next_spans.extend_from_slice(&data.spans[base + at..base + data.col_count]);
         }
@@ -1997,30 +2005,7 @@ impl CsvSheet {
         Ok(csv_text(&self.data, "\n")?.replace("\r\n", "\n"))
     }
 
-    /// Builds a complete binary PDF 1.4 document (`Uint8Array`) for this CSV sheet in Rust.
-    pub fn export_pdf_bytes(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> Vec<u8> {
-        crate::export::build_csv_pdf_bytes(&self.data, &title, margin_mm, show_header, show_footer)
-    }
-
-    /// Builds a complete binary OOXML `.docx` archive (`Uint8Array`) for this CSV sheet in Rust.
-    pub fn export_docx_bytes(
-        &self,
-        title: String,
-        margin_mm: f64,
-        show_header: bool,
-        show_footer: bool,
-    ) -> Vec<u8> {
-        crate::export::build_csv_docx_bytes(&self.data, &title, margin_mm, show_header, show_footer)
-    }
-
-    /// Generates and writes a complete A4 PDF 1.4 file directly to disk on a background OS thread
-    /// with parallel page compression and zero QuickJS heap allocation. Returns bytes written.
+    /// Writes the table as a PDF, on a thread of its own.
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         out_path: String,
@@ -2028,24 +2013,22 @@ impl CsvSheet {
         margin_mm: f64,
         show_header: bool,
         show_footer: bool,
-    ) -> Result<u64, String> {
+    ) -> Result<NativePrintResult, String> {
         let data = this.with(|s| Arc::clone(&s.data));
         blocking(move || {
-            let bytes = crate::export::build_csv_pdf_bytes(
-                &data,
-                &title,
+            let paper = Paper {
+                title: &title,
                 margin_mm,
-                show_header,
-                show_footer,
-            );
-            crate::export::write_bytes_to_file(&out_path, &bytes)
+                header: show_header,
+                footer: show_footer,
+            };
+            crate::export::export_csv_pdf(&data, paper, &out_path)
         })
         .await
         .map_err(|err| format!("Background CSV PDF export failed: {err}"))?
     }
 
-    /// Generates and writes a complete OOXML `.docx` file directly to disk on a background OS thread
-    /// with native Rust DEFLATE/CRC-32 and zero QuickJS heap allocation. Returns bytes written.
+    /// Writes the table as a Word document, on a thread of its own. Gives the size of the file in bytes.
     pub async fn export_docx_to_file_async(
         this: Instance<Self>,
         out_path: String,
@@ -2056,14 +2039,13 @@ impl CsvSheet {
     ) -> Result<u64, String> {
         let data = this.with(|s| Arc::clone(&s.data));
         blocking(move || {
-            let bytes = crate::export::build_csv_docx_bytes(
-                &data,
-                &title,
+            let paper = Paper {
+                title: &title,
                 margin_mm,
-                show_header,
-                show_footer,
-            );
-            crate::export::write_bytes_to_file(&out_path, &bytes)
+                header: show_header,
+                footer: show_footer,
+            };
+            crate::export::export_csv_docx(&data, paper, &out_path)
         })
         .await
         .map_err(|err| format!("Background CSV DOCX export failed: {err}"))?
@@ -2124,13 +2106,20 @@ mod tests {
             ("Name,Tags\nBob,red;green;blue;gray\nAnn,a;b;c\n", b','),
             ("Preco;Custo\n1,5;2,5\n3,5;4,5\n", b';'),
             ("Nome;Valor\nA;1,5\nB;2,5\n", b';'),
-            ("id;text\n1;\"Hello,\nworld, \"\"foo\"\", bar, baz\"\n2;x\n", b';'),
+            (
+                "id;text\n1;\"Hello,\nworld, \"\"foo\"\", bar, baz\"\n2;x\n",
+                b';',
+            ),
             ("Report, 2026\n\nName;Value\n1;2\n", b';'),
             ("Name\tSize\nPipe, long\t5\" wide, 2\" deep\n", b'\t'),
             ("Name;\"never closed\n1;2,5,6\n", b';'),
             ("One\nTwo\n", b','),
         ] {
-            assert_eq!(char::from(detect_delimiter_byte(text, None)), char::from(delimiter), "{text}");
+            assert_eq!(
+                char::from(detect_delimiter_byte(text, None)),
+                char::from(delimiter),
+                "{text}"
+            );
         }
         assert_eq!(detect_delimiter_byte("a,b\n", Some("X.TSV")), b'\t');
     }
@@ -2141,12 +2130,21 @@ mod tests {
             let rows = sheet.window_rows(0, 5_000, None);
             rows.into_iter().map(|mut row| row.swap_remove(0)).collect()
         };
-        let mut sheet = CsvSheet::new("N\n10\n9*\n9.5\n\"\"\n2\nn/a\n100\n3\n4\n5\n6\n".to_owned(), None);
+        let mut sheet = CsvSheet::new(
+            "N\n10\n9*\n9.5\n\"\"\n2\nn/a\n100\n3\n4\n5\n6\n".to_owned(),
+            None,
+        );
         assert!(sheet.columns()[0].is_numeric);
         sheet.query_view(String::new(), 0, true);
-        assert_eq!(names(&sheet), ["2", "3", "4", "5", "6", "9.5", "10", "100", "9*", "n/a", ""]);
+        assert_eq!(
+            names(&sheet),
+            ["2", "3", "4", "5", "6", "9.5", "10", "100", "9*", "n/a", ""]
+        );
         sheet.query_view(String::new(), 0, false);
-        assert_eq!(names(&sheet), ["n/a", "9*", "100", "10", "9.5", "6", "5", "4", "3", "2", ""]);
+        assert_eq!(
+            names(&sheet),
+            ["n/a", "9*", "100", "10", "9.5", "6", "5", "4", "3", "2", ""]
+        );
 
         // An order that contradicts itself makes the sort of the standard library panic.
         let mut raw = String::from("N\n");
@@ -2170,7 +2168,10 @@ mod tests {
         let mut sheet = CsvSheet::new("A;B\nx;9,5\ny;10,25\nz;-1.000,5\n".to_owned(), None);
         sheet.query_view(String::new(), 1, true);
         let rows = sheet.window_rows(0, 9, None);
-        assert_eq!(rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["z", "x", "y"]);
+        assert_eq!(
+            rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+            ["z", "x", "y"]
+        );
 
         // A column that was empty when the file was opened.
         let mut sheet = CsvSheet::new("A,B\na,\nb,\nc,\nd,\n".to_owned(), None);
@@ -2181,7 +2182,10 @@ mod tests {
         assert!(sheet.columns()[1].is_numeric);
         sheet.query_view(String::new(), 1, true);
         let rows = sheet.window_rows(0, 9, None);
-        assert_eq!(rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(), ["-10", "-3", "500", "1,000"]);
+        assert_eq!(
+            rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
+            ["-10", "-3", "500", "1,000"]
+        );
     }
 
     #[test]
@@ -2375,17 +2379,25 @@ mod tests {
         );
 
         // Quotes, line breaks and stray text in cells too.
-        let raw = "\"Na\"\"me\",Note\r\n\"say \"\"hi\"\"\",\"one\r\ntwo\"\r\n\"ab\"cd,1\r\nlast,2\r\n";
+        let raw =
+            "\"Na\"\"me\",Note\r\n\"say \"\"hi\"\"\",\"one\r\ntwo\"\r\n\"ab\"cd,1\r\nlast,2\r\n";
         std::fs::write(&path, raw).unwrap();
         let (text, format) = read_text_file(&path).unwrap();
         let mut sheet = CsvSheet::new(text, None);
         assert_eq!(sheet.cell_value(0, 1), "one\ntwo");
         sheet.update_cell(2, 1, "3".to_owned());
         write_csv_data_to_file(sheet.data_ref(), &path, &format).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw.replace("last,2", "last,3"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            raw.replace("last,2", "last,3")
+        );
         assert!(!sheet.serialize().unwrap().contains('\r'));
         for (query, rows) in [("hi", 1), ("abcd", 1), ("two", 1), ("b\"c", 0), ("zz", 0)] {
-            assert_eq!(sheet.query_view(query.to_owned(), -1, true), rows, "{query}");
+            assert_eq!(
+                sheet.query_view(query.to_owned(), -1, true),
+                rows,
+                "{query}"
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2397,7 +2409,10 @@ mod tests {
         assert_eq!(sheet.serialize().unwrap(), raw);
         sheet.update_cell(0, 0, "2".to_owned());
         let saved = sheet.serialize().unwrap();
-        assert_eq!(CsvSheet::new(saved.clone(), None).serialize().unwrap(), saved);
+        assert_eq!(
+            CsvSheet::new(saved.clone(), None).serialize().unwrap(),
+            saved
+        );
         assert_eq!(saved, "A,B\n2,\"x\n\"");
 
         // A row under it does not become a part of its cell.
@@ -2472,8 +2487,14 @@ mod tests {
         // An empty cell at the end of a column.
         let mut column = CsvSheet::new("A\na\n\"\"\n".to_owned(), None);
         assert_eq!(column.query_view(String::new(), -1, true), 2);
-        assert_eq!(parse_clipboard_text(&column.copy_text(0, 2, vec![0])), vec![vec!["a"], vec![""]]);
-        assert_eq!(parse_clipboard_text(&column.copy_text(1, 2, vec![0])), vec![vec![""]]);
+        assert_eq!(
+            parse_clipboard_text(&column.copy_text(0, 2, vec![0])),
+            vec![vec!["a"], vec![""]]
+        );
+        assert_eq!(
+            parse_clipboard_text(&column.copy_text(1, 2, vec![0])),
+            vec![vec![""]]
+        );
 
         // Excel ends rows with CRLF, the last one too.
         assert_eq!(
@@ -2518,15 +2539,31 @@ mod tests {
     fn columns_are_inserted_renamed_and_deleted_anywhere() {
         let raw = "A,B\n1,\"x,y\"\n\n2,z\n";
         let mut sheet = CsvSheet::new(raw.to_owned(), None);
-        assert_eq!(sheet.insert_column(1, "New".to_owned(), Some(vec!["n".to_owned()])), 1);
+        assert_eq!(
+            sheet.insert_column(1, "New".to_owned(), Some(vec!["n".to_owned()])),
+            1
+        );
         assert_eq!(sheet.serialize().unwrap(), "A,New,B\n1,n,\"x,y\"\n\n2,,z\n");
-        assert_eq!(sheet.rename_column(1, "Newer".to_owned()).as_deref(), Some("New"));
+        assert_eq!(
+            sheet.rename_column(1, "Newer".to_owned()).as_deref(),
+            Some("New")
+        );
         assert_eq!(sheet.rename_column(1, "Newer".to_owned()), None);
         assert_eq!(sheet.rename_column(7, "None".to_owned()), None);
         assert_eq!(sheet.query_view("n".to_owned(), -1, true), 1);
-        assert_eq!(sheet.delete_column(0), Some(vec!["1".to_owned(), "2".to_owned()]));
+        assert_eq!(
+            sheet.delete_column(0),
+            Some(vec!["1".to_owned(), "2".to_owned()])
+        );
         assert_eq!(sheet.serialize().unwrap(), "Newer,B\nn,\"x,y\"\n\n,z\n");
-        assert_eq!(sheet.insert_column(0, "A".to_owned(), Some(vec!["1".to_owned(), "2".to_owned()])), 0);
+        assert_eq!(
+            sheet.insert_column(
+                0,
+                "A".to_owned(),
+                Some(vec!["1".to_owned(), "2".to_owned()])
+            ),
+            0
+        );
         assert!(sheet.delete_column(1).is_some());
         assert_eq!(sheet.serialize().unwrap(), raw);
         assert!(sheet.delete_column(0).is_some());
@@ -2557,6 +2594,9 @@ mod tests {
         sheet.delete_column(2);
         sheet.delete_column(1);
         assert_eq!(sheet.serialize().unwrap(), "\"\"\n0\n");
-        assert_eq!(CsvSheet::new(String::new(), None).serialize().unwrap(), "Column 1\n");
+        assert_eq!(
+            CsvSheet::new(String::new(), None).serialize().unwrap(),
+            "Column 1\n"
+        );
     }
 }

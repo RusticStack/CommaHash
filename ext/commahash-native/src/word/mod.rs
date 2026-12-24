@@ -4,16 +4,16 @@
 //! carries the number of the original it came from (`src`). Saving copies what did not change byte for byte and
 //! writes only the rest new, so whatever the editor cannot show stays in the file.
 
-mod bidi;
+pub(crate) mod bidi;
 mod blank;
-mod fonts;
+pub(crate) mod fonts;
 mod inline;
 mod layout;
-mod media;
+pub(crate) mod media;
 mod model;
 mod package;
 mod page;
-mod pdf;
+pub(crate) mod pdf;
 mod read;
 mod styles;
 #[cfg(test)]

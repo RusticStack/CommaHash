@@ -171,7 +171,9 @@ pub(super) fn to_text(engine: &Engine) -> String {
 pub(super) fn place_of_line(engine: &Engine, line: usize, text: &str) -> Option<(usize, i32, i32)> {
     let (index, row, cells) = all_lines(engine).nth(line.checked_sub(1)?)?;
     let wanted = text.to_lowercase();
-    let found = cells.iter().find(|(_, shown)| shown.to_lowercase().contains(&wanted));
+    let found = cells
+        .iter()
+        .find(|(_, shown)| shown.to_lowercase().contains(&wanted));
     let (col, _) = found.or_else(|| cells.first())?;
     Some((index, row, *col))
 }

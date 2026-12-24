@@ -112,6 +112,9 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   const outDir = path.resolve(".nsh", "test-exports");
   const pdfOut = path.join(outDir, "Welcome-test.pdf");
   const docxOut = path.join(outDir, "Welcome-test.docx");
+  // The dialog asks before it replaces a file.
+  await fs.unlink(pdfOut).catch(() => {});
+  await fs.unlink(docxOut).catch(() => {});
 
   await app.press("id:doc-export-btn");
   await app.waitFor("id:export-dialog");
