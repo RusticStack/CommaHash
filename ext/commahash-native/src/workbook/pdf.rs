@@ -1,15 +1,15 @@
 //! A sheet as PDF pages: values as they are shown, with widths, colors, lines and alignment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 use ironcalc_base::types::Cell;
 
-use super::chart::{self, Sizes};
+use super::chart::Sizes;
 use super::engine::{Engine, to_usize};
 use super::ops::rect_of;
-use super::refs::{Axis, Rect};
+use super::refs::{self, Axis, Rect};
 use super::view::{
     Look, NativeBorderLine, NativeBorderStyle, NativeCellAlign, NativeCellVerticalAlign, Shown,
     Viewer,
@@ -59,49 +59,12 @@ pub(super) fn print(engine: &Engine, index: usize, setup: &Setup) -> Result<Prin
         left: margin,
         top: height - margin,
         scale: 1.0,
+        begun: HashSet::new(),
         missing: 0,
     };
-    let area = printer.area();
-    let widths = Sizes::of(engine, index, Axis::Col);
-    let columns: Vec<Line> = (area.c1..=area.c2)
-        .map(|at| Line {
-            at,
-            start: 0.0,
-            size: widths.size(at) * PX,
-        })
-        .filter(|c| c.size > 0.0)
-        .collect();
-    let total: f64 = columns.iter().map(|c| c.size).sum();
-    if setup.fit_width && total > room.0 {
-        printer.scale = (room.0 / total).max(0.1);
-    }
-    let room = (room.0 / printer.scale, room.1 / printer.scale);
-    let bands = pages_of(&columns, room.0, 0.0);
-    let rows = printer.rows(area, &columns);
-    // Frozen rows are the titles of every page.
-    let frozen = engine.sheet(index).frozen_rows;
-    let titles: Vec<Line> = rows.iter().filter(|r| r.at <= frozen).cloned().collect();
-    let title_height: f64 = titles.iter().map(|r| r.size).sum();
-    let (titles, title_height) = if title_height > room.1 / 3.0 {
-        (Vec::new(), 0.0)
-    } else {
-        (titles, title_height)
-    };
-    let body: Vec<Line> = rows.into_iter().skip(titles.len()).collect();
-    let mut sheets = pages_of(&body, room.1 - title_height, title_height);
-    if sheets.is_empty() {
-        sheets.push(Vec::new());
-    }
-    if sheets.len() * bands.len().max(1) > MAX_PAGES {
-        return Err(format!("this would take more than {MAX_PAGES} pages"));
-    }
-    let titles = pages_of(&titles, f64::MAX, 0.0).pop().unwrap_or_default();
     let mut streams = Vec::new();
-    for band in &bands {
-        for body in &sheets {
-            let rows: Vec<Line> = titles.iter().chain(body).cloned().collect();
-            streams.push(printer.page(&rows, band));
-        }
+    for area in printer.areas() {
+        printer.print_area(area, room, setup.fit_width, &mut streams)?;
     }
     if streams.is_empty() {
         streams.push(String::new());
@@ -149,6 +112,8 @@ struct Printer<'a> {
     left: f64,
     top: f64,
     scale: f64,
+    /// The merged blocks whose text is on a page already.
+    begun: HashSet<Rect>,
     missing: usize,
 }
 
@@ -162,24 +127,81 @@ struct Area {
 }
 
 impl Printer<'_> {
-    /// The cells to print: the print area somebody chose, or everything in use.
-    fn area(&self) -> Rect {
+    /// The cells to print: the print areas somebody chose, or everything in use.
+    fn areas(&self) -> Vec<Rect> {
         let id = self.engine.id(self.index);
         let mut names = self.engine.extras.names.iter();
         let chosen = names
             .find(|n| n.name.eq_ignore_ascii_case("_xlnm.Print_Area") && n.sheet == Some(id))
-            .and_then(|n| chart::block_of(&n.formula));
+            .map_or("", |n| n.formula.as_str());
+        let chosen = refs::find_refs(chosen);
+        let chosen = chosen.iter().filter_map(refs::RefToken::rect);
+        let chosen: Vec<Rect> = chosen
+            .filter_map(|rect| self.engine.clip(id, rect))
+            .collect();
+        if !chosen.is_empty() {
+            return chosen;
+        }
         let (rows, cols) = self.engine.used(id);
-        let used = Rect {
+        vec![Rect {
             r1: 1,
             c1: 1,
             r2: rows.max(1),
             c2: cols.max(1),
+        }]
+    }
+
+    /// Prints a block of cells on pages of its own.
+    fn print_area(
+        &mut self,
+        area: Rect,
+        room: (f64, f64),
+        fit_width: bool,
+        pages: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let widths = Sizes::of(self.engine, self.index, Axis::Col);
+        let columns: Vec<Line> = (area.c1..=area.c2)
+            .map(|at| Line {
+                at,
+                start: 0.0,
+                size: widths.size(at) * PX,
+            })
+            .filter(|c| c.size > 0.0)
+            .collect();
+        let total: f64 = columns.iter().map(|c| c.size).sum();
+        self.scale = if fit_width && total > room.0 {
+            (room.0 / total).max(0.1)
+        } else {
+            1.0
         };
-        match chosen {
-            Some((_, rect)) => self.engine.clip(id, rect).unwrap_or(used),
-            None => used,
+        let room = (room.0 / self.scale, room.1 / self.scale);
+        let bands = pages_of(&columns, room.0, 0.0);
+        let rows = self.rows(area, &columns);
+        // Frozen rows are the titles of every page.
+        let frozen = self.engine.sheet(self.index).frozen_rows;
+        let titles: Vec<Line> = rows.iter().filter(|r| r.at <= frozen).cloned().collect();
+        let title_height: f64 = titles.iter().map(|r| r.size).sum();
+        let (titles, title_height) = if title_height > room.1 / 3.0 {
+            (Vec::new(), 0.0)
+        } else {
+            (titles, title_height)
+        };
+        let body: Vec<Line> = rows.into_iter().skip(titles.len()).collect();
+        let mut sheets = pages_of(&body, room.1 - title_height, title_height);
+        if sheets.is_empty() {
+            sheets.push(Vec::new());
         }
+        if pages.len() + sheets.len() * bands.len().max(1) > MAX_PAGES {
+            return Err(format!("this would take more than {MAX_PAGES} pages"));
+        }
+        let titles = pages_of(&titles, f64::MAX, 0.0).pop().unwrap_or_default();
+        for band in &bands {
+            for body in &sheets {
+                let rows: Vec<Line> = titles.iter().chain(body).cloned().collect();
+                pages.push(self.page(&rows, band));
+            }
+        }
+        Ok(())
     }
 
     /// The rows with their heights. A row nobody gave a height grows with its text.
@@ -273,7 +295,7 @@ impl Printer<'_> {
                 if cell.is_none() && !empty && block.is_none() {
                     continue;
                 }
-                let shown = self.viewer.show(row.at, column.at, cell.map(|c| &**c));
+                let mut shown = self.viewer.show(row.at, column.at, cell.map(|c| &**c));
                 let mut area = Area {
                     x: column.start,
                     y: row.start,
@@ -289,11 +311,22 @@ impl Printer<'_> {
                             &mut lines,
                         );
                     }
-                    if (block.r1, block.c1) != (row.at, column.at) {
-                        continue;
-                    }
                     let inside =
                         |line: &&Line, first: i32, last: i32| (first..=last).contains(&line.at);
+                    let top = rows.iter().find(|r| inside(r, block.r1, block.r2));
+                    let left = columns.iter().find(|c| inside(c, block.c1, block.c2));
+                    if top.map(|r| r.at) != Some(row.at) || left.map(|c| c.at) != Some(column.at) {
+                        continue;
+                    }
+                    // The first cell, which has the content, can be hidden or on an earlier page.
+                    let is_first = (block.r1, block.c1) == (row.at, column.at);
+                    if !is_first {
+                        let first = sheet.sheet_data.cell(block.r1, block.c1);
+                        shown = self.viewer.show(block.r1, block.c1, first.as_deref());
+                    }
+                    if !self.begun.insert(**block) && !is_first {
+                        shown.text.clear();
+                    }
                     let across = columns.iter().filter(|c| inside(c, block.c1, block.c2));
                     area.width = across.map(|c| c.size).sum();
                     let down = rows.iter().filter(|r| inside(r, block.r1, block.r2));
