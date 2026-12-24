@@ -1,6 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
 import { parseYamlProperties, type FrontmatterProperty } from "../../lib/obsidian";
-import { settings, TEXT_WIDTH_PT } from "../../settings";
+import { noteMaxWidth } from "../../settings";
 import { tabRawFrontmatterYaml } from "../../store";
 import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
@@ -45,7 +45,7 @@ export function FrontmatterBar(props: {
 
   return (
     <If when={properties().length > 0 || props.adding}>
-      <View class="mx-auto w-full px-8 mb-3" style={{ maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined }}>
+      <View class="mx-auto w-full px-8 mb-3" style={{ maxWidth: noteMaxWidth() }}>
         <Surface variant="page" class="overflow-hidden">
           <View class="flex-row items-center justify-between px-3 py-2">
             <Button

@@ -28,6 +28,12 @@ const DEFAULTS: Settings = {
 export const TEXT_SIZES = [14, 15, 16, 17, 18, 20];
 export const TEXT_WIDTH_PT: Record<TextWidth, number | null> = { narrow: 600, normal: 700, wide: 900, full: null };
 
+/** The widest a view with `px-8` gets, so that its text is as wide as the setting says. */
+export function noteMaxWidth(): number | undefined {
+  const text = TEXT_WIDTH_PT[settings().textWidth];
+  return text === null ? undefined : text + 64;
+}
+
 const STORAGE_KEY = "commahash.settings";
 const _settings = signal<Settings>(DEFAULTS);
 

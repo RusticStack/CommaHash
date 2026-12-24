@@ -231,15 +231,16 @@ export function SheetToolbar(props: {
           onSelect={() => run(() => void open.act((_, sheet) => book.setShowGrid(sheet, !untracked(open.sheet).showGrid)))}
         />
       </Menu>
-      <View class="flex-1" />
-      <Toggle
-        pressed={props.isFinding}
-        onChange={props.onFind}
-        icon="search"
-        accessibilityLabel="Find in workbook"
-        tooltip={`Find and replace (${keymap.label("mod+f")})`}
-      />
-      {props.trailing}
+      <View class="ml-auto flex-row items-center">
+        <Toggle
+          pressed={props.isFinding}
+          onChange={props.onFind}
+          icon="search"
+          accessibilityLabel="Find in workbook"
+          tooltip={`Find and replace (${keymap.label("mod+f")})`}
+        />
+        {props.trailing}
+      </View>
     </Toolbar>
   );
 }

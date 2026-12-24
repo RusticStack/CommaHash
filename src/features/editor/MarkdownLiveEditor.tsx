@@ -57,7 +57,7 @@ import {
   vaultAssetIndex,
   vaultRoot,
 } from "../../store";
-import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
+import { noteMaxWidth, noteTextStyle, settings } from "../../settings";
 import {
   animateLayoutChange,
   Button,
@@ -816,7 +816,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
             ) : undefined
           }
           styles={{
-            content: { maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined, ...noteTextStyle() },
+            content: { maxWidth: noteMaxWidth(), ...noteTextStyle() },
             nodes: {
               paragraph: noteTextStyle(),
               "heading[level=1]": noteTextStyle(1),

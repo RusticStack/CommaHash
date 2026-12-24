@@ -206,7 +206,8 @@ export function WordPages(props: {
                 root: { width: width() },
                 content: {
                   paddingTop: margins().top,
-                  paddingRight: margins().right,
+                  // A table is often as wide as the text, and its left line comes on top of that.
+                  paddingRight: Math.max(0, margins().right - 1),
                   paddingBottom: margins().bottom,
                   paddingLeft: margins().left,
                   // The last page is as tall as the others, however little is on it.
@@ -223,9 +224,10 @@ export function WordPages(props: {
                 nodes: {
                   paragraph: "text-page-foreground",
                   heading: "text-page-foreground",
-                  table: "border border-page-foreground/60",
-                  tableCell: "border border-page-foreground/60 px-[7px]",
-                  tableHeader: "border border-page-foreground/60 px-[7px]",
+                  // Each line belongs to one cell, and the left and top ones to the table.
+                  table: "border-l border-t border-page-foreground/60",
+                  tableCell: "border-r border-b border-page-foreground/60 px-[7px]",
+                  tableHeader: "border-r border-b border-page-foreground/60 px-[7px]",
                 },
                 marks: { bold: "font-bold", italic: "italic", underline: "underline", strike: "line-through", link: "text-page-primary underline" },
               }}

@@ -255,16 +255,17 @@ export function WordToolbar(props: {
           <MenuItem label="Delete table" icon="trash" destructive onSelect={() => run(deleteTable())} />
         </Menu>
       </If>
-      <View class="flex-1" />
-      <Toggle
-        pressed={props.isFinding}
-        onChange={props.onFind}
-        icon="search"
-        accessibilityLabel="Find in document"
-        tooltip={`Find and replace (${keymap.label("mod+f")})`}
-      />
-      <Button variant="ghost" size="sm" icon="fileText" label="Page setup…" accessibilityLabel="Page setup" onPress={props.onPageSetup} />
-      {props.trailing}
+      <View class="ml-auto flex-row items-center">
+        <Toggle
+          pressed={props.isFinding}
+          onChange={props.onFind}
+          icon="search"
+          accessibilityLabel="Find in document"
+          tooltip={`Find and replace (${keymap.label("mod+f")})`}
+        />
+        <Button variant="ghost" size="sm" icon="fileText" label="Page setup…" accessibilityLabel="Page setup" onPress={props.onPageSetup} />
+        {props.trailing}
+      </View>
     </Toolbar>
   );
 }
