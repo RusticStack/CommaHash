@@ -25,7 +25,7 @@ export function FrontmatterBar(props: {
   });
 
   const addProperty = () => {
-    const k = newKey().trim().replace(/[^A-Za-z0-9_.-]/g, "-");
+    const k = newKey().trim();
     const v = newVal().trim();
     if (!k) return;
     const value =
