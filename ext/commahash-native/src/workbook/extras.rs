@@ -287,17 +287,14 @@ impl SheetExtra {
         copy.threads = None;
         copy.vml = None;
         copy.kept.retain(|e| {
+            // These can be in a choice between versions.
+            let controls = e.any(&|e| matches!(e.local(), "controls" | "oleObjects"));
+            left_out |= controls;
             let single = matches!(
                 e.local(),
-                "tableParts"
-                    | "controls"
-                    | "oleObjects"
-                    | "legacyDrawing"
-                    | "legacyDrawingHF"
-                    | "customProperties"
+                "tableParts" | "legacyDrawing" | "legacyDrawingHF" | "customProperties"
             );
-            left_out |= matches!(e.local(), "controls" | "oleObjects");
-            !single
+            !controls && !single
         });
         for e in &mut copy.kept {
             if e.local() == "extLst" {
@@ -320,9 +317,10 @@ impl SheetExtra {
             drawing.part.name.clear();
             drawing.part.root.children.retain(|node| match node {
                 Node::Element(anchor) => {
-                    let frame = anchor.any(&|e| e.local() == "graphicFrame");
-                    left_out |= frame;
-                    !frame
+                    // Controls have a shape here too, with a `compatExt`.
+                    let single = anchor.any(&|e| matches!(e.local(), "graphicFrame" | "compatExt"));
+                    left_out |= single;
+                    !single
                 }
                 Node::Text(_) => false,
             });
@@ -459,13 +457,10 @@ pub(super) fn shift_table(table: &Element, shift: Shift) -> Option<Element> {
         columns.children = list;
         let count = columns.elements().count();
         columns.set("count", count);
-        // Filters and sorting name their columns by position.
+        // Sorting names its columns by position.
         table
             .children
             .retain(|n| !matches!(n, Node::Element(e) if e.local() == "sortState"));
-        if let Some(filter) = table.find_mut("autoFilter") {
-            filter.children.clear();
-        }
     }
     table.set("ref", moved.to_a1());
     for name in ["autoFilter", "sortState"] {
@@ -532,6 +527,14 @@ fn corner_of(sqref: &str) -> Option<Spot> {
 /// Moves an element of a sheet with its rows or columns. Returns `false` if its cells are gone. The
 /// references in its formulas have followed already.
 fn shift_kept(e: &mut Element, shift: Shift) -> bool {
+    if e.local() == "autoFilter"
+        && shift.axis == Axis::Col
+        && let Some(rect) = e.attr("ref").and_then(refs::parse_range)
+        && shift.rect(rect).is_some_and(|r| r.cols() != rect.cols())
+    {
+        // Filters name their columns by position.
+        e.children.clear();
+    }
     // Extensions name their cells in an element of their own.
     let list = e.find("sqref").map(Element::text);
     if let Some(list) = list {
@@ -763,6 +766,25 @@ mod tests {
         assert!(cut.contains("sqref=\"A2:A8\""), "{cut}");
         assert!(cut.contains("A2&gt;#REF!"), "{cut}");
         assert_eq!(after(rule, &rows(1, 20, false)), None);
+    }
+
+    #[test]
+    fn a_filter_ends_when_the_number_of_its_columns_changes() {
+        let column = |at: i32| {
+            let shift = Shift {
+                axis: Axis::Col,
+                at,
+                count: 1,
+                insert: true,
+            };
+            let sheet = "S".to_owned();
+            (shift, Edit::Shift { sheet, shift })
+        };
+        let filter = "<autoFilter ref=\"B1:D9\"><filterColumn colId=\"1\"/></autoFilter>";
+        let moved = "<autoFilter ref=\"C1:E9\"><filterColumn colId=\"1\"/></autoFilter>";
+        assert_eq!(after(filter, &column(1)).as_deref(), Some(moved));
+        let wider = "<autoFilter ref=\"B1:E9\"/>";
+        assert_eq!(after(filter, &column(3)).as_deref(), Some(wider));
     }
 
     #[test]

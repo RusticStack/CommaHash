@@ -756,13 +756,18 @@ impl Writer<'_> {
         }
         // Every shape of a drawing has its own number.
         let mut number = 0;
-        root.walk(&mut |e| {
-            if e.local() == "cNvPr"
-                && let Some(id) = e.attr("id").and_then(|id| id.parse::<usize>().ok())
-            {
-                number = number.max(id.min(1_000_000));
-            }
-        });
+        let frames = charts
+            .iter()
+            .filter_map(|c| Some(&c.source.as_ref()?.frame));
+        for shapes in std::iter::once(&root).chain(frames) {
+            shapes.walk(&mut |e| {
+                if e.local() == "cNvPr"
+                    && let Some(id) = e.attr("id").and_then(|id| id.parse::<usize>().ok())
+                {
+                    number = number.max(id.min(1_000_000));
+                }
+            });
+        }
         let cols = Sizes::of(engine, index, Axis::Col);
         let rows = Sizes::of(engine, index, Axis::Row);
         for chart in charts {

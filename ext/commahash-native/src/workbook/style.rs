@@ -2,7 +2,7 @@
 //! new format from the old one and remembers where it came from, so that what IronCalc does not know
 //! (rotation, protection, dashed lines) is still there when the file is saved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ironcalc_base::number_format::{get_default_num_fmt_id, get_num_fmt};
 use ironcalc_base::types::{
@@ -19,6 +19,8 @@ pub(super) struct Origins {
     pub(super) formats: HashMap<i32, i32>,
     pub(super) fonts: HashMap<i32, i32>,
     pub(super) borders: HashMap<i32, i32>,
+    /// Fills of the opened file with a pattern. Only the color of a fill is known here.
+    pub(super) patterns: HashSet<i32>,
 }
 
 /// The one an entry goes back to.
@@ -116,7 +118,7 @@ pub(super) fn restyle(
         // The first two fills are fixed: none, and a grey pattern.
         let found = (0i32..)
             .zip(styles.fills.iter())
-            .find(|(i, fill)| **fill == new.fill && *i != 1);
+            .find(|(i, fill)| **fill == new.fill && *i != 1 && !origins.patterns.contains(i));
         xf.fill_id = match found {
             Some((id, _)) => id,
             None => {
@@ -181,7 +183,7 @@ pub(super) enum StyleChange {
     Vertical(VerticalAlignment),
     Wrap(bool),
     Format(String),
-    /// Lines on some sides of the block, on lines inside it, or everywhere.
+    /// Lines on some sides of the block, or everywhere.
     Border(Lines, Option<BorderItem>),
 }
 
@@ -190,7 +192,6 @@ pub(super) enum StyleChange {
 pub(super) enum Lines {
     All,
     Outer,
-    Inner,
     Left,
     Right,
     Top,
@@ -212,7 +213,7 @@ pub(super) fn format_preset(name: &str) -> &str {
         "general" | "" => "general",
         "number" => "#,##0.00",
         "integer" => "#,##0",
-        "currency" | "usd" => "$#,##0.00",
+        "currency" => "$#,##0.00",
         "eur" => "#,##0.00 €",
         "gbp" => "£#,##0.00",
         "percent" => "0.00%",
@@ -244,10 +245,6 @@ fn line(value: &str) -> Result<Option<BorderItem>, String> {
         "none" | "" => return Ok(None),
         "thin" => BorderStyle::Thin,
         "medium" => BorderStyle::Medium,
-        "thick" => BorderStyle::Thick,
-        "double" => BorderStyle::Double,
-        "dotted" => BorderStyle::Dotted,
-        "dashed" => BorderStyle::MediumDashed,
         _ => return Err(format!("\"{style}\" is not a kind of line")),
     };
     Ok(Some(BorderItem {
@@ -276,8 +273,6 @@ impl StyleChange {
                 "left" => HorizontalAlignment::Left,
                 "center" => HorizontalAlignment::Center,
                 "right" => HorizontalAlignment::Right,
-                "justify" => HorizontalAlignment::Justify,
-                "fill" => HorizontalAlignment::Fill,
                 _ => return Err(format!("\"{value}\" is not an alignment")),
             }),
             "alignment.vertical" => Self::Vertical(match value {
@@ -295,7 +290,6 @@ impl StyleChange {
             }
             "border.all" => Self::Border(Lines::All, line(value)?),
             "border.outer" => Self::Border(Lines::Outer, line(value)?),
-            "border.inner" => Self::Border(Lines::Inner, line(value)?),
             "border.left" => Self::Border(Lines::Left, line(value)?),
             "border.right" => Self::Border(Lines::Right, line(value)?),
             "border.top" => Self::Border(Lines::Top, line(value)?),
@@ -335,7 +329,6 @@ impl StyleChange {
                 let on = |edge: bool, side: Lines| match lines {
                     Lines::All => true,
                     Lines::Outer => edge,
-                    Lines::Inner => !edge,
                     lines => *lines == side && edge,
                 };
                 let border: &mut Border = &mut style.border;
@@ -356,6 +349,8 @@ impl StyleChange {
 
 #[cfg(test)]
 mod tests {
+    use ironcalc_base::types::Fill;
+
     use super::*;
 
     const INSIDE: Place = Place {
@@ -384,6 +379,21 @@ mod tests {
         assert_eq!(style_of(&styles, both).num_fmt, "#,##0.00 €");
         assert!(style_of(&styles, both).font.b);
         assert_eq!(styles.num_fmts[0].num_fmt_id, FIRST_FORMAT_ID);
+    }
+
+    #[test]
+    fn a_color_is_never_a_pattern_of_the_file() {
+        let mut styles = Styles::default();
+        let mut origins = Origins::default();
+        let color = Color::from_param("#FF0000").unwrap();
+        styles.fills.push(Fill {
+            color: color.clone(),
+        });
+        let hatched = i32::try_from(styles.fills.len() - 1).unwrap();
+        origins.patterns.insert(hatched);
+        let made = restyle(&mut styles, &mut origins, 0, |s| s.fill.color = color);
+        let made = usize::try_from(made).unwrap();
+        assert_ne!(styles.cell_xfs[made].fill_id, hatched);
     }
 
     #[test]
