@@ -1175,14 +1175,18 @@ fn the_page_is_read_and_changed() {
         "{footer}"
     );
 
+    // Text may reach over the sides of the page, as it does in some files.
+    new.margin_left = -18.0;
+    let bytes = save_with(&doc, Some(new.clone()), &content(&doc));
+    assert_eq!(WordDocument::from_bytes(bytes).expect("opens").page(), new);
+
     new.margin_left = 800.0;
-    let mut doc = doc;
-    assert!(doc.set_page(new).is_err());
+    assert!(new.check().is_err());
 }
 
 #[test]
 fn a_page_gets_a_header_and_numbers() {
-    let mut doc = WordDocument::create().expect("a new document");
+    let doc = WordDocument::create().expect("a new document");
     let mut page = doc.page();
     assert_eq!(
         (page.width_pt, page.height_pt, page.margin_top),
@@ -1190,8 +1194,7 @@ fn a_page_gets_a_header_and_numbers() {
     );
     page.header_text = "Título".to_owned();
     page.page_numbers = true;
-    doc.set_page(page.clone()).expect("a page");
-    let bytes = save(&doc, &content(&doc));
+    let bytes = save_with(&doc, Some(page.clone()), &content(&doc));
     let again = WordDocument::from_bytes(bytes).expect("opens");
     assert_eq!(again.page(), page);
 }
@@ -1256,6 +1259,7 @@ fn a_new_document_is_made_from_json() {
         again.plain_text(),
         "\t\n☑ done\n☐ open\nsaid\na = 1\n  b = 2\n\n"
     );
+    assert_eq!(doc.plain_text_of(bare.to_string()), Ok(again.plain_text()));
     let mut shown = content(&again);
     assert_eq!(
         block_with(&mut shown, "paragraph", "said")["attrs"]["styleId"],

@@ -56,7 +56,6 @@ const listed = (names: string[]) =>
 
 /** An Excel workbook that is open: the engine that calculates it, and where the user is in it. */
 export class OpenSheet implements OfficeDocument {
-  readonly kind = "xlsx";
   readonly book: Workbook;
   readonly sheets: Signal<NativeWorkbookSheet[]>;
   readonly sheetId: Signal<number>;

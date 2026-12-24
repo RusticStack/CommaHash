@@ -8,7 +8,6 @@ import { createWordSession } from "./wordSchema";
 
 /** A Word document that is open: the file it came from, and what the user makes of it. */
 export class OpenWord implements OfficeDocument {
-  readonly kind = "docx";
   readonly session: RichEditorSession;
   readonly page: Signal<NativeWordPage>;
   readonly zoom = signal(1);
@@ -20,6 +19,8 @@ export class OpenWord implements OfficeDocument {
   readonly #file: WordDocument;
   readonly #listeners: (() => void)[] = [];
   #hasOwnPage = false;
+  /** What the last save wrote. */
+  #saved: string | null = null;
 
   private constructor(file: WordDocument) {
     this.#file = file;
@@ -46,7 +47,9 @@ export class OpenWord implements OfficeDocument {
   }
 
   async save(filePath: string): Promise<void> {
-    await this.#file.saveToFileAsync(filePath, this.#content(), this.#ownPage());
+    const content = this.#content();
+    await this.#file.saveToFileAsync(filePath, content, this.#ownPage());
+    this.#saved = content;
   }
 
   exportPdf(filePath: string): Promise<number> {
@@ -54,7 +57,7 @@ export class OpenWord implements OfficeDocument {
   }
 
   searchText(): string {
-    return this.#file.plainText();
+    return this.#saved === null ? this.#file.plainText() : this.#file.plainTextOf(this.#saved);
   }
 
   losses(): string[] {
