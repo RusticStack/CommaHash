@@ -1974,6 +1974,37 @@ fn pictures_go_into_a_pdf() {
 }
 
 #[test]
+fn a_picture_as_high_as_the_page_comes_right_after_its_break() {
+    let doc = WordDocument::create().expect("a new document");
+    let src = format!("data:image/png;base64,{}", base64_of(&pixel()));
+    let json = json!({ "type": "doc", "content": [
+        paragraph("before"), { "type": "pageBreak" },
+        { "type": "paragraph", "content": [{ "type": "image", "attrs": { "src": src, "width": 400, "height": 4000 } }] }] });
+    let Some(pdf) = pdf_of(&doc, None, &json) else {
+        return;
+    };
+    assert_eq!(read_pdf(&pdf).len(), 2);
+}
+
+#[test]
+fn arabic_keeps_its_letters_in_a_font_without_them() {
+    let doc = WordDocument::create().expect("a new document");
+    let text = |marks: Value| json!({ "type": "paragraph", "content": [{ "type": "text", "text": "سلام", "marks": marks }] });
+    let json = json!({ "type": "doc", "content": [
+        text(json!([{ "type": "textStyle", "attrs": { "fontFamily": "Consolas" } }]))] });
+    let Some(pdf) = pdf_of(&doc, None, &json) else {
+        return;
+    };
+    let shown = all_text(&read_pdf(&pdf)[0]);
+    // From left to right: meem, lam with alef, seen. Without any font for them, each is a question mark.
+    let no_font = cfg!(target_os = "linux") && shown.contains("??");
+    assert!(
+        shown.contains("\u{FEE1}\u{FEFC}\u{FEB3}") || no_font,
+        "{shown}"
+    );
+}
+
+#[test]
 fn odd_numbers_do_not_break_a_pdf() {
     let mut body = String::new();
     for n in [i32::MIN, -1, 0, 1, i32::MAX] {

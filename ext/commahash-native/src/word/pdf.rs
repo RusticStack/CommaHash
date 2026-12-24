@@ -255,6 +255,8 @@ struct Pager<'p> {
     /// Whether nothing is on the page yet, and whether it began because the last one was full.
     fresh: bool,
     soft: bool,
+    /// Whether a page break began the page and nothing came after it yet.
+    broken: bool,
     /// The notes at the foot of the page and how much room they take.
     feet: Vec<Strip>,
     feet_height: f32,
@@ -301,6 +303,7 @@ impl Pager<'_> {
         self.y = self.top();
         self.fresh = true;
         self.soft = soft;
+        self.broken = false;
         // Notes that did not fit go on here.
         self.feet_height = self.height_of_feet(&self.feet);
     }
@@ -384,13 +387,13 @@ impl Pager<'_> {
             match strip.start {
                 Start::Here => {}
                 Start::Page => {
-                    if !self.fresh || self.soft {
+                    // A second break leaves a page empty.
+                    if !self.fresh || self.soft || self.broken {
                         self.turn(false, false);
                     }
-                    // A second break leaves a page empty.
-                    self.fresh = !matches!(&strip.body, Body::Ops(ops) if ops.is_empty() && strip.height == 0.0);
+                    self.broken = matches!(&strip.body, Body::Ops(ops) if ops.is_empty() && strip.height == 0.0);
                     self.soft = false;
-                    if !self.fresh {
+                    if self.broken {
                         continue;
                     }
                 }
@@ -630,6 +633,7 @@ pub(super) fn write(doc: &Document) -> Result<Vec<u8>, String> {
         y: 0.0,
         fresh: true,
         soft: false,
+        broken: false,
         feet: Vec::new(),
         feet_height: 0.0,
     };
