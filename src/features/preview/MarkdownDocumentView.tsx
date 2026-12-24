@@ -297,7 +297,7 @@ export function MarkdownContent(props: {
         return (
           <View class="my-4 flex-row items-center gap-3">
             <View class="h-px flex-1 bg-page-border/50" />
-            <Text class="font-mono text-xs text-page-muted-foreground/70">Page break</Text>
+            <Text class="font-mono text-xs text-page-muted-foreground">Page break</Text>
             <View class="h-px flex-1 bg-page-border/50" />
           </View>
         );
@@ -578,6 +578,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
       <If when={find.open() && !find.quiet()}>
         <FindBar
           ref={(input) => (findInput = input)}
+          showing={showing}
           query={find.query()}
           onQueryChange={find.setQuery}
           placeholder="Find in note…"

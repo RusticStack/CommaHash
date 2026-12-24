@@ -1,5 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
 import { parseYamlProperties, type FrontmatterProperty } from "../../lib/obsidian";
+import { settings, TEXT_WIDTH_PT } from "../../settings";
 import { tabRawFrontmatterYaml } from "../../store";
 import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
@@ -10,13 +11,16 @@ import { motionClass } from "../../ui/motion";
  */
 export function FrontmatterBar(props: {
   tabId: string;
+  /** Whether a property is being added. It opens the card, also in a note without properties. */
+  adding: boolean;
+  onAddingChange: (adding: boolean) => void;
   /** Sets a property, or removes it with `null`. */
   onEditProperty: (key: string, value: FrontmatterProperty["value"] | null) => void;
 }) {
   const expanded = signal(false);
-  const adding = signal(false);
   const newKey = signal("");
   const newVal = signal("");
+  const isOpen = () => expanded() || props.adding;
 
   const rawYaml = computed(() => tabRawFrontmatterYaml(props.tabId));
   const properties = computed<FrontmatterProperty[]>(() => {
@@ -28,31 +32,30 @@ export function FrontmatterBar(props: {
     const k = newKey().trim().replace(/[^A-Za-z0-9_.-]/g, "-");
     const v = newVal().trim();
     if (!k) return;
-    const value =
-      k === "tags" || k === "aliases"
-        ? v
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : v;
+    const existing = properties().find((p) => p.key === k)?.value;
+    const isList = k === "tags" || k === "aliases" || Array.isArray(existing);
+    const items = v.split(",").map((s) => s.trim());
+    // More items join those the note has.
+    const value = isList ? [...new Set([existing ?? [], items].flat().map(String))].filter(Boolean) : v;
     props.onEditProperty(k, value);
     newKey.set("");
     newVal.set("");
-    adding.set(false);
+    props.onAddingChange(false);
   };
 
   return (
-    <If when={properties().length > 0 || adding()}>
-      <View class="mx-auto w-full max-w-[700px] px-8 mb-3">
+    <If when={properties().length > 0 || props.adding}>
+      <View class="mx-auto w-full px-8 mb-3" style={{ maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined }}>
         <Surface variant="page" class="overflow-hidden">
           <View class="flex-row items-center justify-between px-3 py-2">
             <Button
               variant="page"
               size="xs"
-              accessibilityLabel={expanded() ? "Collapse properties" : "Expand properties"}
+              accessibilityLabel={isOpen() ? "Collapse properties" : "Expand properties"}
               onPress={() => {
                 animateLayoutChange();
-                expanded.update((v) => !v);
+                expanded.set(!isOpen());
+                props.onAddingChange(false);
               }}
               class="gap-1.5"
             >
@@ -60,7 +63,7 @@ export function FrontmatterBar(props: {
                 name="chevronRight"
                 size="xs"
                 tone="page-muted-foreground"
-                class={`${motionClass.chevron} ${expanded() ? "rotate-90" : ""}`}
+                class={`${motionClass.chevron} ${isOpen() ? "rotate-90" : ""}`}
               />
               <Icon name="tags" size="xs" tone="page-muted-foreground" />
               <Text class="text-xs font-medium text-page-muted-foreground">
@@ -68,7 +71,7 @@ export function FrontmatterBar(props: {
               </Text>
             </Button>
 
-            <If when={!expanded()}>
+            <If when={!isOpen()}>
               <View class="flex-row flex-1 flex-wrap items-center justify-end gap-1.5 pl-3">
                 <Each of={properties().slice(0, 3)} key={(p) => p.key}>
                   {(prop) => (
@@ -86,18 +89,21 @@ export function FrontmatterBar(props: {
               </View>
             </If>
 
-            <If when={expanded()}>
+            <If when={isOpen()}>
               <Button
                 variant="page"
                 size="xs"
                 icon="plus"
                 label="Add property"
-                onPress={() => adding.update((v) => !v)}
+                onPress={() => {
+                  expanded.set(true);
+                  props.onAddingChange(!props.adding);
+                }}
               />
             </If>
           </View>
 
-          <If when={expanded()}>
+          <If when={isOpen()}>
             <View class="px-4 pb-3.5 pt-1 gap-2">
               <Each of={properties()} key={(p) => p.key}>
                 {(prop) => (
@@ -136,7 +142,7 @@ export function FrontmatterBar(props: {
                 )}
               </Each>
 
-              <If when={adding()}>
+              <If when={props.adding}>
                 <View class="flex-row items-center gap-2 pt-2">
                   <Input
                     variant="page"
@@ -145,6 +151,7 @@ export function FrontmatterBar(props: {
                     placeholder="key (e.g. tags)"
                     accessibilityLabel="Property key"
                     size="xs"
+                    autoFocus
                     mono
                     class="w-32"
                   />

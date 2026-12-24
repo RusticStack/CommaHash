@@ -1,7 +1,7 @@
 import { effect, Picker, signal, Text, View } from "nsh";
-import { encodeMarkdownPath, fileUriToPath } from "../../lib/files";
+import { encodeMarkdownPath, fileUriToPath, getBaseNameWithoutExt } from "../../lib/files";
 import { Button, Dialog, Field } from "../../ui";
-import { addClipboardImage, addImageData, addImageFiles, type InsertableImage } from "./noteImages";
+import { addImageData, addImageFiles, readClipboardImage, type LooseImage } from "./noteImages";
 
 /** Dialog to insert an image via file picker, system clipboard, or direct URL/path. */
 export function InsertImageDialog(props: {
@@ -14,6 +14,8 @@ export function InsertImageDialog(props: {
   const srcDraft = signal("");
   const altDraft = signal("");
   const widthDraft = signal("");
+  /** The image that was picked or pasted, while its name is in the path field. The note gets it when it is inserted. */
+  const loose = signal<LooseImage | null>(null);
   const busy = signal(false);
   const error = signal<string | null>(null);
 
@@ -22,17 +24,19 @@ export function InsertImageDialog(props: {
       srcDraft.set("");
       altDraft.set("");
       widthDraft.set("");
+      loose.set(null);
       error.set(null);
     }
   });
 
-  const add = async (source: () => Promise<InsertableImage | null>) => {
+  const take = async (source: () => Promise<LooseImage | null>) => {
     busy.set(true);
     try {
       const image = await source();
       if (!image) return;
-      srcDraft.set(image.src);
-      if (!altDraft().trim()) altDraft.set(image.alt);
+      loose.set(image);
+      srcDraft.set(image.name ?? "Pasted image");
+      if (!altDraft().trim()) altDraft.set(image.name ? getBaseNameWithoutExt(image.name) : "Pasted image");
       error.set(null);
     } catch (err) {
       error.set(err instanceof Error ? err.message : "Could not load the image.");
@@ -42,14 +46,14 @@ export function InsertImageDialog(props: {
   };
 
   const pickImageFile = () =>
-    add(async () => {
+    take(async () => {
       const [picked] = await Picker.pickImages({ multiple: false });
       if (!picked) return null;
       const bytes = new Uint8Array(await picked.file.arrayBuffer());
-      return addImageData(props.tabId, bytes, picked.file.type || "image/png", picked.file.name);
+      return { bytes, mime: picked.file.type || "image/png", name: picked.file.name };
     });
 
-  const pasteFromClipboard = () => add(() => addClipboardImage(props.tabId));
+  const pasteFromClipboard = () => take(readClipboardImage);
 
   const submit = async () => {
     let src = srcDraft().trim();
@@ -57,7 +61,14 @@ export function InsertImageDialog(props: {
       error.set("Pick a file, paste from clipboard, or enter an image path or URL.");
       return;
     }
-    if (/^([a-z]:[\\/]|\\\\|file:)/i.test(src)) {
+    const picked = loose();
+    if (picked) {
+      busy.set(true);
+      const image = await addImageData(props.tabId, picked);
+      busy.set(false);
+      if (!image) return;
+      src = image.src;
+    } else if (/^([a-z]:[\\/]|\\\\|file:)/i.test(src)) {
       // A file of this computer: the note links to it, or to its own copy.
       const [image] = await addImageFiles(props.tabId, [/^file:/i.test(src) ? fileUriToPath(src) : src]);
       if (!image) return;
@@ -84,7 +95,7 @@ export function InsertImageDialog(props: {
       footer={
         <>
           <Button variant="secondary" label="Cancel" onPress={() => props.onOpenChange(false)} />
-          <Button variant="primary" label="Insert image" onPress={() => void submit()} />
+          <Button variant="primary" label="Insert image" disabled={busy()} onPress={() => void submit()} />
         </>
       }
     >
@@ -111,6 +122,7 @@ export function InsertImageDialog(props: {
           label="Image path or URL"
           value={srcDraft()}
           onChange={(v) => {
+            if (v !== srcDraft()) loose.set(null);
             srcDraft.set(v);
             error.set(null);
           }}

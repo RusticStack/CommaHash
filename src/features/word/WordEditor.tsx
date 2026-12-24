@@ -118,7 +118,7 @@ export function WordEditor(props: {
         onFind={(on) => (on ? find.open() : find.close())}
         trailing={props.trailing}
       />
-      <SessionFindBar find={find} placeholder="Find in document…" />
+      <SessionFindBar find={find} showing={showing} placeholder="Find in document…" />
       <WordPages
         ref={(ref) => (editor = ref)}
         session={session}
