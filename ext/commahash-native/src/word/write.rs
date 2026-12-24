@@ -14,7 +14,9 @@ use super::model::{
     push_inline,
 };
 use super::package::{NewPart, relations_part};
-use super::read::{Container, Document, SourceCell, SourcePara, SourceRow, SourceTable, What};
+use super::read::{
+    Container, Document, Object, SourceCell, SourcePara, SourceRow, SourceTable, What, objects_in,
+};
 use super::styles::{CellStyle, Counters, Line, Look, Numbering, ParaProps, RunProps};
 use super::xml::{El, Ns, Props, Scope, attr_text, check, parse_one, parse_part, push_text};
 
@@ -550,6 +552,16 @@ struct Rebuild<'r> {
     restyled: Option<(Option<String>, Look)>,
 }
 
+impl<'r> Rebuild<'r> {
+    /// A picture or box and the text of the part it is in. A header has its own, which the document does not know.
+    fn object(&self, doc: &'r Document, id: &str) -> Option<(&'r str, Object)> {
+        if let Some((_, object)) = objects_in(self.flat).find(|(own, _)| *own == id) {
+            return Some((&self.reader.part.xml, object));
+        }
+        Some((&doc.main.xml, doc.objects.get(id)?.clone()))
+    }
+}
+
 impl<'a> Saver<'a> {
     pub(super) fn new(doc: &'a Document, pictures: &'a Pictures, text_width: i32) -> Self {
         let next_relation = doc
@@ -1043,7 +1055,7 @@ impl<'a> Saver<'a> {
                 };
                 match &inline.piece {
                     Piece::Image(image) => saver.put_image(from, out, &path, &props, image)?,
-                    Piece::Opaque(opaque) => saver.put_object(out, &path, &props, opaque)?,
+                    Piece::Opaque(opaque) => saver.put_object(from, out, &path, &props, opaque)?,
                     _ => out.put(&path, "", &props, new_keys[to], None),
                 }
             }
@@ -1171,12 +1183,10 @@ impl<'a> Saver<'a> {
         let object = image
             .embed_id
             .as_ref()
-            .and_then(|id| self.doc.objects.get(id))
-            .cloned();
+            .and_then(|id| from.object(self.doc, id));
         let xml = match object {
-            Some(object) if self.is_shown_as(&image.src) => {
-                let raw = &self.doc.main.xml[object.range];
-                self.changed_picture(raw, from.scope, None, image, true)?
+            Some((source, object)) if self.is_shown_as(&image.src) => {
+                self.changed_picture(&source[object.range], from.scope, None, image, true)?
             }
             _ => self.new_picture(image)?,
         };
@@ -1191,14 +1201,14 @@ impl<'a> Saver<'a> {
 
     fn put_object(
         &mut self,
+        from: &Rebuild<'_>,
         out: &mut Out<'_>,
         path: &[Wrap],
         props: &str,
         opaque: &Opaque,
     ) -> Result<(), String> {
-        let source = &self.doc.main.xml;
-        match self.doc.objects.get(&opaque.id) {
-            Some(object) if object.source.is_none() => match &object.run {
+        match from.object(self.doc, &opaque.id) {
+            Some((source, object)) if object.source.is_none() => match &object.run {
                 Some(run) => {
                     let props = run.clone().map(|range| &source[range]).unwrap_or_default();
                     out.put(

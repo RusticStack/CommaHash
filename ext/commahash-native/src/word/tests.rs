@@ -1176,13 +1176,109 @@ fn the_page_is_read_and_changed() {
     );
 
     new.margin_left = 800.0;
-    let mut doc = doc;
-    assert!(doc.set_page(new).is_err());
+    assert!(new.check().is_err());
+}
+
+#[test]
+fn a_header_keeps_its_pictures_and_numbers() {
+    let names = DOCUMENT_HEAD.split(['<', '>']).nth(3).expect("a tag");
+    let names = names.trim_start_matches("w:document");
+    let text = |text: &str| format!("<w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r>");
+    let field = |name: &str| {
+        format!(
+            "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> {name} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+        )
+    };
+    // One picture that the text knows as well, and one that only the header has.
+    for id in ["rId11", "rId12"] {
+        let logo = format!("<w:r>{}</w:r>", DRAWING.replace("rId11", id));
+        // What is in the header, what the user makes of its text, and the order things are in then.
+        let cases = [
+            (
+                format!("{logo}{}", text("Contoso")),
+                "Contoso Ltd",
+                vec!["<w:drawing>", "Contoso", " Ltd"],
+            ),
+            (
+                format!("{}{logo}{}", text("© 2024 "), text(" Contoso")),
+                "Contoso © 2025",
+                vec!["Contoso", "2025", "<w:drawing>"],
+            ),
+            (
+                format!(
+                    "{}{}{}{}",
+                    text("Contract 2024 Page "),
+                    field("PAGE"),
+                    text(" of "),
+                    field("NUMPAGES")
+                ),
+                "Contract 2025 Page  of",
+                vec![
+                    "Contract ",
+                    "2025",
+                    " Page ",
+                    " PAGE ",
+                    " of ",
+                    " NUMPAGES ",
+                ],
+            ),
+            (
+                format!("{}{}", text("Quarterly "), field("PAGE")),
+                "Quarterly report",
+                vec!["Quarterly ", "report ", " PAGE "],
+            ),
+            (
+                format!("{}</w:p><w:p>{logo}", text("Contoso")),
+                "Contoso Ltd",
+                vec!["Contoso", " Ltd", "<w:drawing>"],
+            ),
+        ];
+        for (inner, new, order) in cases {
+            let parts = [
+                (
+                    "word/header1.xml",
+                    format!("<w:hdr {names}><w:p>{inner}</w:p></w:hdr>").into_bytes(),
+                ),
+                (
+                    "word/_rels/header1.xml.rels",
+                    RELATIONS
+                        .replace("rId11", id)
+                        .replace("image1", if id == "rId11" { "image1" } else { "image2" })
+                        .into_bytes(),
+                ),
+                ("word/media/image2.png", pixel()),
+            ];
+            let bytes = Package::open(package("<w:p/>"))
+                .and_then(|package| {
+                    package.save(&parts.map(|(name, bytes)| (name.to_owned(), Some(bytes))))
+                })
+                .expect("a package");
+            let doc = WordDocument::from_bytes(bytes).expect("opens");
+            let mut page = doc.page();
+            page.header_text = new.to_owned();
+            let bytes = save_with(&doc, Some(page.clone()), &content(&doc));
+            assert_eq!(
+                WordDocument::from_bytes(bytes.clone())
+                    .expect("opens")
+                    .page(),
+                page
+            );
+            let saved = part(&bytes, "word/header1.xml");
+            let mut rest = saved.as_str();
+            for thing in order {
+                let found = rest.split_once(thing);
+                rest = found
+                    .unwrap_or_else(|| panic!("no {thing} in its place: {saved}"))
+                    .1;
+            }
+            assert_eq!(saved.contains(id), inner.contains(id), "{saved}");
+        }
+    }
 }
 
 #[test]
 fn a_page_gets_a_header_and_numbers() {
-    let mut doc = WordDocument::create().expect("a new document");
+    let doc = WordDocument::create().expect("a new document");
     let mut page = doc.page();
     assert_eq!(
         (page.width_pt, page.height_pt, page.margin_top),
@@ -1190,8 +1286,10 @@ fn a_page_gets_a_header_and_numbers() {
     );
     page.header_text = "Título".to_owned();
     page.page_numbers = true;
-    doc.set_page(page.clone()).expect("a page");
-    let bytes = save(&doc, &content(&doc));
+    page.width_pt = 500.0;
+    let bytes = save_with(&doc, Some(page.clone()), &content(&doc));
+    let saved = main_part(&bytes);
+    assert!(saved.find("Reference") < saved.find("<w:pgSz"), "{saved}");
     let again = WordDocument::from_bytes(bytes).expect("opens");
     assert_eq!(again.page(), page);
 }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::inline::{
-    Defs, Habits, Part, Reader, Seen, clip, control_label, field_label, is_plain_control, text_of,
+    Defs, Flat, Habits, Part, Reader, Seen, clip, control_label, field_label, is_plain_control,
+    text_of,
 };
 use super::model::{
     Align, Block, Cell, List, ListItem, ListKind, Opaque, Para, Piece, Row, Table, color,
@@ -147,6 +148,23 @@ pub(super) struct Object {
     pub(super) run: Option<Option<Range<usize>>>,
     /// For what stands as a block.
     pub(super) source: Option<usize>,
+}
+
+/// The pictures and boxes among the text of a paragraph, by their ids.
+pub(super) fn objects_in(flat: &Flat) -> impl Iterator<Item = (&String, Object)> {
+    flat.shown().filter_map(|item| {
+        let id = match &item.piece {
+            Piece::Opaque(opaque) => &opaque.id,
+            Piece::Image(image) => image.embed_id.as_ref()?,
+            _ => return None,
+        };
+        let object = Object {
+            range: item.range.clone(),
+            run: item.run.map(|run| flat.runs[run].props.clone()),
+            source: None,
+        };
+        Some((id, object))
+    })
 }
 
 /// An opened document.
@@ -704,24 +722,8 @@ impl<'a> Loader<'a> {
         if is_empty && num.is_none() && section.is_some() {
             return Some(self.opaque(el.range.clone(), "Section break", "", section));
         }
-        for item in flat.shown() {
-            let id = match &item.piece {
-                Piece::Opaque(opaque) => &opaque.id,
-                Piece::Image(image) => match &image.embed_id {
-                    Some(id) => id,
-                    None => continue,
-                },
-                _ => continue,
-            };
-            self.objects.insert(
-                id.clone(),
-                Object {
-                    range: item.range.clone(),
-                    run: item.run.map(|run| flat.runs[run].props.clone()),
-                    source: None,
-                },
-            );
-        }
+        self.objects
+            .extend(objects_in(&flat).map(|(id, object)| (id.clone(), object)));
         let mut shown = flat.shown();
         if let (Some(only), None) = (shown.next(), shown.next())
             && matches!(&only.piece, Piece::Opaque(opaque) if opaque.label == "Page break")

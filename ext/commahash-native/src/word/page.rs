@@ -190,6 +190,8 @@ struct RunningLine {
     has_number: bool,
     /// Whether it does nothing else.
     only_number: bool,
+    /// Whether it has something that is not text, such as a logo.
+    has_picture: bool,
     /// Whether the paragraph may go: it is not alone in a table's cell.
     is_free: bool,
 }
@@ -278,12 +280,17 @@ fn read_running(doc: &Document, name: &str) -> Result<Option<Running>, String> {
         let flat = Reader::new(&part, &doc.defs, own.style.as_deref(), None).read(el);
         let mut text = String::new();
         let mut has_number = false;
+        let mut has_picture = false;
         for item in flat.shown() {
             match &item.piece {
                 Piece::Text(more) => text.push_str(more),
                 Piece::Break => text.push(' '),
-                Piece::Opaque(opaque) => has_number |= opaque.label == "Page number",
-                Piece::Image(_) => {}
+                Piece::Opaque(opaque) => match opaque.label.as_str() {
+                    "Page number" => has_number = true,
+                    "Tab" => {}
+                    _ => has_picture = true,
+                },
+                Piece::Image(_) => has_picture = true,
             }
         }
         lines.push(RunningLine {
@@ -293,6 +300,7 @@ fn read_running(doc: &Document, name: &str) -> Result<Option<Running>, String> {
             only_number: has_number && only_names_number(&text),
             text,
             has_number,
+            has_picture,
             is_free,
         });
     }
@@ -479,6 +487,7 @@ impl Saver<'_> {
                     Some(text) => change(self, line, text)?,
                     None if line.is_free
                         && !line.has_number
+                        && !line.has_picture
                         && removed + 1 < running.lines.len() =>
                     {
                         removed += 1;
@@ -498,7 +507,7 @@ impl Saver<'_> {
         }
         if drop_numbers {
             for line in running.lines.iter().filter(|line| line.only_number) {
-                if line.is_free && removed + 1 < running.lines.len() {
+                if line.is_free && !line.has_picture && removed + 1 < running.lines.len() {
                     removed += 1;
                     change(self, line, "\0")?;
                 } else {
@@ -528,20 +537,65 @@ impl Saver<'_> {
         let el = parse_one(xml, line.range.clone(), &line.scope)?;
         let reader = Reader::new(&running.part, &self.doc().defs, line.style.as_deref(), None);
         let flat = reader.read(&el);
-        let marks = flat
-            .shown()
-            .find(|item| matches!(item.piece, Piece::Text(_)))
-            .map(|item| item.marks.without_link())
-            .unwrap_or_default();
+        // What stands before and after the change stays, with the pictures and page numbers in it.
+        let old: Vec<char> = line.text.trim_end().chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let tail = old[head..]
+            .iter()
+            .rev()
+            .zip(new[head..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = old.len() - tail;
+        // Spaces at the end are not shown to the user, but a page number may follow them.
+        let last = if drop_numbers || text.is_empty() {
+            old.len()
+        } else {
+            usize::MAX
+        };
+        // New text looks like what it replaces, or else like what it follows.
+        let model = if head < end {
+            head
+        } else {
+            head.saturating_sub(1)
+        };
+        let mut marks = Marks::default();
         let mut inlines: Vec<Inline> = Vec::new();
-        push_inline(&mut inlines, Piece::Text(text.to_owned()), marks);
+        let mut after: Vec<Inline> = Vec::new();
+        let mut at = 0;
         for item in flat.shown() {
             let is_number =
                 matches!(&item.piece, Piece::Opaque(opaque) if opaque.label == "Page number");
-            if !matches!(item.piece, Piece::Text(_) | Piece::Break) && !(is_number && drop_numbers)
-            {
-                push_inline(&mut inlines, item.piece.clone(), Marks::default());
+            if is_number && drop_numbers {
+                continue;
             }
+            let pieces = match &item.piece {
+                Piece::Text(text) => text.chars().map(|c| Piece::Text(c.into())).collect(),
+                piece => vec![piece.clone()],
+            };
+            for piece in pieces {
+                if matches!(piece, Piece::Text(_) | Piece::Break) {
+                    if at == model {
+                        marks = item.marks.without_link();
+                    }
+                    if at < head {
+                        push_inline(&mut inlines, piece, item.marks.clone());
+                    } else if (end..last).contains(&at) {
+                        push_inline(&mut after, piece, item.marks.clone());
+                    }
+                    at += 1;
+                } else if at == 0 || at <= head && at < end {
+                    push_inline(&mut inlines, piece, item.marks.clone());
+                } else {
+                    push_inline(&mut after, piece, item.marks.clone());
+                }
+            }
+        }
+        let changed = new[head..new.len() - tail].iter().collect();
+        push_inline(&mut inlines, Piece::Text(changed), marks);
+        for inline in after {
+            push_inline(&mut inlines, inline.piece, inline.marks);
         }
         let content = self.rebuild_line(&reader, &flat, &line.scope, &inlines)?;
         let props = el
@@ -643,18 +697,19 @@ impl Saver<'_> {
             }
             done.push(raw);
             let mut props = Props::new("w:sectPr", SECTION_ORDER, Some(raw), &doc.main.scope)?;
-            if takes_references {
-                props.lead(&references);
-            }
+            // What leads has no place in the order, so the size must find its own before.
             if takes_size {
                 page.write_size(&mut props);
+            }
+            if takes_references {
+                props.lead(&references);
             }
             xml = xml.replace(raw, &props.xml());
         }
         if doc.sections.is_empty() {
             let mut props = Props::new("w:sectPr", SECTION_ORDER, None, &doc.main.scope)?;
-            props.lead(&references);
             page.write_size(&mut props);
+            props.lead(&references);
             let end = xml.rfind("</").and_then(|root| xml[..root].rfind("</"));
             let end = end.ok_or_else(|| super::xml::BROKEN.to_owned())?;
             xml.insert_str(end, &props.xml());
