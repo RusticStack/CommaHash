@@ -14,9 +14,13 @@ use super::model::{
     push_inline,
 };
 use super::package::{NewPart, relations_part};
-use super::read::{Container, Document, SourceCell, SourcePara, SourceRow, SourceTable, What};
+use super::read::{
+    Container, Document, Object, SourceCell, SourcePara, SourceRow, SourceTable, What, objects_in,
+};
 use super::styles::{CellStyle, Counters, Line, Look, Numbering, ParaProps, RunProps};
-use super::xml::{El, Ns, Props, Scope, attr_text, check, parse_one, parse_part, push_text};
+use super::xml::{
+    El, Ns, Props, Scope, attr_text, check, parse_one, parse_part, push_text, tag_name,
+};
 
 /// The order Word wants a paragraph's settings in.
 const PARA_ORDER: &[&str] = &[
@@ -274,15 +278,6 @@ pub(super) fn splice(source: &str, mut changes: Vec<(Range<usize>, String)>) -> 
     }
     out.push_str(&source[at..]);
     out
-}
-
-/// The name in a start tag, with its prefix.
-fn tag_name(tag: &str) -> &str {
-    let name = tag.trim_start_matches('<');
-    let end = name
-        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-        .unwrap_or(name.len());
-    &name[..end]
 }
 
 /// A start tag that is not closed at once.
@@ -550,6 +545,16 @@ struct Rebuild<'r> {
     restyled: Option<(Option<String>, Look)>,
 }
 
+impl<'r> Rebuild<'r> {
+    /// A picture or box and the text of the part it is in. A header has its own, which the document does not know.
+    fn object(&self, doc: &'r Document, id: &str) -> Option<(&'r str, Object)> {
+        if let Some((_, object)) = objects_in(self.flat).find(|(own, _)| *own == id) {
+            return Some((&self.reader.part.xml, object));
+        }
+        Some((&doc.main.xml, doc.objects.get(id)?.clone()))
+    }
+}
+
 impl<'a> Saver<'a> {
     pub(super) fn new(doc: &'a Document, pictures: &'a Pictures, text_width: i32) -> Self {
         let next_relation = doc
@@ -741,7 +746,7 @@ impl<'a> Saver<'a> {
     }
 
     /// The folder of the main part, with its slash.
-    fn folder(&self) -> String {
+    pub(super) fn folder(&self) -> String {
         self.doc
             .main
             .name
@@ -1024,7 +1029,8 @@ impl<'a> Saver<'a> {
                     .flatten()
                     .find_map(|item| item.run);
                 let run = same.or(nearest);
-                let near = [before, after, deleted]
+                // What takes the place of something goes into the same link or control.
+                let near = [deleted, before, after]
                     .into_iter()
                     .flatten()
                     .find(|item| link_of(&chain(item.cont)) == marks.link.as_deref())
@@ -1043,7 +1049,7 @@ impl<'a> Saver<'a> {
                 };
                 match &inline.piece {
                     Piece::Image(image) => saver.put_image(from, out, &path, &props, image)?,
-                    Piece::Opaque(opaque) => saver.put_object(out, &path, &props, opaque)?,
+                    Piece::Opaque(opaque) => saver.put_object(from, out, &path, &props, opaque)?,
                     _ => out.put(&path, "", &props, new_keys[to], None),
                 }
             }
@@ -1171,12 +1177,10 @@ impl<'a> Saver<'a> {
         let object = image
             .embed_id
             .as_ref()
-            .and_then(|id| self.doc.objects.get(id))
-            .cloned();
+            .and_then(|id| from.object(self.doc, id));
         let xml = match object {
-            Some(object) if self.is_shown_as(&image.src) => {
-                let raw = &self.doc.main.xml[object.range];
-                self.changed_picture(raw, from.scope, None, image, true)?
+            Some((source, object)) if self.is_shown_as(&image.src) => {
+                self.changed_picture(&source[object.range], from.scope, None, image, true)?
             }
             _ => self.new_picture(image)?,
         };
@@ -1191,14 +1195,14 @@ impl<'a> Saver<'a> {
 
     fn put_object(
         &mut self,
+        from: &Rebuild<'_>,
         out: &mut Out<'_>,
         path: &[Wrap],
         props: &str,
         opaque: &Opaque,
     ) -> Result<(), String> {
-        let source = &self.doc.main.xml;
-        match self.doc.objects.get(&opaque.id) {
-            Some(object) if object.source.is_none() => match &object.run {
+        match from.object(self.doc, &opaque.id) {
+            Some((source, object)) if object.source.is_none() => match &object.run {
                 Some(run) => {
                     let props = run.clone().map(|range| &source[range]).unwrap_or_default();
                     out.put(
@@ -1314,13 +1318,14 @@ impl<'a> Saver<'a> {
         chosen
     }
 
-    /// Writes the paragraph's own settings.
+    /// Writes the paragraph's own settings. `ends_section` as for [`Self::para`].
     fn para_props(
         &mut self,
         para: &Para,
         style: Option<&str>,
         place: Option<Place>,
         known: Option<(&SourcePara, Option<&str>, bool)>,
+        ends_section: bool,
         scope: &Scope,
     ) -> Result<String, String> {
         let raw = known.and_then(|(_, raw, _)| raw);
@@ -1330,8 +1335,10 @@ impl<'a> Saver<'a> {
         let before = known.map_or(&none, |(known, ..)| &known.para);
         let own = known.map_or(&no_props, |(known, ..)| &known.own);
         if known.is_some_and(|(_, _, claimed)| !claimed) {
-            props.remove("sectPr");
             props.remove("pPrChange");
+        }
+        if !ends_section {
+            props.remove("sectPr");
         }
         let bidi = known.is_some_and(|(known, ..)| known.bidi);
         let default = self.doc.defs.styles.default_para.clone();
@@ -1491,12 +1498,14 @@ impl<'a> Saver<'a> {
         Ok(props.xml())
     }
 
-    /// Writes a paragraph. `at` is the block it comes from and whether it stands for it.
+    /// Writes a paragraph. `at` is the block it comes from and whether it stands for it, `ends_section` whether
+    /// the section that ends with that block ends here.
     fn para(
         &mut self,
         para: &Para,
         place: Option<Place>,
         at: Option<(usize, bool)>,
+        ends_section: bool,
         cell: Option<&Arc<CellStyle>>,
     ) -> Result<String, String> {
         let doc = self.doc;
@@ -1508,7 +1517,7 @@ impl<'a> Saver<'a> {
                 style = self.style("ListParagraph");
             }
             let part = Part::default();
-            let props = self.para_props(para, style.as_deref(), place, None, &part.scope)?;
+            let props = self.para_props(para, style.as_deref(), place, None, false, &part.scope)?;
             if para.inlines.is_empty() {
                 return Ok(if props.is_empty() {
                     "<w:p/>".to_owned()
@@ -1539,6 +1548,7 @@ impl<'a> Saver<'a> {
             style.as_deref(),
             place,
             Some((own, raw_props, claimed)),
+            ends_section,
             &own.scope,
         )?;
         let default = doc.defs.styles.default_para.as_deref();
@@ -1865,7 +1875,6 @@ impl<'a> Saver<'a> {
 
         // Which block of the file each stands for.
         let mut at_of: Vec<Option<(usize, bool)>> = Vec::with_capacity(leaves.len());
-        let mut last_break = 0;
         for Placed { leaf, .. } in &leaves {
             let found = match leaf {
                 Leaf::Para(para) => doc.source(para.src).map(|at| (at, self.owns(at, *para))),
@@ -1877,40 +1886,20 @@ impl<'a> Saver<'a> {
                     .get(&opaque.id)
                     .and_then(|object| object.source)
                     .map(|at| (at, self.owns(at, *opaque))),
-                Leaf::PageBreak(src) => {
-                    // An editor that does not carry their numbers still has them in order.
-                    let next = known.sources.iter().copied().find(|at| {
-                        *at >= last_break
-                            && matches!(doc.sources[*at].what, What::PageBreak)
-                            && !self.used.contains(at)
-                    });
-                    let at = doc
-                        .source(*src)
-                        .filter(|at| !self.used.contains(at))
-                        .or(next);
-                    at.inspect(|at| {
-                        self.used.insert(*at);
-                        self.owners.insert(*at, 0);
-                        last_break = *at;
-                    })
-                    .map(|at| (at, true))
-                }
+                Leaf::PageBreak(src) => doc
+                    .source(*src)
+                    .filter(|at| self.used.insert(*at))
+                    .map(|at| (at, true)),
                 Leaf::Rule => None,
             };
             at_of.push(found.filter(|(at, _)| !matches!(doc.sources[*at].what, What::Filler)));
         }
 
-        // The editor puts an empty paragraph at the end when something else is last.
-        if let [.., before, last] = leaves.as_slice()
-            && matches!(last.leaf, Leaf::Para(para) if para.is_blank())
-            && last.place.is_none()
-            && !matches!(before.leaf, Leaf::Table(_))
-            && !matches!(before.leaf, Leaf::Para(para) if para.level.is_none() && before.place.is_none())
-            && let Some((at, _)) = at_of[at_of.len() - 2]
-            && known.sources.last() == Some(&at)
-        {
-            leaves.pop();
-            at_of.pop();
+        // A section ends with a paragraph; when that was split, with the last part of it.
+        let mut ends_section = Vec::with_capacity(at_of.len());
+        for parts in at_of.chunk_by(|a, b| a.map(|(at, _)| at) == b.map(|(at, _)| at)) {
+            let is_kept = parts.iter().flatten().any(|(_, claimed)| *claimed);
+            ends_section.extend((1..=parts.len()).map(|nth| is_kept && nth == parts.len()));
         }
 
         let place_of = |at: usize| known.sources.binary_search(&at).ok();
@@ -1982,13 +1971,18 @@ impl<'a> Saver<'a> {
                         Leaf::Made(para) => para,
                         _ => continue,
                     };
-                    let unchanged = copy.filter(|at| self.is_unchanged(*at, para, place));
+                    let ends_section = ends_section[leaf_at];
+                    let unchanged = copy.filter(|at| {
+                        self.is_unchanged(*at, para, place)
+                            && (ends_section
+                                || doc.para(*at).is_some_and(|own| own.section.is_none()))
+                    });
                     match unchanged {
                         Some(at) => {
                             self.pass(at);
                             out.push_str(&xml[doc.sources[at].range.clone()]);
                         }
-                        None => out.push_str(&self.para(para, place, found, cell)?),
+                        None => out.push_str(&self.para(para, place, found, ends_section, cell)?),
                     }
                 }
                 Leaf::Table(table) => out.push_str(&self.table(table, found)?),
@@ -2061,13 +2055,19 @@ impl<'a> Saver<'a> {
         let widths = self.widths(table, &grid, own);
         let same_widths = own.is_some_and(|own| {
             own.cols == grid.cols
-                && own
-                    .widths
-                    .as_ref()
-                    .is_none_or(|old| old.iter().zip(&widths).all(|(a, b)| (a - b).abs() <= 15))
+                && match &own.widths {
+                    Some(old) => old.iter().zip(&widths).all(|(a, b)| (a - b).abs() <= 15),
+                    // The editor only says how wide columns are once the user changed that.
+                    None => table
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.cells)
+                        .flat_map(|cell| cell.colwidth.iter().flatten())
+                        .all(|px| *px == 0),
+                }
         });
 
-        // Which rows and cells of the file these are, told by the paragraphs in them.
+        // Which rows and cells of the file these are, told by what is in them.
         let mut cell_of: HashMap<usize, (usize, usize)> = HashMap::new();
         for (r, row) in own.into_iter().flat_map(|own| own.rows.iter().enumerate()) {
             for (c, cell) in row.cells.iter().enumerate() {
@@ -2079,19 +2079,25 @@ impl<'a> Saver<'a> {
         let find_cell = |cell: &Cell| {
             fn first(
                 blocks: &[Block],
-                find: &dyn Fn(Option<u64>) -> Option<(usize, usize)>,
+                find: &dyn Fn(&Block) -> Option<(usize, usize)>,
             ) -> Option<(usize, usize)> {
                 blocks.iter().find_map(|block| match block {
-                    Block::Para(para) => find(para.src),
-                    Block::Table(table) => find(table.src),
                     Block::List(list) => {
                         list.items.iter().find_map(|item| first(&item.blocks, find))
                     }
                     Block::Quote(blocks) => first(blocks, find),
-                    _ => None,
+                    _ => find(block),
                 })
             }
-            first(&cell.blocks, &|src| cell_of.get(&doc.source(src)?).copied())
+            first(&cell.blocks, &|block| {
+                let at = match block {
+                    Block::Para(para) => doc.source(para.src),
+                    Block::Table(table) => doc.source(table.src),
+                    Block::Opaque(opaque) => doc.objects.get(&opaque.id)?.source,
+                    _ => None,
+                };
+                cell_of.get(&at?).copied()
+            })
         };
         let mut taken_rows = HashSet::new();
         let mut row_of: Vec<Option<usize>> = table
@@ -2166,7 +2172,6 @@ impl<'a> Saver<'a> {
             }
         };
 
-        // Cells that go on downwards from the rows above, by column.
         for (r, row) in table.rows.iter().enumerate() {
             if let Some(to) = anchor[r] {
                 gaps(&mut out, &mut next_gap, to);

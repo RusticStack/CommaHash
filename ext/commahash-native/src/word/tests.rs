@@ -64,6 +64,29 @@ fn a_chosen_picture_is_ready_for_the_editor() {
     assert!(media::from_bytes(b"%PDF-1.7").unwrap_err().contains("PNG"));
 }
 
+#[test]
+fn a_picture_used_again_does_not_count_as_old() {
+    let noise = image::RgbImage::from_fn(200, 200, |x, y| {
+        let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+        image::Rgb([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    noise
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("a picture");
+    let path = media::from_bytes(png.get_ref()).expect("a picture").src;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_hours(24 * 10);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(old))
+        .expect("an older file");
+
+    assert_eq!(media::from_bytes(png.get_ref()).unwrap().src, path);
+    let time = std::fs::metadata(&path).and_then(|meta| meta.modified());
+    assert!(time.expect("a time") > old + std::time::Duration::from_hours(24));
+}
+
 fn item(num: i32, level: i32, text: &str) -> String {
     format!(
         "<w:p><w:pPr><w:pStyle w:val=\"PargrafodaLista\"/><w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{num}\"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"
@@ -644,6 +667,47 @@ fn a_split_paragraph_becomes_two() {
 }
 
 #[test]
+fn a_section_ends_with_the_last_part_of_a_split_paragraph() {
+    let section = r#"<w:sectPr><w:cols w:num="2"/></w:sectPr>"#;
+    let doc = open(&format!(
+        "<w:p><w:pPr>{section}</w:pPr><w:r><w:t>End</w:t></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>"
+    ));
+    let original = content(&doc);
+    for texts in [["End", "more"], ["", "End"], ["En", "d"]] {
+        let mut json = original.clone();
+        let mut parts = texts.map(|text| {
+            let mut part = blocks(&mut json)[0].clone();
+            part["content"] = paragraph(text)["content"].clone();
+            part
+        });
+        if texts[0].is_empty() {
+            parts[0].as_object_mut().expect("a block").remove("content");
+        }
+        blocks(&mut json).splice(0..1, parts);
+        let saved = main_part(&round_trip(&doc, &json).0);
+        let last = saved.find(section).expect("the section");
+        assert_eq!(saved.matches(section).count(), 1, "{saved}");
+        assert_eq!(saved[..last].matches("<w:p>").count(), 2, "{saved}");
+        assert!(saved.find("Next").expect("the next section") > last);
+    }
+}
+
+#[test]
+fn a_new_value_stays_in_its_control() {
+    let doc = open(
+        r#"<w:p><w:r><w:t xml:space="preserve">Name: </w:t></w:r><w:sdt><w:sdtPr><w:tag w:val="name"/></w:sdtPr><w:sdtContent><w:r><w:t>Bob</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+    );
+    let mut json = content(&doc);
+    blocks(&mut json)[0]["content"] = paragraph("Name: Jane")["content"].clone();
+    let saved = main_part(&round_trip(&doc, &json).0);
+    let (_, control) = saved
+        .split_once(r#"<w:tag w:val="name"/></w:sdtPr><w:sdtContent>"#)
+        .expect("the control");
+    let (value, _) = control.split_once("</w:sdtContent>").expect("its end");
+    assert!(value.contains("Jane"), "{saved}");
+}
+
+#[test]
 fn styles_change_with_the_paragraph() {
     let doc = open(&rich_body());
     let mut json = content(&doc);
@@ -932,6 +996,64 @@ fn tables_grow_shrink_and_merge() {
 }
 
 #[test]
+fn cells_in_form_fields_are_shown_and_kept() {
+    let cell = |text: &str| {
+        format!(
+            "<w:tc><w:tcPr><w:tcW w:w=\"1500\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+        )
+    };
+    let field = |kind: &str, inner: &str| {
+        format!("<w:sdt><w:sdtPr><w:{kind}/></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>")
+    };
+    let body = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/></w:tblGrid><w:tr>{}{}</w:tr>{}</w:tbl><w:p/>",
+        cell("When"),
+        field("date", &cell("1 May")),
+        field(
+            "group",
+            &format!("<w:tr>{}{}</w:tr>", cell("What"), cell("Pens"))
+        ),
+    );
+    let doc = open(&body);
+    assert_eq!(doc.plain_text(), "When\t1 May\nWhat\tPens\n\n");
+    assert!(doc.notes().iter().any(|note| note.contains("Form fields")));
+
+    let mut json = content(&doc);
+    block_with(&mut json, "paragraph", "When")["content"][0]["text"] = "Date".into();
+    let saved = main_part(&round_trip(&doc, &json).0);
+    let wanted = body.replace("<w:t>When</w:t>", "<w:t xml:space=\"preserve\">Date</w:t>");
+    assert!(saved.contains(&wanted), "{saved}");
+
+    // A column more, before the others.
+    for row in the_table(&mut json)["content"]
+        .as_array_mut()
+        .expect("rows")
+    {
+        let cells = row["content"].as_array_mut().expect("cells");
+        cells.insert(0, self::cell("new", 100));
+    }
+    let again = WordDocument::from_bytes(save(&doc, &json)).expect("opens");
+    assert_eq!(again.plain_text(), "new\tDate\t1 May\nnew\tWhat\tPens\n\n");
+}
+
+#[test]
+fn columns_without_widths_can_be_resized() {
+    let cell = "<w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>";
+    let doc = open(&format!(
+        "<w:tbl><w:tblPr/><w:tr>{cell}{cell}</w:tr></w:tbl><w:p/>"
+    ));
+    let mut json = content(&doc);
+    let cells = &mut the_table(&mut json)["content"][0]["content"];
+    cells[0]["attrs"]["colwidth"] = json!([100]);
+    cells[1]["attrs"]["colwidth"] = json!([200]);
+    let saved = main_part(&save(&doc, &json));
+    assert!(
+        saved.contains(r#"<w:gridCol w:w="1500"/><w:gridCol w:w="3000"/>"#),
+        "{saved}"
+    );
+}
+
+#[test]
 fn rows_that_leave_columns_out_stay_so() {
     let row = |props: &str, texts: &[&str]| {
         let cells: String = texts
@@ -1176,13 +1298,109 @@ fn the_page_is_read_and_changed() {
     );
 
     new.margin_left = 800.0;
-    let mut doc = doc;
-    assert!(doc.set_page(new).is_err());
+    assert!(new.check().is_err());
+}
+
+#[test]
+fn a_header_keeps_its_pictures_and_numbers() {
+    let names = DOCUMENT_HEAD.split(['<', '>']).nth(3).expect("a tag");
+    let names = names.trim_start_matches("w:document");
+    let text = |text: &str| format!("<w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r>");
+    let field = |name: &str| {
+        format!(
+            "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> {name} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+        )
+    };
+    // One picture that the text knows as well, and one that only the header has.
+    for id in ["rId11", "rId12"] {
+        let logo = format!("<w:r>{}</w:r>", DRAWING.replace("rId11", id));
+        // What is in the header, what the user makes of its text, and the order things are in then.
+        let cases = [
+            (
+                format!("{logo}{}", text("Contoso")),
+                "Contoso Ltd",
+                vec!["<w:drawing>", "Contoso", " Ltd"],
+            ),
+            (
+                format!("{}{logo}{}", text("© 2024 "), text(" Contoso")),
+                "Contoso © 2025",
+                vec!["Contoso", "2025", "<w:drawing>"],
+            ),
+            (
+                format!(
+                    "{}{}{}{}",
+                    text("Contract 2024 Page "),
+                    field("PAGE"),
+                    text(" of "),
+                    field("NUMPAGES")
+                ),
+                "Contract 2025 Page  of",
+                vec![
+                    "Contract ",
+                    "2025",
+                    " Page ",
+                    " PAGE ",
+                    " of ",
+                    " NUMPAGES ",
+                ],
+            ),
+            (
+                format!("{}{}", text("Quarterly "), field("PAGE")),
+                "Quarterly report",
+                vec!["Quarterly ", "report ", " PAGE "],
+            ),
+            (
+                format!("{}</w:p><w:p>{logo}", text("Contoso")),
+                "Contoso Ltd",
+                vec!["Contoso", " Ltd", "<w:drawing>"],
+            ),
+        ];
+        for (inner, new, order) in cases {
+            let parts = [
+                (
+                    "word/header1.xml",
+                    format!("<w:hdr {names}><w:p>{inner}</w:p></w:hdr>").into_bytes(),
+                ),
+                (
+                    "word/_rels/header1.xml.rels",
+                    RELATIONS
+                        .replace("rId11", id)
+                        .replace("image1", if id == "rId11" { "image1" } else { "image2" })
+                        .into_bytes(),
+                ),
+                ("word/media/image2.png", pixel()),
+            ];
+            let bytes = Package::open(package("<w:p/>"))
+                .and_then(|package| {
+                    package.save(&parts.map(|(name, bytes)| (name.to_owned(), Some(bytes))))
+                })
+                .expect("a package");
+            let doc = WordDocument::from_bytes(bytes).expect("opens");
+            let mut page = doc.page();
+            page.header_text = new.to_owned();
+            let bytes = save_with(&doc, Some(page.clone()), &content(&doc));
+            assert_eq!(
+                WordDocument::from_bytes(bytes.clone())
+                    .expect("opens")
+                    .page(),
+                page
+            );
+            let saved = part(&bytes, "word/header1.xml");
+            let mut rest = saved.as_str();
+            for thing in order {
+                let found = rest.split_once(thing);
+                rest = found
+                    .unwrap_or_else(|| panic!("no {thing} in its place: {saved}"))
+                    .1;
+            }
+            assert_eq!(saved.contains(id), inner.contains(id), "{saved}");
+        }
+    }
 }
 
 #[test]
 fn a_page_gets_a_header_and_numbers() {
-    let mut doc = WordDocument::create().expect("a new document");
+    let doc = WordDocument::create().expect("a new document");
     let mut page = doc.page();
     assert_eq!(
         (page.width_pt, page.height_pt, page.margin_top),
@@ -1190,8 +1408,10 @@ fn a_page_gets_a_header_and_numbers() {
     );
     page.header_text = "Título".to_owned();
     page.page_numbers = true;
-    doc.set_page(page.clone()).expect("a page");
-    let bytes = save(&doc, &content(&doc));
+    page.width_pt = 500.0;
+    let bytes = save_with(&doc, Some(page.clone()), &content(&doc));
+    let saved = main_part(&bytes);
+    assert!(saved.find("Reference") < saved.find("<w:pgSz"), "{saved}");
     let again = WordDocument::from_bytes(bytes).expect("opens");
     assert_eq!(again.page(), page);
 }

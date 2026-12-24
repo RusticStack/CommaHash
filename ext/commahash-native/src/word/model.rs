@@ -159,11 +159,6 @@ impl Para {
             && self.page_break_before == other.page_break_before
     }
 
-    /// Whether it is an empty paragraph somebody typed or the editor added.
-    pub(super) fn is_blank(&self) -> bool {
-        self.src.is_none() && self.same(&Self::default())
-    }
-
     pub(super) fn text(&self) -> String {
         let mut out = String::new();
         for inline in &self.inlines {
@@ -324,7 +319,7 @@ fn font_size(value: &Value) -> Option<i32> {
 }
 
 /// The first of the fonts a CSS list names.
-fn font_family(text: &str) -> Option<String> {
+pub(super) fn font_family(text: &str) -> Option<String> {
     let first = text.split(',').next()?.trim().trim_matches(['"', '\'']);
     (!first.is_empty() && first.len() < 100).then(|| first.to_owned())
 }
@@ -612,14 +607,6 @@ fn blocks_from(node: &Value) -> Vec<Block> {
                     .collect(),
             ),
             "horizontalRule" => Block::Rule,
-            // A picture on its own, from an editor that keeps them as blocks.
-            "image" => Block::Para(Para {
-                inlines: vec![Inline {
-                    piece: Piece::Image(Box::new(image_from(attrs))),
-                    marks: Marks::default(),
-                }],
-                ..Para::default()
-            }),
             // An unknown wrapper: what is in it still counts.
             _ => {
                 out.extend(blocks_from(child));

@@ -85,10 +85,7 @@ pub struct NativeWordStyle {
 pub struct WordDocument {
     doc: Arc<Document>,
     pictures: Arc<Pictures>,
-    /// The page the file has.
-    file_page: NativeWordPage,
-    /// The page the user chose instead.
-    page: Option<NativeWordPage>,
+    page: NativeWordPage,
 }
 
 /// Everything needed to write the document, apart from the native object.
@@ -128,12 +125,11 @@ pub(crate) fn text_of_file(path: &str) -> Result<String, String> {
 impl WordDocument {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let doc = Document::open(bytes)?;
-        let file_page = doc.page()?;
+        let page = doc.page()?;
         Ok(Self {
             doc: Arc::new(doc),
             pictures: Arc::default(),
-            file_page,
-            page: None,
+            page,
         })
     }
 
@@ -153,9 +149,7 @@ impl WordDocument {
         Job {
             doc: Arc::clone(&self.doc),
             pictures: Arc::clone(&self.pictures),
-            page: page
-                .or_else(|| self.page.clone())
-                .unwrap_or_else(|| self.file_page.clone()),
+            page: page.unwrap_or_else(|| self.page.clone()),
         }
     }
 }
@@ -328,14 +322,7 @@ impl WordDocument {
 
     /// The page most of the document has.
     pub fn page(&self) -> NativeWordPage {
-        self.page.clone().unwrap_or_else(|| self.file_page.clone())
-    }
-
-    /// Chooses another page for the next save or export. Sections with the same page change along.
-    pub fn set_page(&mut self, page: NativeWordPage) -> Result<(), String> {
-        page.check()?;
-        self.page = Some(page);
-        Ok(())
+        self.page.clone()
     }
 
     /// How each style looks. The first entry is text without a style.
@@ -349,7 +336,7 @@ impl WordDocument {
     }
 
     /// Saves the editor's document into the file it came from or another one, replacing it at once. Returns the
-    /// size of the file. `page` overrides [`Self::page`].
+    /// size of the file. `page` replaces the page the document has; sections with the same page change along.
     pub async fn save_to_file_async(
         this: Instance<Self>,
         file_path: String,
@@ -362,7 +349,7 @@ impl WordDocument {
             .map_err(|err| format!("The document could not be saved: {err}"))?
     }
 
-    /// Writes the editor's document as a PDF. Returns the size of the file. `page` overrides [`Self::page`].
+    /// Writes the editor's document as a PDF. Returns the size of the file. `page` as for saving.
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         file_path: String,
