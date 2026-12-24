@@ -250,18 +250,18 @@ export function ExportDialog() {
             <Checkbox
               checked={a4ShowHeader()}
               onChange={setA4ShowHeader}
-              label="Include running header (document title)"
+              label="Title at the top of each page"
             />
             <Checkbox
               checked={a4ShowFooter()}
               onChange={setA4ShowFooter}
-              label="Include footer with page numbers"
+              label="Page numbers"
             />
             <If when={activeTabId() ? tabKind(activeTabId()!) !== "csv" : true}>
               <Checkbox
                 checked={a4IncludeFrontmatter()}
                 onChange={setA4IncludeFrontmatter}
-                label="Include YAML frontmatter properties table"
+                label="Properties of the note"
               />
             </If>
           </View>

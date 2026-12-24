@@ -2,6 +2,61 @@
 
 All notable changes to **CommaHash** are documented in this file.
 
+## [v1.8.0] — 2026-12-24
+
+### Automatic updates
+
+- CommaHash looks for a new version after it starts and every few hours, downloads it in the background and installs it when you close the app. **Restart to update** in the status bar installs it at once, and asks about unsaved edits first.
+- Every update is signed. One that does not carry CommaHash's signature is not installed.
+- **Check for updates…** is in the menu and the command palette. Settings turns automatic updates off.
+- v1.7.0 and older cannot update themselves: install this version once by hand.
+
+### Your files are safe
+
+- A full disk no longer empties the file that is being saved.
+- What is typed while a document is saved, closed or changed by another program is kept.
+- CSV tables keep the rows nobody edited exactly as they were.
+- Deleting a file for good asks first, and so does an export that would replace a file.
+- A checkbox in Reading view changes the line you pressed.
+
+### PDF and Word exports of notes and tables
+
+- Nothing is cut off at the end of a page or in a note's tables, and the columns of a CSV table are as wide as their text needs.
+- Letters of every script are in the PDF. A message says so when no font on the computer has a character.
+- Comments stay out. Nested lists, callouts, links, footnotes and image sizes come out as the note shows them.
+- The A4 preview has the same pages as the PDF.
+
+### Markdown
+
+- Properties take every name Obsidian accepts, and values such as `00123` stay as written.
+- Links and embeds find the file nearest the folder's root when several share a name, and links to headings and attachments open them.
+- Folders named `build`, `dist` and `target` show in the sidebar.
+
+### Word documents
+
+- Formatting changes exactly what is selected, also with a picture or table cells in it. Text from Word pastes as text.
+- Long and zoomed documents show whole. Table cells inside form fields show and are saved.
+- Numbers, Arabic letters and page breaks are right in the PDF.
+- Changing a header or footer keeps its pictures and page numbers.
+
+### Excel workbooks
+
+- Numbers and dates are read the way your system writes them: with a decimal comma, `1,5` is one and a half.
+- Pasting, moving, filling, sorting and replacing change only the cells they should, and keep formulas and colors.
+- All print areas are printed. Sheets with thousands of hidden rows open quickly.
+
+### Look and keyboard
+
+- Buttons, fields and choices are visible in dark dialogs.
+- Shortcuts no longer reach the document under a dialog, and Escape closes the dialog first.
+- The active tab stays in sight when there are many.
+
+### Smaller
+
+- Code, icons and settings that nothing used are gone.
+
+---
+
 ## [v1.7.0] — 2026-12-23
 
 ### Word documents
