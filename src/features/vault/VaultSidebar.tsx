@@ -114,10 +114,8 @@ function WorkspaceMenu() {
         />
         <If when={workspaceFolders().length > 1}>
           <Submenu label="Remove folder" icon="minus">
-            <Each of={workspaceFolders()} key={(folder) => folder}>
-              {(folder) => (
-                <MenuItem label={path.basename(folder()) || folder()} onSelect={() => removeWorkspaceFolder(folder())} />
-              )}
+            <Each of={vaultNodes()} key={(folder) => folder.path}>
+              {(folder) => <MenuItem label={folder().name} onSelect={() => removeWorkspaceFolder(folder().path)} />}
             </Each>
           </Submenu>
         </If>
@@ -383,7 +381,7 @@ export function VaultSidebar() {
               description={
                 vaultFilter().trim()
                   ? "Try clearing the filter or creating a new note."
-                  : "This folder has no Markdown or CSV files yet."
+                  : "This folder has no notes, tables or Office files yet."
               }
               action={
                 <Button

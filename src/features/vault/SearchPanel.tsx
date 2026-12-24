@@ -1,7 +1,7 @@
 import { SearchNative, type NativeSearchResult } from "commahash-native";
-import { computed, effect, List, signal, Text, View } from "nsh";
+import { computed, effect, List, signal, Text, View, type InputRef } from "nsh";
 import type { DocumentKind } from "../../lib/files";
-import { openFileAt, openFileFromDisk, vaultAllFiles, workspaceFolders } from "../../store";
+import { openFileAt, openFileFromDisk, searchRequests, vaultAllFiles, workspaceFolders } from "../../store";
 import { Button, EmptyState, Icon, IconButton, Input } from "../../ui";
 import { iconForKind } from "./fileIcon";
 
@@ -42,6 +42,12 @@ export function SearchPanel() {
   const result = signal<NativeSearchResult | null>(null);
   const error = signal<string | null>(null);
   let latest = 0;
+  let field: InputRef | undefined;
+
+  effect(() => {
+    searchRequests();
+    field?.focus();
+  });
 
   effect(() => {
     const text = query();
@@ -85,6 +91,7 @@ export function SearchPanel() {
     <View class="flex-1 min-h-0">
       <View class="flex-row items-center gap-1 px-2.5 pb-2">
         <Input
+          ref={(ref) => (field = ref)}
           variant="soft"
           value={query()}
           onChange={query.set}
@@ -92,7 +99,6 @@ export function SearchPanel() {
           placeholder="Search in all files…"
           accessibilityLabel="Search in all files"
           size="xs"
-          autoFocus
           autoCorrect={false}
           testID="workspace-search"
           class="flex-1"

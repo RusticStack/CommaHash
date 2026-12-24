@@ -19,6 +19,7 @@ import {
   closeTab,
   commandPaletteOpen,
   defaultAppsDialogOpen,
+  dialogOpen,
   exportDialogOpen,
   fileDragOver,
   handleDroppedUris,
@@ -67,11 +68,19 @@ function CommaHashShell() {
   useApplicationMenu();
   watchForUpdates();
 
-  // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it.
-  const bindShortcut = (keys: string, run: () => void) => keymap.bind(keys, run, { overFocused: true });
-  bindShortcut("mod+p", () => openCommandPalette("files"));
-  bindShortcut("mod+shift+p", () => openCommandPalette("all"));
-  bindShortcut("mod+k", () => openCommandPalette("all"));
+  // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it. A dialog
+  // has the keyboard to itself, so that they do nothing to the documents under it.
+  const bindShortcut = (keys: string, run: () => void, inPalette = false) =>
+    keymap.bind(
+      keys,
+      () => {
+        if (!dialogOpen() || (inPalette && commandPaletteOpen())) run();
+      },
+      { overFocused: true },
+    );
+  bindShortcut("mod+p", () => openCommandPalette("files"), true);
+  bindShortcut("mod+shift+p", () => openCommandPalette("all"), true);
+  bindShortcut("mod+k", () => openCommandPalette("all"), true);
   keymap.bind("mod+b", toggleSidebar); // Bold while writing in Live
   bindShortcut("mod+s", () => void saveActiveTab());
   bindShortcut("mod+n", () => setNewFileDialogOpen(true));
@@ -90,7 +99,7 @@ function CommaHashShell() {
     if (id) toggleTabViewMode(id, "a4");
   });
   bindShortcut("mod+shift+f", () => setSidebarView("search"));
-  bindShortcut("mod+shift+l", () => toggleSidePanel("outline"));
+  bindShortcut("mod+shift+l", () => toggleSidePanel(sidePanel() ?? "outline"));
   bindShortcut("mod+\\", () => (isSplit() ? closeSplit() : openBeside()));
   bindShortcut("mod+,", () => setSettingsDialogOpen(true));
   bindShortcut("mod+shift+e", () => {

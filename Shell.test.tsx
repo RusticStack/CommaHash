@@ -26,7 +26,7 @@ function start(storage: Record<string, string>, options: OpenOptions = {}): Prom
     ...DESKTOP,
     ...options,
     storage: { "commahash.autosave": "false", ...storage },
-    modules: { "commahash-native": { "SystemNative.launchFileArgs": [] } },
+    modules: { "commahash-native": { "SystemNative.launchFileArgs": [], ...options.modules?.["commahash-native"] } },
   });
 }
 
@@ -55,6 +55,129 @@ test("the last documents and folders open again, without those that are gone", a
   expect(tabsOf(app, "Alpha.md")).toBe(0);
   await app.waitFor(row(path.basename(one)), SLOW);
   await app.waitFor(row(path.basename(two)), SLOW);
+});
+
+test("the stored session stays whole while the last documents still open", async () => {
+  const dir = await makeFolder("again-slow", { "Alpha.md": "a\n", "Beta.md": "b\n" });
+  const tabs = ["Alpha.md", "Beta.md"].map((name) => ({ path: path.join(dir, name), mode: "live" }));
+  let openBeta = () => {};
+  const app = await start(
+    { "commahash.session": session([dir], tabs) },
+    {
+      modules: {
+        "commahash-native": {
+          "SystemNative.canonicalPathAsync": async (file: string) => {
+            if (file.endsWith("Beta.md")) await new Promise<void>((resolve) => (openBeta = resolve));
+            return file;
+          },
+        },
+      },
+    },
+  );
+  const stored = () =>
+    (JSON.parse(app.storage()["commahash.session"]) as { tabs: { path: string }[] }).tabs.map((tab) => tab.path);
+  await app.waitFor("label:Close Alpha.md", SLOW);
+  await app.wait(900); // A change is stored after 400 ms.
+  expect(stored()).toEqual(tabs.map((tab) => tab.path));
+  openBeta();
+  await app.waitFor("label:Close Beta.md", SLOW);
+  await app.wait(900);
+  expect(stored()).toEqual(tabs.map((tab) => tab.path));
+});
+
+test("a dialog keeps the shortcuts away from the document under it", async () => {
+  const dir = await makeFolder("under-dialog", { "Alpha.md": "a\n" });
+  const app = await start({ "commahash.vaultRoot": dir });
+  await app.waitFor("label:Close Alpha.md", SLOW);
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-dialog", SLOW);
+  await app.keyboard.press("mod+e");
+  await app.keyboard.press("mod+w");
+  await app.wait(200);
+  expect(tabsOf(app, "Alpha.md")).toBe(1);
+  expect(app.count("label:Source editor for Alpha.md")).toBe(0);
+  await app.press("Done");
+  await app.waitUntil(() => app.count("id:settings-dialog") === 0, SLOW);
+
+  // From the files to the commands and on to a tab.
+  await app.keyboard.press("mod+p");
+  await app.waitFor("id:command-palette-dialog", SLOW);
+  await app.keyboard.press("mod+shift+p");
+  await app.waitFor("Refresh files", SLOW);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:command-palette-dialog") === 0, SLOW);
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => tabsOf(app, "Alpha.md") === 0, SLOW);
+});
+
+test("the active tab comes into sight in a full tab strip", async () => {
+  const names = Array.from({ length: 14 }, (_, i) => `A document with a long name ${i + 10}.md`);
+  const dir = await makeFolder("strip", Object.fromEntries(names.map((name) => [name, "text\n"])));
+  const app = await start({
+    "commahash.session": session(
+      [dir],
+      names.map((name) => ({ path: path.join(dir, name), mode: "source" })),
+      { active: path.join(dir, names[13]) },
+    ),
+  });
+  const inSight = (name: string) => app.layout(`label:Close ${name}`)?.clipped === false;
+  await app.waitFor(`label:Source editor for ${names[13]}`, SLOW);
+  await app.waitUntil(() => inSight(names[13]), SLOW);
+  expect(inSight(names[0])).toBe(false);
+  await app.press(row(names[0]));
+  await app.waitUntil(() => inSight(names[0]), SLOW);
+  expect(inSight(names[13])).toBe(false);
+});
+
+test("a link to a heading goes to it, and the outline leaves the pages for the text", async () => {
+  const dir = await makeFolder("headings", {
+    "Note.md": "[[Plan#Next goals|the goals]]\n",
+    "Plan.md": "# Plan\n\ntext\n\n## Next goals\n\nmore\n",
+  });
+  const app = await start({
+    "commahash.session": session(
+      [dir],
+      [
+        { path: path.join(dir, "Plan.md"), mode: "source" },
+        { path: path.join(dir, "Note.md"), mode: "reading" },
+      ],
+    ),
+  });
+  await app.waitFor("text:the goals", SLOW);
+  await app.waitFor(row("Plan.md"), SLOW);
+  await app.press("text:the goals");
+  await app.waitFor("label:Source editor for Plan.md", SLOW);
+  await app.wait(200);
+  await app.type("label:Source editor for Plan.md", "#");
+  await app.keyboard.press("mod+s");
+  for (let i = 0; i < 100 && !(await fs.readFile(path.join(dir, "Plan.md"), "utf8")).includes("###"); i++) await app.wait(50);
+  expect(await fs.readFile(path.join(dir, "Plan.md"), "utf8")).toBe("# Plan\n\ntext\n\n### Next goals\n\nmore\n");
+
+  await app.press("id:mode-a4");
+  await app.waitUntil(() => app.count("label:Source editor for Plan.md") === 0, SLOW);
+  await app.keyboard.press("mod+shift+l");
+  await app.press("label:Go to Next goals");
+  await app.waitFor("label:Source editor for Plan.md", SLOW);
+});
+
+test("a link to a file that is no document shows it, and never makes a note", async () => {
+  const dir = await makeFolder("attachments", {
+    "Note.md": "[[paper.pdf]] and [[lost.pdf]]\n",
+    "paper.pdf": "not really a PDF",
+  });
+  const shown: string[] = [];
+  const app = await start(
+    { "commahash.session": session([dir], [{ path: path.join(dir, "Note.md"), mode: "reading" }]) },
+    { modules: { "commahash-native": { "SystemNative.revealFile": (file: string) => void shown.push(file) } } },
+  );
+  await app.waitFor("text:lost.pdf", SLOW);
+  await app.waitFor(row("Note.md"), SLOW);
+  await app.press("text:paper.pdf");
+  await app.waitUntil(() => shown.length > 0, SLOW);
+  expect(shown).toEqual([path.join(dir, "paper.pdf")]);
+  await app.press("text:lost.pdf");
+  await app.waitFor("The linked file does not exist", SLOW);
+  expect((await fs.readdir(dir)).sort()).toEqual(["Note.md", "paper.pdf"]);
 });
 
 test("a folder is added beside the open one, and the set is saved as a workspace", async () => {
@@ -126,6 +249,13 @@ test("search finds text in every folder and goes to it", async () => {
 
   await app.press("label:Match case");
   await app.waitFor("1 match in 1 file", SLOW);
+
+  // The shortcut goes to the field again, also from a hidden sidebar.
+  await app.press("id:toggle-sidebar-btn");
+  await app.keyboard.press("mod+shift+f");
+  await app.keyboard.press("mod+a");
+  await app.keyboard.press("backspace");
+  await app.waitUntil(() => app.count("1 match in 1 file") === 0, SLOW);
 });
 
 test("two documents show side by side, and each keeps its own view", async () => {
