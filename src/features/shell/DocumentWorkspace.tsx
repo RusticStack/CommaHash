@@ -93,7 +93,7 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
           onPress={() => void saveActiveTab()}
           class="gap-1.5"
         >
-          <StatusDot tone="dirty" />
+          <StatusDot />
         </Button>
       </If>
 
@@ -305,7 +305,6 @@ export function DocumentWorkspace() {
           <View class="flex-1 min-h-0" onLayout={({ bounds }) => areaSize.set(bounds.size)}>
             <If when={isSplit()}>
               <ResizablePanelGroup
-                axis="horizontal"
                 handleLabel="Resize the two documents"
                 class="absolute inset-0"
               >

@@ -190,6 +190,7 @@ export function SheetEditor(props: {
       <If when={isFinding()}>
         <FindBar
           ref={(input) => (findInput = input)}
+          showing={showing}
           query={query()}
           onQueryChange={(text) => {
             query.set(text);

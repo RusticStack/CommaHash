@@ -216,7 +216,6 @@ export function CommandPalette() {
       accessibilityLabel={
         commandPaletteMode() === "files" ? "Quick open file" : "Command palette"
       }
-      width="md"
       testID="command-palette-dialog"
     >
       <Command

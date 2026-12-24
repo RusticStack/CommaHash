@@ -1,5 +1,5 @@
 import { CsvNative } from "commahash-native";
-import { cleanup, Clipboard, computed, keymap, signal, Text, View, type InputRef } from "nsh";
+import { cleanup, Clipboard, computed, effect, keymap, signal, Text, View, type InputRef } from "nsh";
 import type {
   DataTableColumn,
   DataTableRange,
@@ -60,7 +60,6 @@ const INITIAL_WINDOW_END = 96;
 export function CsvTableView(props: { tabId: string }) {
   let tableRef: DataTableRef | undefined;
   let filterRef: InputRef | undefined;
-  let cellRef: InputRef | undefined;
 
   const filterQuery = signal("");
   const sortState = signal<DataTableSort | null>(null);
@@ -226,17 +225,39 @@ export function CsvTableView(props: { tabId: string }) {
     draft.set(text === cell.value ? null : { row: cell.sourceRow, col: cell.sourceCol, text });
   };
 
+  /** Where the table shows a row of the file, looking at `near` first, or null while the filter hides it. */
+  const shownRowOf = (sourceRow: number, near: number): number | null => {
+    const shown = matchedRowCount();
+    if (sheet().sourceRowIndex(near) === sourceRow) return near;
+    for (let row = 0; row < shown; row++) if (sheet().sourceRowIndex(row) === sourceRow) return row;
+    return null;
+  };
+
   const applyDraft = () => {
     const typed = draft();
     if (!typed) return;
+    const cell = activeCell();
     draft.set(null);
     updateCsvTabCell(props.tabId, typed.row, typed.col, typed.text);
+    // What was typed can move the rows of a sorted or filtered table: the cell stays selected.
+    const row = cell && shownRowOf(cell.sourceRow, cell.displayRow);
+    if (cell && row !== cell.displayRow) {
+      const at = row === null ? null : { row, column: orderedColIndices().indexOf(cell.sourceCol) };
+      selection.set(at);
+      if (editing()) editing.set(at);
+    }
     if (/^=\S/.test(typed.text)) {
       showToast("A CSV file keeps a formula as text", {
         description: "Choose Open as Excel workbook in the table options to calculate it.",
         timeout: 6000,
       });
     }
+  };
+
+  /** Ends the editing of a cell and keeps what was typed. */
+  const settleCell = () => {
+    editing.set(null);
+    applyDraft();
   };
 
   // Saving, closing and leaving the table take what was typed along.
@@ -247,18 +268,13 @@ export function CsvTableView(props: { tabId: string }) {
   });
 
   const select = (next: DataTableSelection | null) => {
-    editing.set(null);
     const row = next?.row;
     const sourceRow = draft() && typeof row === "number" ? sheet().sourceRowIndex(row) : -1;
-    applyDraft();
-    if (next && sourceRow >= 0) {
-      // What was typed can move the rows of a sorted or filtered table: the cell the user chose stays chosen.
-      const shown = matchedRowCount();
-      let at = row ?? 0;
-      if (sheet().sourceRowIndex(at) !== sourceRow) {
-        at = 0;
-        while (at < shown && sheet().sourceRowIndex(at) !== sourceRow) at++;
-        selection.set(at < shown ? { row: at, column: next.column } : null);
+    settleCell();
+    if (next && typeof row === "number" && sourceRow >= 0) {
+      const at = shownRowOf(sourceRow, row);
+      if (at !== row) {
+        selection.set(at === null ? null : { row: at, column: next.column });
         return;
       }
     }
@@ -288,8 +304,13 @@ export function CsvTableView(props: { tabId: string }) {
     };
   };
 
+  const isSelected = (row: number, column: number) => {
+    const area = selectedArea();
+    return area !== null && row >= area.top && row <= area.bottom && column >= area.left && column <= area.right;
+  };
+
   const copySelection = async () => {
-    applyDraft();
+    settleCell();
     const area = selectedArea();
     if (!area || area.bottom < area.top) return false;
     // The table itself holds the rows near the view only.
@@ -300,6 +321,7 @@ export function CsvTableView(props: { tabId: string }) {
 
   const clearSelection = () => {
     draft.set(null);
+    editing.set(null);
     const area = selectedArea();
     if (!area) return;
     const columns = orderedColIndices().slice(area.left, area.right + 1);
@@ -318,7 +340,7 @@ export function CsvTableView(props: { tabId: string }) {
 
   /** Pastes as spreadsheets do: from the selection's first cell on, or one value into every selected cell. */
   const pasteIntoSelection = async () => {
-    applyDraft();
+    settleCell();
     const area = selectedArea();
     if (!area) {
       showToast("Select a cell to paste into", { tone: "info", timeout: 2200 });
@@ -362,8 +384,7 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const commitCell = () => {
-    editing.set(null);
-    applyDraft();
+    settleCell();
     tableRef?.focus();
   };
 
@@ -372,7 +393,9 @@ export function CsvTableView(props: { tabId: string }) {
     const from = editing();
     commitCell();
     if (!from) return;
-    const row = Math.max(0, Math.min(matchedRowCount() - 1, from.row + rows));
+    // Tab stays in the row that was typed in, wherever a sorted table shows it now.
+    const row = rows === 0 ? activeCell()?.displayRow : Math.max(0, Math.min(matchedRowCount() - 1, from.row + rows));
+    if (row === undefined) return;
     const column = Math.max(0, Math.min(orderedColIndices().length - 1, from.column + columns));
     selection.set({ row, column });
     tableRef?.scrollToRow(row);
@@ -386,8 +409,14 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const replay = (step: (tabId: string) => boolean) => {
-    applyDraft();
+    settleCell();
+    const columns = columnsMeta().length;
     step(props.tabId);
+    if (columnsMeta().length === columns) return;
+    // A column came back or went: the widths, the order and the sort are for the places before it.
+    columnWidths.set({});
+    columnOrder.set(null);
+    sortState.set(null);
   };
 
   const showing = () =>
@@ -420,6 +449,7 @@ export function CsvTableView(props: { tabId: string }) {
     for (let left = 2000; row >= 0 && left > 0; row--, left--) {
       const column = columnsMeta().findIndex((_, col) => sheet().cellValue(row, col).toLowerCase().includes(text));
       if (column < 0) continue;
+      settleCell();
       filterQuery.set("");
       sortState.set(null);
       visibleWindow.set({ start: Math.max(0, row - WINDOW_OVERSCAN), end: row + WINDOW_OVERSCAN * 2 });
@@ -430,7 +460,7 @@ export function CsvTableView(props: { tabId: string }) {
   });
 
   const addRow = () => {
-    applyDraft();
+    settleCell();
     appendCsvTabRow(props.tabId);
     if (sortState() || filterQuery().trim()) {
       showToast("Added an empty row at the end of the file", { tone: "info", timeout: 1800 });
@@ -442,8 +472,8 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const deleteSelectedRow = (sourceRowIndex?: number) => {
-    applyDraft();
     const targetRow = sourceRowIndex ?? activeCell()?.sourceRow;
+    settleCell();
     if (targetRow === undefined || targetRow < 0) return;
     deleteCsvTabRow(props.tabId, targetRow);
     selection.set(null);
@@ -467,7 +497,7 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const askColumnName = (at: number, isNew: boolean) => {
-    applyDraft();
+    settleCell();
     animateLayoutChange();
     naming.set({ at, isNew, text: isNew ? "" : (columnsMeta()[at]?.title ?? "") });
   };
@@ -477,6 +507,7 @@ export function CsvTableView(props: { tabId: string }) {
     const title = column?.text.trim();
     if (!column || !title) return;
     naming.set(null);
+    settleCell();
     if (!column.isNew) {
       renameCsvTabColumn(props.tabId, column.at, title);
       return;
@@ -488,7 +519,7 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   const deleteColumn = (at: number) => {
-    applyDraft();
+    settleCell();
     if (columnsMeta().length <= 1) {
       showToast("A table needs at least one column", { tone: "info", timeout: 2200 });
       return;
@@ -523,6 +554,18 @@ export function CsvTableView(props: { tabId: string }) {
     columnWidths.set(updated);
   };
 
+  const filterRows = (query: string) => {
+    settleCell();
+    filterQuery.set(query);
+    visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
+  };
+
+  const sortRows = (sort: DataTableSort | null) => {
+    settleCell();
+    sortState.set(sort);
+    visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
+  };
+
   const toggleDensity = () => {
     density.set(density() === "comfortable" ? "compact" : "comfortable");
   };
@@ -536,10 +579,7 @@ export function CsvTableView(props: { tabId: string }) {
             ref={(r) => (filterRef = r)}
             variant="soft"
             value={filterQuery()}
-            onChange={(q) => {
-              filterQuery.set(q);
-              visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
-            }}
+            onChange={filterRows}
             leadingIcon="filter"
             placeholder="Filter rows…"
             accessibilityLabel="Filter CSV rows"
@@ -566,7 +606,7 @@ export function CsvTableView(props: { tabId: string }) {
               size="xs"
               label="Clear sort"
               icon="x"
-              onPress={() => sortState.set(null)}
+              onPress={() => sortRows(null)}
             />
           </If>
 
@@ -698,7 +738,6 @@ export function CsvTableView(props: { tabId: string }) {
           <View class="mx-4 mb-2 flex-row items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-1.5">
             <Badge label={`R${cell().sourceRow + 1} · ${cell().columnTitle}`} tone="primary" mono />
             <Input
-              ref={(r) => (cellRef = r)}
               variant="soft"
               value={draftText()}
               onChange={typeInCell}
@@ -729,6 +768,7 @@ export function CsvTableView(props: { tabId: string }) {
               accessibilityLabel="Clear selection"
               onPress={() => {
                 draft.set(null);
+                editing.set(null);
                 selection.set(null);
               }}
             />
@@ -755,7 +795,6 @@ export function CsvTableView(props: { tabId: string }) {
             sort={sortState()}
             selection={selection()}
             density={density()}
-            stripe={false}
             accessibilityLabel={`CSV table ${tabTitle(props.tabId)}`}
             special={
               editing() && {
@@ -766,14 +805,12 @@ export function CsvTableView(props: { tabId: string }) {
                     onChange={typeInCell}
                     onCommit={commitAndMove}
                     onCancel={cancelEdit}
+                    onLeave={() => editing() && settleCell()}
                   />
                 ),
               }
             }
-            onSortChange={(s) => {
-              sortState.set(s);
-              visibleWindow.set({ start: 0, end: INITIAL_WINDOW_END });
-            }}
+            onSortChange={sortRows}
             onSelectionChange={select}
             onDoublePress={(target) => {
               if (target.row != null) editSelectedCell();
@@ -790,6 +827,8 @@ export function CsvTableView(props: { tabId: string }) {
               const colDef = colIdx != null ? tableColumns()[colIdx] : undefined;
               const rawSrc = rowIdx != null && rowIdx < matchedRowCount() ? sheet().sourceRowIndex(rowIdx) : -1;
               const sourceRow = rawSrc >= 0 ? rawSrc : undefined;
+              // The commands are for the cell under the pointer, or for all that are selected when it is one of them.
+              if (rowIdx != null && colIdx != null && !isSelected(rowIdx, colIdx)) select({ row: rowIdx, column: colIdx });
               void DesktopMenu.popup(
                 [
                   { label: "Cut", disabled: !selection(), onSelect: () => void cutSelection() },
@@ -799,11 +838,11 @@ export function CsvTableView(props: { tabId: string }) {
                   { type: "separator" },
                   colDef && {
                     label: `Sort “${colDef.title}” Ascending`,
-                    onSelect: () => sortState.set({ key: colDef.key, direction: "ascending" }),
+                    onSelect: () => sortRows({ key: colDef.key, direction: "ascending" }),
                   },
                   colDef && {
                     label: `Sort “${colDef.title}” Descending`,
-                    onSelect: () => sortState.set({ key: colDef.key, direction: "descending" }),
+                    onSelect: () => sortRows({ key: colDef.key, direction: "descending" }),
                   },
                   colDef && {
                     label: `Auto-Fit “${colDef.title}”`,
@@ -850,7 +889,7 @@ export function CsvTableView(props: { tabId: string }) {
                 }
                 action={
                   filterQuery().trim() ? (
-                    <Button variant="secondary" size="xs" label="Clear filter" onPress={() => filterQuery.set("")} />
+                    <Button variant="secondary" size="xs" label="Clear filter" onPress={() => filterRows("")} />
                   ) : (
                     <Button variant="primary" size="xs" label="Add first row" icon="plus" onPress={addRow} />
                   )
@@ -870,20 +909,27 @@ function CellInput(props: {
   onChange: (text: string) => void;
   onCommit: (rows: number, columns: number) => void;
   onCancel: () => void;
+  /** The focus went elsewhere. */
+  onLeave: () => void;
 }) {
   const own = { when: "always", forFocus: true, overFocused: true } as const;
-  keymap.bind(
-    {
-      enter: () => props.onCommit(1, 0),
-      "shift+enter": () => props.onCommit(-1, 0),
-      tab: () => props.onCommit(0, 1),
-      "shift+tab": () => props.onCommit(0, -1),
-      up: () => props.onCommit(-1, 0),
-      down: () => props.onCommit(1, 0),
-      escape: () => props.onCancel(),
-    },
-    own,
-  );
+  const focused = signal(true);
+  // These keys come before those of every other view: they are the cell's only while it has the focus.
+  effect(() => {
+    if (!focused()) return;
+    return keymap.bind(
+      {
+        enter: () => props.onCommit(1, 0),
+        "shift+enter": () => props.onCommit(-1, 0),
+        tab: () => props.onCommit(0, 1),
+        "shift+tab": () => props.onCommit(0, -1),
+        up: () => props.onCommit(-1, 0),
+        down: () => props.onCommit(1, 0),
+        escape: () => props.onCancel(),
+      },
+      own,
+    );
+  });
   return (
     <Input
       variant="cell"
@@ -893,6 +939,11 @@ function CellInput(props: {
       accessibilityLabel="Cell"
       autoFocus
       autoCorrect={false}
+      onFocus={() => focused.set(true)}
+      onBlur={() => {
+        focused.set(false);
+        props.onLeave();
+      }}
       testID="csv-cell-input"
     />
   );

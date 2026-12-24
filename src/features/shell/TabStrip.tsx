@@ -128,7 +128,7 @@ export function TitleBarTabs() {
                       {title()}
                     </Text>
                     <If when={dirty()}>
-                      <StatusDot tone="dirty" />
+                      <StatusDot />
                     </If>
                     <IconButton
                       icon="x"

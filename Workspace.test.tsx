@@ -183,6 +183,56 @@ test("a cell chosen while another is being typed stays chosen when the sorted ro
   await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nzulu,first\nbravo,\ncharlie,third\n");
 });
 
+test("commands use the row a cell was typed in when that moves it in a sorted table", async () => {
+  const dir = await makeVault("moved", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\ncharlie,third\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:bravo", SLOW);
+  await app.rightClick("text:alpha");
+  await app.chooseMenuItem("Sort “Name” Ascending");
+  await app.press("text:alpha");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+
+  // Tab goes to the next cell of the row, wherever the row is now.
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.clear("id:csv-cell-input");
+  await app.type("id:csv-cell-input", "bravo2");
+  await app.keyboard.press("tab");
+  await app.waitFor("R1 · Note", SLOW);
+
+  await app.wait(700); // Or the presses are a double press, which edits the cell.
+  await app.press("text:bravo2");
+  await app.clear("id:csv-cell-editor");
+  await app.type("id:csv-cell-editor", "zulu");
+  await app.press("label:Delete selected row");
+  await saves(app, file, "Name,Note\nbravo,second\ncharlie,third\n");
+});
+
+test("what is typed in a cell stays when the rows are filtered", async () => {
+  const dir = await makeVault("filtered", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\n" });
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:first", SLOW);
+  await app.press("text:first");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+  await app.type("id:csv-cell-editor", "1");
+  await app.type("id:csv-filter-input", "bravo");
+  await app.waitFor("R2 · Note", SLOW);
+  await app.type("id:csv-cell-editor", "2");
+  await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nalpha,first1\nbravo,second2\n");
+});
+
+test("the right-click menu of a table is for the cell under the pointer", async () => {
+  const dir = await makeVault("menu", { "Sheet.csv": "A,B,C\n1,2,3\n4,5,6\n" });
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:5", SLOW);
+  await app.press("text:3");
+  await app.waitFor("R1 · C", SLOW);
+  await app.rightClick("text:5");
+  await app.chooseMenuItem("Clear cells");
+  await saves(app, path.join(dir, "Sheet.csv"), "A,B,C\n1,2,3\n4,,6\n");
+});
+
 test("a pasted block fills cells and adds the rows it needs, as one undo step", async () => {
   const dir = await makeVault("paste", { "Sheet.csv": "A,B,C\n1,2,3\n4,5,6\n" });
   const file = path.join(dir, "Sheet.csv");
@@ -404,6 +454,26 @@ test("undo in Live mode takes property changes back in turn with the text's", as
   await app.press("label:Redo");
   await app.press("label:Redo");
   await saves(app, file, note.replace("state: draft\n", "").replace("Start", "xStart"));
+});
+
+test("a property is added to a note without any, and more tags join those there are", async () => {
+  const dir = await makeVault("add-property", { "Note.md": "Start\n" });
+  const file = path.join(dir, "Note.md");
+  const app = await openVault(dir, ["Note.md"]);
+  await app.waitFor("label:Rich editor for Note.md", SLOW);
+  const add = async (tag: string) => {
+    await app.waitFor("label:Property key", SLOW);
+    await app.type("label:Property key", "tags");
+    await app.type("label:Property value", `${tag}\n`);
+    await app.waitUntil(() => app.count("label:Property key") === 0, SLOW);
+  };
+  await app.press("id:live-insert-menu");
+  await app.press("Property…");
+  await add("one");
+  await app.press("label:Expand properties");
+  await app.press("Add property");
+  await add("two");
+  await saves(app, file, "---\ntags:\n  - one\n  - two\n---\n\nStart\n");
 });
 
 test("blank lines in a CSV file stay when the table is saved", async () => {

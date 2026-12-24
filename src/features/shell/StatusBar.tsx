@@ -50,7 +50,7 @@ export function StatusBar() {
 
   return (
     <View class="h-7 flex-row items-center justify-between bg-sidebar px-3.5">
-      <Text class="truncate text-xs tabular-nums text-muted-foreground/85">
+      <Text class="truncate text-xs tabular-nums text-muted-foreground">
         {summary()}
       </Text>
 
@@ -79,7 +79,7 @@ export function StatusBar() {
           {(lbl) => (
             <View class="flex-row items-center gap-1.5">
               <If when={dirty()}>
-                <StatusDot tone="dirty" />
+                <StatusDot />
               </If>
               <Button
                 variant="ghost"
@@ -90,7 +90,7 @@ export function StatusBar() {
                 }}
                 class="px-1.5"
               >
-                <Text class={`text-xs ${dirty() ? "font-medium text-foreground" : "text-muted-foreground/80"}`}>
+                <Text class={`text-xs ${dirty() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
                   {lbl()}
                 </Text>
               </Button>
@@ -105,7 +105,7 @@ export function StatusBar() {
           onPress={() => setAutosaveEnabled(!autosaveEnabled())}
           class="px-1.5"
         >
-          <Text class="text-xs text-muted-foreground/75">
+          <Text class="text-xs text-muted-foreground">
             {autosaveEnabled() ? "Autosave" : "Autosave off"}
           </Text>
         </Button>
@@ -117,7 +117,7 @@ export function StatusBar() {
           onPress={() => openCommandPalette("all")}
           class="px-1.5"
         >
-          <Text class="font-mono text-xs text-muted-foreground/70">
+          <Text class="font-mono text-xs text-muted-foreground">
             {keymap.label("mod+shift+p")}
           </Text>
         </Button>

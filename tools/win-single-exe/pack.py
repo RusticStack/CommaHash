@@ -95,13 +95,7 @@ def parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:
     return (parts[0], parts[1], parts[2], parts[3])
 
 
-def build_resource_obj(
-    icon_path: str | None,
-    version_str: str,
-    tmp_dir: str,
-    markdown_icon_path: str | None = None,
-    csv_icon_path: str | None = None,
-) -> str | None:
+def build_resource_obj(icon_path: str, version_str: str, tmp_dir: str) -> str | None:
     rc_exe = find_rc_exe()
     if not rc_exe:
         print("warn: rc.exe not found; skipping embedded icon/VERSIONINFO resource")
@@ -109,18 +103,10 @@ def build_resource_obj(
 
     v0, v1, v2, v3 = parse_version_tuple(version_str)
     lines = []
-    if icon_path and os.path.isfile(icon_path):
+    if os.path.isfile(icon_path):
         ico_copy = os.path.join(tmp_dir, "app.ico")
         shutil.copyfile(icon_path, ico_copy)
         lines.append('1 ICON "app.ico"')
-    if markdown_icon_path and os.path.isfile(markdown_icon_path):
-        md_copy = os.path.join(tmp_dir, "icon-markdown.ico")
-        shutil.copyfile(markdown_icon_path, md_copy)
-        lines.append('2 ICON "icon-markdown.ico"')
-    if csv_icon_path and os.path.isfile(csv_icon_path):
-        csv_copy = os.path.join(tmp_dir, "icon-csv.ico")
-        shutil.copyfile(csv_icon_path, csv_copy)
-        lines.append('3 ICON "icon-csv.ico"')
 
     lines.extend(
         [
@@ -135,7 +121,7 @@ def build_resource_obj(
             '    BLOCK "040904B0"',
             "    BEGIN",
             '      VALUE "CompanyName", "RusticStack"',
-            '      VALUE "FileDescription", "CommaHash - Markdown, Obsidian & CSV Studio"',
+            '      VALUE "FileDescription", "CommaHash - Markdown, Word & Excel files"',
             f'      VALUE "FileVersion", "{v0}.{v1}.{v2}.{v3}"',
             '      VALUE "InternalName", "CommaHash"',
             '      VALUE "OriginalFilename", "CommaHash.exe"',
@@ -165,8 +151,6 @@ def main() -> int:
     parser.add_argument("--app-dir", required=True, help="Path to NSH packaged CommaHash directory")
     parser.add_argument("--out", required=True, help="Destination path for standalone .exe")
     parser.add_argument("--icon", default=None, help="Optional path to .ico file")
-    parser.add_argument("--markdown-icon", default=None, help="Optional path to Markdown .ico file")
-    parser.add_argument("--csv-icon", default=None, help="Optional path to CSV .ico file")
     parser.add_argument("--version", default="1.0.0", help="App version string")
     parser.add_argument("--no-compress", action="store_true", help="Store payload uncompressed")
     args = parser.parse_args()
@@ -174,10 +158,7 @@ def main() -> int:
     app_dir = os.path.abspath(args.app_dir)
     out_path = os.path.abspath(args.out)
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     icon_path = args.icon or os.path.join(app_dir, "nsh", "icon.ico")
-    markdown_icon_path = args.markdown_icon or os.path.join(repo_root, "assets", "icon-markdown.ico")
-    csv_icon_path = args.csv_icon or os.path.join(repo_root, "assets", "icon-csv.ico")
     launcher_rs = os.path.join(script_dir, "launcher.rs")
 
     if not os.path.isdir(app_dir):
@@ -207,13 +188,7 @@ def main() -> int:
     )
 
     with tempfile.TemporaryDirectory(prefix="commahash-win-exe-") as tmp_dir:
-        res_file = build_resource_obj(
-            icon_path,
-            args.version,
-            tmp_dir,
-            markdown_icon_path=markdown_icon_path,
-            csv_icon_path=csv_icon_path,
-        )
+        res_file = build_resource_obj(icon_path, args.version, tmp_dir)
         stub_exe = os.path.join(tmp_dir, "stub.exe")
 
         cmd = [

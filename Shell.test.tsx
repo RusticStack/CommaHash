@@ -164,6 +164,53 @@ test("two documents show side by side, and each keeps its own view", async () =>
   await app.waitFor("label:Rich editor for Beta.md", SLOW);
 });
 
+test("the keys go to the document the user works in, not to the one beside it", async () => {
+  const dir = await makeFolder("keys", { "Alpha.md": "word and word\n", "Beta.md": "a word\n", "Sheet.csv": "A,B\np,q\n" });
+  const app = await start({
+    "commahash.session": session(
+      [dir],
+      ["Alpha.md", "Beta.md", "Sheet.csv"].map((name) => ({ path: path.join(dir, name), mode: name === "Alpha.md" ? "source" : "live" })),
+      { active: path.join(dir, "Alpha.md"), beside: path.join(dir, "Beta.md") },
+    ),
+  });
+  await app.waitFor("label:Source editor for Alpha.md", SLOW);
+  await app.waitFor("label:Close Beta.md", SLOW);
+  await app.waitFor("label:Rich editor for Beta.md", SLOW);
+
+  // Find is open in both.
+  await app.type("label:Source editor for Alpha.md", "");
+  await app.keyboard.press("mod+f");
+  await app.waitFor("label:Find text", SLOW);
+  await app.type("label:Find text", "word");
+  await app.waitFor("2 matches", SLOW);
+  await app.type("label:Rich editor for Beta.md", "");
+  await app.keyboard.press("mod+f");
+  await app.waitUntil(() => app.count("label:Find text") === 2, SLOW);
+  await app.type("label:Source editor for Alpha.md", "");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("label:Find text") === 1, SLOW);
+  expect(app.count("2 matches")).toBe(0);
+
+  // Return belongs to the note, also while a cell of the table is being edited.
+  await app.press("label:Hide Beta.md");
+  await app.press("label:Close Beta.md");
+  await app.press(row("Sheet.csv"));
+  await app.waitFor("text:q", SLOW);
+  await app.press("id:toggle-split-btn");
+  await app.waitFor("label:Source editor for Alpha.md", SLOW);
+  await app.press("text:q");
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.type("id:csv-cell-input", "1");
+  await app.type("label:Source editor for Alpha.md", "");
+  await app.keyboard.press("enter");
+  await app.keyboard.press("mod+s");
+  for (let i = 0; i < 100 && (await fs.readFile(path.join(dir, "Alpha.md"), "utf8")) === "word and word\n"; i++) await app.wait(50);
+  expect((await fs.readFile(path.join(dir, "Alpha.md"), "utf8")).replace("\n", "")).toBe("word and word\n");
+  await app.waitFor("text:q1", SLOW);
+  expect(app.count("id:csv-cell-input")).toBe(0);
+});
+
 test("the side panel lists the headings and the notes that link here", async () => {
   const dir = await makeFolder("panel", {
     "Plan.md": "# Plan\n\ntext\n\n## Goals\n\nmore\n",
