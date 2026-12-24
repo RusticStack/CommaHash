@@ -475,3 +475,50 @@ test("columns are inserted, renamed and deleted where the user asks", async () =
   await app.keyboard.press("mod+z");
   await saves(app, file, "A,New,B\np,,q\nr,,s\n");
 });
+
+test("an export asks before it replaces a file", async () => {
+  const dir = await makeVault("export", { "Note.md": "# Note\n", "Note.pdf": "mine" });
+  const file = path.join(dir, "Note.pdf");
+  const app = await openVault(dir, ["Note.md"]);
+  let answer = "Cancel";
+  const asked: string[] = [];
+  app.onDialog((dialog) => {
+    asked.push(dialog.title ?? "");
+    return answer;
+  });
+  await app.press("id:doc-export-btn");
+  await app.waitFor("id:export-dialog", SLOW);
+  await app.press("id:confirm-export-btn");
+  await app.wait(300);
+  expect(asked).toEqual(["Replace “Note.pdf”?"]);
+  expect(await fs.readFile(file, "utf8")).toBe("mine");
+
+  answer = "Replace";
+  await app.press("id:confirm-export-btn");
+  await app.waitFor("id:reveal-export-btn", SLOW);
+  expect(new TextDecoder().decode((await fs.readFile(file)).subarray(0, 8))).toBe("%PDF-1.4");
+});
+
+test("a checkbox pressed in Reading view is ticked in its own line", async () => {
+  const note = "> - [ ] quoted\n\n- [ ]\n\n%%\n- [ ] hidden\n%%\n\n~~~\n- [ ] code\n~~~\n\n1) [ ] numbered\n";
+  const dir = await makeVault("tasks", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:numbered", SLOW);
+  expect(app.count("role:checkbox")).toBe(2);
+  await app.press("role:checkbox >> nth=1");
+  await saves(app, path.join(dir, "Note.md"), note.replace("1) [ ]", "1) [x]"));
+});
+
+test("a note embedded in another shows its text, not its properties and marks", async () => {
+  const dir = await makeVault("embed", {
+    "Note.md": "Before\n\n![[Other]]\n",
+    "Other.md": "---\nsecret: yes\n---\n> [!tip] Callout title\n> Inside [[Third]] ![[Note]]\n",
+  });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:Callout title", SLOW);
+  await app.waitFor("text:Third");
+  expect(app.count("text:secret")).toBe(0);
+  expect(app.count("label:Open note")).toBeLessThanOrEqual(1);
+});
