@@ -78,7 +78,7 @@ export function isCompactPane(tabId: string): boolean {
  * Subscribes only to per-tab dirty/kind/viewMode signals (zero keystroke churn).
  */
 export function DocumentModeControls(props: { tabId: string; hideExport?: boolean }) {
-  const modes = viewModesOf(tabKind(props.tabId));
+  const modes = () => viewModesOf(tabKind(props.tabId));
   const mode = () => tabViewMode(props.tabId);
 
   return (
@@ -97,12 +97,12 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
         </Button>
       </If>
 
-      <If when={modes.length > 1}>
+      <If when={modes().length > 1}>
         <If
           when={isCompactPane(props.tabId)}
           else={
             <SegmentedTabs accessibilityLabel="Document view mode">
-              <Each of={modes}>
+              <Each of={modes()}>
                 {(item) => (
                   <SegmentedTab
                     label={MODE_LABEL[item()]}
@@ -118,7 +118,7 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
           <Select
             size="xs"
             accessibilityLabel="Document view mode"
-            items={modes.map((item) => ({ value: item, label: MODE_LABEL[item] }))}
+            items={modes().map((item) => ({ value: item, label: MODE_LABEL[item] }))}
             value={mode()}
             onChange={(next) => next && setTabViewMode(props.tabId, next as DocumentViewMode)}
           />

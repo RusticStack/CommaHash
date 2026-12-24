@@ -233,6 +233,23 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(Array.isArray(SystemNative.launchFileArgs())).toBe(true);
 });
 
+test("of files with one name, links and embeds find the one nearest the folder's root", async () => {
+  const fs = await import("fs/promises");
+  const dir = path.resolve(".nsh", "test-vaults", `index-${Date.now()}`);
+  const files = ["Archive/Plan.md", "Plan.md", "Beach/Old/Trip.md", "Zoo/Trip.md", "logo.png", "work/logo.png"];
+  for (const file of files) {
+    await fs.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+    await fs.writeFile(path.join(dir, file), "x");
+  }
+  const { noteIndex, assetIndex } = await scanVaultDirectory(dir);
+  expect(noteIndex.get("plan")).toBe(path.join(dir, "Plan.md"));
+  expect(noteIndex.get("plan.md")).toBe(path.join(dir, "Plan.md"));
+  expect(noteIndex.get("archive/plan.md")).toBe(path.join(dir, "Archive", "Plan.md"));
+  expect(noteIndex.get("trip")).toBe(path.join(dir, "Zoo", "Trip.md"));
+  expect(assetIndex.get("logo.png")).toBe(path.join(dir, "logo.png"));
+  expect(assetIndex.get("work/logo.png")).toBe(path.join(dir, "work", "logo.png"));
+});
+
 test("v1.5.0 MarkdownDoc arena, direct-to-disk Rust save/export, and iconDataUri cache work cleanly", async () => {
   const fs = await import("fs/promises");
   const sampleVault = path.resolve("sample-vault");

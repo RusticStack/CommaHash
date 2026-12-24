@@ -475,28 +475,6 @@ pub fn cmp_natural_ci(a: &str, b: &str) -> Ordering {
     (ab.len() - ia).cmp(&(bb.len() - ib))
 }
 
-/// Escapes and appends a single CSV cell to `out` according to RFC 4180.
-#[inline]
-pub fn push_escaped_csv_cell(out: &mut String, cell: &str, delim: u8) {
-    let needs_quote = cell
-        .as_bytes()
-        .iter()
-        .any(|&b| b == delim || b == b'"' || b == b'\n' || b == b'\r');
-    if !needs_quote {
-        out.push_str(cell);
-        return;
-    }
-    out.push('"');
-    for ch in cell.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('"');
-}
-
 #[inline]
 fn write_escaped_csv_cell_io<W: std::io::Write>(
     w: &mut W,

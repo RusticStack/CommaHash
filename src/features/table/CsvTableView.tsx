@@ -261,7 +261,7 @@ export function CsvTableView(props: { tabId: string }) {
   };
 
   // Saving, closing and leaving the table take what was typed along.
-  registerTabFlush(props.tabId, applyDraft);
+  registerTabFlush(props.tabId, applyDraft, () => draft() !== null);
   cleanup(() => {
     if (tabIds().includes(props.tabId)) applyDraft();
     registerTabFlush(props.tabId, null);

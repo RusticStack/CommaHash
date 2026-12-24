@@ -35,6 +35,7 @@ interface InputProps {
   leadingIcon?: IconName;
   /** Whether the value is currently invalid. */
   invalid?: boolean;
+  multiline?: boolean;
   /** Focus immediately when mounted (e.g. search bar). */
   autoFocus?: boolean;
   /** Whether the system checks and corrects the spelling (default true). */
@@ -65,7 +66,13 @@ export function Input(props: InputProps) {
               : props.variant === "cell"
                 ? "border-transparent bg-page"
                 : "border-input/80 bg-card/65 focus-within:bg-background"
-      } ${props.variant === "cell" ? "flex-1 px-[13px]" : INPUT_SIZE[size()]} ${props.class ?? ""}`}
+      } ${
+        props.multiline
+          ? "min-h-20 items-start py-2 px-3 rounded-(--radius)"
+          : props.variant === "cell"
+            ? "flex-1 px-[13px]"
+            : INPUT_SIZE[size()]
+      } ${props.class ?? ""}`}
     >
       <If when={props.leadingIcon}>
         {(name) => <Icon name={name()} size="sm" tone="muted-foreground" />}
@@ -81,6 +88,7 @@ export function Input(props: InputProps) {
         accessibilityLabel={props.accessibilityLabel}
         accessibilityState={{ invalid: !!props.invalid }}
         accessibilityDescribedBy={props.accessibilityDescribedBy ?? null}
+        multiline={props.multiline}
         autoFocus={props.autoFocus}
         autoCorrect={props.autoCorrect}
         testID={props.testID}
@@ -190,6 +198,7 @@ interface FieldProps {
   placeholder?: string;
   /** Unified control size scale. */
   size?: ControlSize;
+  multiline?: boolean;
   /** Monospace font for paths/identifiers. */
   mono?: boolean;
   /** Optional test ID. */
@@ -214,6 +223,7 @@ export function Field(props: FieldProps) {
         accessibilityDescribedBy={message() ? descRef() ?? null : null}
         size={props.size ?? "md"}
         invalid={!!props.error}
+        multiline={props.multiline}
         mono={props.mono}
         testID={props.testID}
       />

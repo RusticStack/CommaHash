@@ -37,7 +37,7 @@ export function SheetEditor(props: {
   let focusCells = () => {};
 
   // What is being typed counts when the document is saved or left.
-  registerTabFlush(tabId, () => void open.commit());
+  registerTabFlush(tabId, () => void open.commit(), () => untracked(open.draft) !== null);
   cleanup(() => registerTabFlush(tabId, null));
 
   effect(() => {

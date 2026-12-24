@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { effect, Scroll, Text, View, type ViewRef } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { isAvailable as desktopAvailable, Menu as DesktopMenu } from "nsh/desktop";
 import { revealActionLabel } from "../../lib/vaultFs";
@@ -53,8 +53,14 @@ export function TitleBarTabs() {
                 const dirty = () => tabDirty(id());
                 const title = () => tabTitle(id());
                 const kind = () => tabKind(id());
+                let tab: ViewRef | undefined;
+                // The strip has no scroll bar: the tab chosen from the files or with a key comes into sight by itself.
+                effect(() => {
+                  if (isSelected()) tab?.reveal({ vertical: "nearest", horizontal: "nearest" });
+                });
                 return (
                   <Tab
+                    ref={(ref) => (tab = ref)}
                     selected={isSelected()}
                     onPress={() => selectTab(id())}
                     onContextMenu={(e) => {

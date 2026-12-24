@@ -59,10 +59,9 @@ Key MVP milestones are ==already wired end-to-end== across the native Win32/Dire
 ## Unified Code Rendering
 
 ```ts
-import { parseCsv, serializeCsv } from "./src/lib/csv";
-
-const sheet = parseCsv("Region,ARR\nNorth America,2340000\nEurope,1610000");
-console.log(sheet.columns.map((c) => `${c.title}:${c.isNumeric ? "num" : "text"}`));
+const arr = { "North America": 2_340_000, Europe: 1_610_000 };
+const total = Object.values(arr).reduce((sum, value) => sum + value, 0);
+console.log(`Total ARR: ${total.toLocaleString("en-US")}`);
 ```
 
 > [!note] Print & Export Fidelity

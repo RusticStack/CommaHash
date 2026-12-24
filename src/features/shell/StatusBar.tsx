@@ -4,14 +4,15 @@ import { isOfficeKind } from "../../lib/office";
 import {
   activeTabId,
   autosaveEnabled,
+  isSaving,
   openCommandPalette,
   saveActiveTab,
-  saveStatus,
   setAutosaveEnabled,
   tabCsvSheet,
   tabDirty,
   tabDocStats,
   tabKind,
+  tabPath,
 } from "../../store";
 import { Button, StatusDot } from "../../ui";
 import { openDownloadPage, restartToUpdate, updateState } from "../../updates";
@@ -36,15 +37,16 @@ export function StatusBar() {
     return `${label} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;
   });
 
-  const dirty = () => {
+  /** The document has edits, or no file yet. */
+  const unsaved = () => {
     const id = activeTabId();
-    return id ? tabDirty(id) : false;
+    return id ? tabDirty(id) || tabPath(id) === null : false;
   };
 
   const stateLabel = () => {
     if (!activeTabId()) return null;
-    if (saveStatus() === "saving") return "Saving…";
-    if (dirty()) return "Unsaved";
+    if (isSaving()) return "Saving…";
+    if (unsaved()) return "Unsaved";
     return "Saved";
   };
 
@@ -78,7 +80,7 @@ export function StatusBar() {
         <If when={stateLabel()}>
           {(lbl) => (
             <View class="flex-row items-center gap-1.5">
-              <If when={dirty()}>
+              <If when={unsaved()}>
                 <StatusDot />
               </If>
               <Button
@@ -86,11 +88,11 @@ export function StatusBar() {
                 size="xs"
                 accessibilityLabel={lbl()}
                 onPress={() => {
-                  if (dirty()) void saveActiveTab();
+                  if (unsaved()) void saveActiveTab();
                 }}
                 class="px-1.5"
               >
-                <Text class={`text-xs ${dirty() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                <Text class={`text-xs ${unsaved() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
                   {lbl()}
                 </Text>
               </Button>

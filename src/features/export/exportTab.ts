@@ -23,10 +23,10 @@ import { exportPdfToFile } from "./pdfExporter";
 
 /** Writes a tab's document in another format, as it is now. Gives the size of the file in bytes. */
 export async function exportTab(id: string, format: "pdf" | "docx", outPath: string): Promise<number> {
+  flushTabEditorOnly(id);
   const office = tabOffice(id);
   if (office) return office.exportPdf(outPath);
   const kind = tabKind(id);
-  if (kind !== "csv") flushTabEditorOnly(id);
   const options = {
     title: tabTitle(id),
     kind,
