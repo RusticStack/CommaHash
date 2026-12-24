@@ -644,6 +644,47 @@ fn a_split_paragraph_becomes_two() {
 }
 
 #[test]
+fn a_section_ends_with_the_last_part_of_a_split_paragraph() {
+    let section = r#"<w:sectPr><w:cols w:num="2"/></w:sectPr>"#;
+    let doc = open(&format!(
+        "<w:p><w:pPr>{section}</w:pPr><w:r><w:t>End</w:t></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>"
+    ));
+    let original = content(&doc);
+    for texts in [["End", "more"], ["", "End"], ["En", "d"]] {
+        let mut json = original.clone();
+        let mut parts = texts.map(|text| {
+            let mut part = blocks(&mut json)[0].clone();
+            part["content"] = paragraph(text)["content"].clone();
+            part
+        });
+        if texts[0].is_empty() {
+            parts[0].as_object_mut().expect("a block").remove("content");
+        }
+        blocks(&mut json).splice(0..1, parts);
+        let saved = main_part(&round_trip(&doc, &json).0);
+        let last = saved.find(section).expect("the section");
+        assert_eq!(saved.matches(section).count(), 1, "{saved}");
+        assert_eq!(saved[..last].matches("<w:p>").count(), 2, "{saved}");
+        assert!(saved.find("Next").expect("the next section") > last);
+    }
+}
+
+#[test]
+fn a_new_value_stays_in_its_control() {
+    let doc = open(
+        r#"<w:p><w:r><w:t xml:space="preserve">Name: </w:t></w:r><w:sdt><w:sdtPr><w:tag w:val="name"/></w:sdtPr><w:sdtContent><w:r><w:t>Bob</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+    );
+    let mut json = content(&doc);
+    blocks(&mut json)[0]["content"] = paragraph("Name: Jane")["content"].clone();
+    let saved = main_part(&round_trip(&doc, &json).0);
+    let (_, control) = saved
+        .split_once(r#"<w:tag w:val="name"/></w:sdtPr><w:sdtContent>"#)
+        .expect("the control");
+    let (value, _) = control.split_once("</w:sdtContent>").expect("its end");
+    assert!(value.contains("Jane"), "{saved}");
+}
+
+#[test]
 fn styles_change_with_the_paragraph() {
     let doc = open(&rich_body());
     let mut json = content(&doc);

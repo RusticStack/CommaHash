@@ -159,11 +159,6 @@ impl Para {
             && self.page_break_before == other.page_break_before
     }
 
-    /// Whether it is an empty paragraph somebody typed or the editor added.
-    pub(super) fn is_blank(&self) -> bool {
-        self.src.is_none() && self.same(&Self::default())
-    }
-
     pub(super) fn text(&self) -> String {
         let mut out = String::new();
         for inline in &self.inlines {

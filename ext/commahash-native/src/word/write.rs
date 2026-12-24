@@ -1036,7 +1036,8 @@ impl<'a> Saver<'a> {
                     .flatten()
                     .find_map(|item| item.run);
                 let run = same.or(nearest);
-                let near = [before, after, deleted]
+                // What takes the place of something goes into the same link or control.
+                let near = [deleted, before, after]
                     .into_iter()
                     .flatten()
                     .find(|item| link_of(&chain(item.cont)) == marks.link.as_deref())
@@ -1324,13 +1325,14 @@ impl<'a> Saver<'a> {
         chosen
     }
 
-    /// Writes the paragraph's own settings.
+    /// Writes the paragraph's own settings. `ends_section` as for [`Self::para`].
     fn para_props(
         &mut self,
         para: &Para,
         style: Option<&str>,
         place: Option<Place>,
         known: Option<(&SourcePara, Option<&str>, bool)>,
+        ends_section: bool,
         scope: &Scope,
     ) -> Result<String, String> {
         let raw = known.and_then(|(_, raw, _)| raw);
@@ -1340,8 +1342,10 @@ impl<'a> Saver<'a> {
         let before = known.map_or(&none, |(known, ..)| &known.para);
         let own = known.map_or(&no_props, |(known, ..)| &known.own);
         if known.is_some_and(|(_, _, claimed)| !claimed) {
-            props.remove("sectPr");
             props.remove("pPrChange");
+        }
+        if !ends_section {
+            props.remove("sectPr");
         }
         let bidi = known.is_some_and(|(known, ..)| known.bidi);
         let default = self.doc.defs.styles.default_para.clone();
@@ -1501,12 +1505,14 @@ impl<'a> Saver<'a> {
         Ok(props.xml())
     }
 
-    /// Writes a paragraph. `at` is the block it comes from and whether it stands for it.
+    /// Writes a paragraph. `at` is the block it comes from and whether it stands for it, `ends_section` whether
+    /// the section that ends with that block ends here.
     fn para(
         &mut self,
         para: &Para,
         place: Option<Place>,
         at: Option<(usize, bool)>,
+        ends_section: bool,
         cell: Option<&Arc<CellStyle>>,
     ) -> Result<String, String> {
         let doc = self.doc;
@@ -1518,7 +1524,7 @@ impl<'a> Saver<'a> {
                 style = self.style("ListParagraph");
             }
             let part = Part::default();
-            let props = self.para_props(para, style.as_deref(), place, None, &part.scope)?;
+            let props = self.para_props(para, style.as_deref(), place, None, false, &part.scope)?;
             if para.inlines.is_empty() {
                 return Ok(if props.is_empty() {
                     "<w:p/>".to_owned()
@@ -1549,6 +1555,7 @@ impl<'a> Saver<'a> {
             style.as_deref(),
             place,
             Some((own, raw_props, claimed)),
+            ends_section,
             &own.scope,
         )?;
         let default = doc.defs.styles.default_para.as_deref();
@@ -1910,17 +1917,11 @@ impl<'a> Saver<'a> {
             at_of.push(found.filter(|(at, _)| !matches!(doc.sources[*at].what, What::Filler)));
         }
 
-        // The editor puts an empty paragraph at the end when something else is last.
-        if let [.., before, last] = leaves.as_slice()
-            && matches!(last.leaf, Leaf::Para(para) if para.is_blank())
-            && last.place.is_none()
-            && !matches!(before.leaf, Leaf::Table(_))
-            && !matches!(before.leaf, Leaf::Para(para) if para.level.is_none() && before.place.is_none())
-            && let Some((at, _)) = at_of[at_of.len() - 2]
-            && known.sources.last() == Some(&at)
-        {
-            leaves.pop();
-            at_of.pop();
+        // A section ends with a paragraph; when that was split, with the last part of it.
+        let mut ends_section = Vec::with_capacity(at_of.len());
+        for parts in at_of.chunk_by(|a, b| a.map(|(at, _)| at) == b.map(|(at, _)| at)) {
+            let is_kept = parts.iter().flatten().any(|(_, claimed)| *claimed);
+            ends_section.extend((1..=parts.len()).map(|nth| is_kept && nth == parts.len()));
         }
 
         let place_of = |at: usize| known.sources.binary_search(&at).ok();
@@ -1992,13 +1993,18 @@ impl<'a> Saver<'a> {
                         Leaf::Made(para) => para,
                         _ => continue,
                     };
-                    let unchanged = copy.filter(|at| self.is_unchanged(*at, para, place));
+                    let ends_section = ends_section[leaf_at];
+                    let unchanged = copy.filter(|at| {
+                        self.is_unchanged(*at, para, place)
+                            && (ends_section
+                                || doc.para(*at).is_some_and(|own| own.section.is_none()))
+                    });
                     match unchanged {
                         Some(at) => {
                             self.pass(at);
                             out.push_str(&xml[doc.sources[at].range.clone()]);
                         }
-                        None => out.push_str(&self.para(para, place, found, cell)?),
+                        None => out.push_str(&self.para(para, place, found, ends_section, cell)?),
                     }
                 }
                 Leaf::Table(table) => out.push_str(&self.table(table, found)?),
