@@ -4,7 +4,7 @@ import type { MenuItem as DesktopMenuItem } from "nsh/desktop";
 import { showToast } from "../../ui";
 import type { Cell, OpenSheet } from "./openSheet";
 import { copyCells, pasteCells } from "./sheetClipboard";
-import { COL_COUNT, columnName, rangeName, ROW_COUNT, type CellRange } from "./sheetGeometry";
+import { columnName, isWholeColumns, isWholeRows, rangeName, ROW_COUNT, type CellRange } from "./sheetGeometry";
 
 export const NUMBER_FORMATS = [
   { value: "general", label: "General", code: "general" },
@@ -133,16 +133,26 @@ export function autoSum(open: OpenSheet, name = "SUM"): void {
     const isNumber = (row: number, col: number) => row >= 0 && col >= 0 && cells.look(row, col)?.numeric === true;
     if (!isOneCell(open, range) && range.rowEnd > range.rowStart) {
       const { rowStart, rowEnd, colStart, colEnd } = tableRange(open);
-      const isBelowFree = Array.from({ length: colEnd - colStart + 1 }, (_, i) => cells.text(rowEnd, colStart + i)).every((text) => text === "");
-      // An empty last row of the selection is where the sums belong.
-      const last = isBelowFree ? rowEnd - 1 : rowEnd;
-      const inputs: NativeCellInput[] = [];
-      for (let col = colStart; col <= colEnd; col++) {
-        inputs.push({ row: last + 1, col, input: `=${name}(${rangeName({ rowStart, rowEnd: last, colStart: col, colEnd: col })})` });
+      const isFree = (row: number) => {
+        for (let col = colStart; col <= colEnd; col++) if (cells.text(row, col) !== "") return false;
+        return true;
+      };
+      // An empty last row of the selection is where the sums belong, and otherwise the first empty one below it.
+      const last = isFree(rowEnd) ? rowEnd - 1 : rowEnd;
+      if (last >= rowStart) {
+        let row = last + 1;
+        while (row < ROW_COUNT && !isFree(row)) row++;
+        const inputs: NativeCellInput[] = [];
+        for (let col = colStart; col <= colEnd; col++) {
+          inputs.push({ row, col, input: `=${name}(${rangeName({ rowStart, rowEnd: last, colStart: col, colEnd: col })})` });
+        }
+        const isDone = open.change((book, sheet) => {
+          book.setCells(sheet, inputs);
+          return true;
+        });
+        if (isDone) open.selectRange({ rowStart: row, rowEnd: row, colStart, colEnd });
+        return;
       }
-      open.change((book, sheet) => book.setCells(sheet, inputs));
-      open.selectRange({ rowStart: last + 1, rowEnd: last + 1, colStart, colEnd });
-      return;
     }
     const { row, col } = active;
     let from: CellRange | null = null;
@@ -162,18 +172,14 @@ export function autoSum(open: OpenSheet, name = "SUM"): void {
   });
 }
 
-export async function mergeCells(open: OpenSheet): Promise<void> {
+export function mergeCells(open: OpenSheet): void {
   const { range } = untracked(() => open.selection());
   const isMerged = untracked(open.merged).some((one) => rangeName(one) === rangeName(range));
   if (isMerged) {
     open.act((book, sheet) => book.unmerge(sheet, range));
     return;
   }
-  const dropped = open.act((book, sheet) => {
-    const count = book.merge(sheet, range);
-    book.setStyle(sheet, range, "alignment.horizontal", "center");
-    return count;
-  });
+  const dropped = open.act((book, sheet) => book.merge(sheet, range));
   if (dropped) {
     showToast(`Merging kept only the first cell`, {
       description: `${dropped} other ${dropped === 1 ? "cell was" : "cells were"} emptied. Undo brings ${dropped === 1 ? "it" : "them"} back.`,
@@ -181,9 +187,6 @@ export async function mergeCells(open: OpenSheet): Promise<void> {
     });
   }
 }
-
-export const isWholeColumns = ({ rowStart, rowEnd }: CellRange): boolean => rowStart === 0 && rowEnd >= ROW_COUNT - 1;
-export const isWholeRows = ({ colStart, colEnd }: CellRange): boolean => colStart === 0 && colEnd >= COL_COUNT - 1;
 
 const counted = (count: number, one: string, many: string) => (count === 1 ? one : `${count} ${many}`);
 
@@ -270,6 +273,6 @@ function showHidden(
   show: (first: number, last: number) => void,
 ): void {
   for (const { first, last, size } of spans) {
-    if (size === 0 && last >= from - 1 && first <= to + 1) show(Math.max(first, 0), last);
+    if (size === 0 && last >= from - 1 && first <= to + 1) show(first, last);
   }
 }

@@ -1260,6 +1260,23 @@ impl Workbook {
         self.edit_and_fit(sheet, area, |e, index| e.enter(index, &list))
     }
 
+    /// Enters text typed for the cell `row`, `col` in every cell of a range as one step. A formula
+    /// reads in each as if it was copied there.
+    pub fn set_range(
+        &mut self,
+        sheet: u32,
+        range: NativeCellRange,
+        row: u32,
+        col: u32,
+        input: String,
+    ) -> Result<(), String> {
+        let rect = range.rect()?;
+        let from = (row_of(row)?, col_of(col)?);
+        self.edit_and_fit(sheet, rect, |e, index| {
+            e.enter_all(index, rect, from, &input)
+        })
+    }
+
     /// Empties cells and keeps their looks.
     pub fn clear_range(&mut self, sheet: u32, range: NativeCellRange) -> Result<(), String> {
         let rect = range.rect()?;
@@ -1441,10 +1458,16 @@ impl Workbook {
         Ok(ranges.collect())
     }
 
-    /// Joins cells into one that holds the first content. Returns how many others were dropped.
+    /// Joins cells into one that holds the first content in its middle. Returns how many others were
+    /// dropped.
     pub fn merge(&mut self, sheet: u32, range: NativeCellRange) -> Result<u32, String> {
         let rect = range.rect()?;
-        self.edit(sheet, rect, |e, index| e.merge(index, rect))
+        let center = StyleChange::parse("alignment.horizontal", "center").map_err(sentence)?;
+        self.edit(sheet, rect, |e, index| {
+            let dropped = e.merge(index, rect)?;
+            e.set_style(index, rect, &center)?;
+            Ok(dropped)
+        })
     }
 
     /// Splits the merged blocks a range touches.
@@ -1462,13 +1485,12 @@ impl Workbook {
     /// `font.b`, `font.i`, `font.u`, `font.strike`, `alignment.wrapText`: `true` or `false`;
     /// `font.name`: a name; `font.size`: points;
     /// `font.color`, `fill.color`: `#RRGGBB`, or an empty text for none;
-    /// `alignment.horizontal`: `general`, `left`, `center`, `right`, `justify` or `fill`;
+    /// `alignment.horizontal`: `general`, `left`, `center` or `right`;
     /// `alignment.vertical`: `top`, `center` or `bottom`;
     /// `numFmt`: `general`, `number`, `integer`, `currency`, `eur`, `gbp`, `percent`, `date`,
     /// `isoDate`, `time`, `dateTime`, `scientific`, `text`, or a format like `0.000`;
-    /// `border.all`, `border.outer`, `border.inner`, `border.top`, `border.right`, `border.bottom`,
-    /// `border.left`: `none`, or `thin`, `medium`, `thick`, `double`, `dotted` or `dashed` with a
-    /// color, as in `thin #1F4E79`.
+    /// `border.all`, `border.outer`, `border.top`, `border.right`, `border.bottom`, `border.left`:
+    /// `none`, or `thin` or `medium` with a color, as in `thin #1F4E79`.
     pub fn set_style(
         &mut self,
         sheet: u32,

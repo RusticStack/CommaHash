@@ -4,7 +4,10 @@ import type { OfficeDocument } from "../../lib/office";
 import { showToast } from "../../ui";
 import { CellBlocks } from "./drawSheet";
 import { cellReference, closeBrackets, isFormula, takesReference } from "./formulaText";
-import { COL_COUNT, growOverMerged, rangeOf, ROW_COUNT, SheetAxis, type CellRange } from "./sheetGeometry";
+import { COL_COUNT, growOverMerged, rangeOf, ROW_COUNT, scrollAtZoom, SheetAxis, type CellRange } from "./sheetGeometry";
+
+export const ZOOM_MIN = 0.5;
+export const ZOOM_MAX = 2;
 
 export interface Cell {
   row: number;
@@ -12,14 +15,14 @@ export interface Cell {
 }
 
 /** The selected cells: `active` is the one that takes what is typed, `head` the corner that Shift moves. */
-export interface SheetSelection {
+interface SheetSelection {
   active: Cell;
   head: Cell;
   range: CellRange;
 }
 
 /** A cell that is being edited. */
-export interface CellDraft {
+interface CellDraft {
   sheet: number;
   row: number;
   col: number;
@@ -32,7 +35,7 @@ export interface CellDraft {
   pointed: PointedReference | null;
 }
 
-export interface PointedReference {
+interface PointedReference {
   /** Where it is in the text. */
   start: number;
   end: number;
@@ -67,6 +70,8 @@ export class OpenSheet implements OfficeDocument {
   readonly zoom = signal(1);
   /** The cells that were copied or cut, while pasting them would take their formulas along. */
   readonly copied = signal<(NativeSheetRange & { text: string }) | null>(null);
+  /** The chart that is selected: Delete is for it then, not for the cells. */
+  readonly chart = signal<number | null>(null);
   readonly #places = signal<ReadonlyMap<number, SheetPlace>>(new Map());
   readonly #listeners: (() => void)[] = [];
 
@@ -76,6 +81,7 @@ export class OpenSheet implements OfficeDocument {
   readonly merged: Accessor<CellRange[]>;
   /** What the cells of the sheet show. */
   readonly cells: Accessor<CellBlocks>;
+  readonly selection: Accessor<SheetSelection>;
   /** Everything about the active cell. */
   readonly activeCell: Accessor<NativeCell>;
 
@@ -104,6 +110,7 @@ export class OpenSheet implements OfficeDocument {
       const sheet = this.sheetId();
       return new CellBlocks((row, rows, col, cols) => book.window(sheet, row, rows, col, cols));
     });
+    this.selection = computed(() => this.#place().selection);
     this.activeCell = computed(() => {
       void this.version();
       const { row, col } = this.selection().active;
@@ -140,8 +147,8 @@ export class OpenSheet implements OfficeDocument {
 
   /* ── Where the user is ── */
 
-  #place(): SheetPlace {
-    return this.#places().get(this.sheetId()) ?? START;
+  #place(sheet = this.sheetId()): SheetPlace {
+    return this.#places().get(sheet) ?? START;
   }
   #setPlace(change: Partial<SheetPlace>): void {
     untracked(() => {
@@ -151,9 +158,6 @@ export class OpenSheet implements OfficeDocument {
     });
   }
 
-  selection(): SheetSelection {
-    return this.#place().selection;
-  }
   scroll(): { x: number; y: number } {
     return this.#place().scroll;
   }
@@ -161,6 +165,26 @@ export class OpenSheet implements OfficeDocument {
     const now = untracked(() => this.scroll());
     const next = { x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)) };
     if (next.x !== now.x || next.y !== now.y) this.#setPlace({ scroll: next });
+  }
+
+  /** Shows the cells a step larger or smaller. The first ones in the view stay there, on every sheet. */
+  zoomBy(direction: 1 | -1): void {
+    untracked(() => {
+      const from = this.zoom();
+      const to = Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, from + direction * 0.1)) * 10) / 10;
+      const places = new Map(this.#places());
+      for (const { id, frozenRows, frozenCols } of this.sheets()) {
+        const place = places.get(id);
+        if (!place) continue;
+        const x = scrollAtZoom(this.book.columnWidths(id), frozenCols, place.scroll.x, from, to);
+        const y = scrollAtZoom(this.book.rowHeights(id), frozenRows, place.scroll.y, from, to);
+        places.set(id, { ...place, scroll: { x, y } });
+      }
+      batch(() => {
+        this.zoom.set(to);
+        this.#places.set(places);
+      });
+    });
   }
 
   /** The merged cells a cell is part of, or the cell itself. */
@@ -259,15 +283,15 @@ export class OpenSheet implements OfficeDocument {
   }
 
   showSheet(id: number): void {
-    if (id === untracked(this.sheetId) || !untracked(this.sheets).some((one) => one.id === id)) return;
-    this.sheetId.set(id);
+    if (untracked(this.sheets).some((one) => one.id === id && !one.hidden)) this.sheetId.set(id);
   }
 
   goTo(place: NativeSheetRange | null): void {
     if (!place) return;
     batch(() => {
       this.showSheet(place.sheet);
-      this.selectRange(place.range);
+      // A hidden sheet is not shown.
+      if (untracked(this.sheetId) === place.sheet) this.selectRange(place.range);
     });
   }
 
@@ -315,6 +339,7 @@ export class OpenSheet implements OfficeDocument {
     untracked(() => {
       const { row, col } = this.selection().active;
       const typed = text ?? this.activeCell().input;
+      this.chart.set(null);
       this.caret.set(typed.length);
       this.draft.set({ sheet: this.sheetId(), row, col, text: typed, place, isNew: text !== undefined, pointed: null });
     });
@@ -368,21 +393,15 @@ export class OpenSheet implements OfficeDocument {
     });
   }
 
-  /** Puts what was typed into the cell. False when the workbook does not take it: the user goes on typing. */
+  /** Puts what was typed into the cell, or `everywhere` into all that are selected. False when the workbook does not take it: the user goes on typing. */
   commit(everywhere = false): boolean {
     const draft = untracked(this.draft);
     if (!draft) return true;
     const { sheet, row, col } = draft;
     const text = closeBrackets(draft.text);
-    const { range } = untracked(() => this.selection());
     const isDone = this.change((book) => {
-      if (everywhere) {
-        const cells = [];
-        for (let r = range.rowStart; r <= range.rowEnd; r++) {
-          for (let c = range.colStart; c <= range.colEnd; c++) cells.push({ row: r, col: c, input: text });
-        }
-        book.setCells(sheet, cells);
-      } else if (draft.isNew || text !== book.cell(sheet, row, col).input) book.setCell(sheet, row, col, text);
+      if (everywhere) book.setRange(sheet, untracked(() => this.#place(sheet)).selection.range, row, col, text);
+      else if (draft.isNew || text !== book.cell(sheet, row, col).input) book.setCell(sheet, row, col, text);
       return true;
     });
     if (isDone) this.#leave(draft);

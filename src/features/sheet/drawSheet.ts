@@ -56,7 +56,7 @@ export class CellBlocks {
 }
 
 /** The font of a cell for `cx.font`. */
-export function fontOf(
+function fontOf(
   look: Pick<NativeCellLook, "bold" | "italic" | "fontSize" | "fontName"> | undefined,
   usual: { name: string; size: number },
   zoom: number,
@@ -67,7 +67,7 @@ export function fontOf(
 }
 
 /** Breaks a text into the lines that fit a width: at spaces, and inside a word only when it is wider than the cell. */
-export function wrapLines(text: string, width: number, measure: (text: string) => number): string[] {
+function wrapLines(text: string, width: number, measure: (text: string) => number): string[] {
   const lines: string[] = [];
   for (const paragraph of text.split("\n")) {
     let line = "";
@@ -90,7 +90,7 @@ export function wrapLines(text: string, width: number, measure: (text: string) =
 }
 
 /** A number as it fits the width of its cell: with fewer decimals when it has many, or as a row of #. */
-export function fitNumber(text: string, width: number, measure: (text: string) => number): string {
+function fitNumber(text: string, width: number, measure: (text: string) => number): string {
   if (measure(text) <= width) return text;
   const decimals = /^-?\d+[.,](\d{3,})$/.exec(text)?.[1].length ?? 0;
   for (let count = decimals - 1; count >= 0; count--) {
@@ -102,7 +102,7 @@ export function fitNumber(text: string, width: number, measure: (text: string) =
   return "#".repeat(Math.max(1, Math.floor(width / Math.max(1, measure("#")))));
 }
 
-export interface SheetColors {
+interface SheetColors {
   page: string;
   text: string;
   line: string;
@@ -111,7 +111,7 @@ export interface SheetColors {
   comment: string;
 }
 
-export interface PaintedSheet {
+interface PaintedSheet {
   cells: CellBlocks;
   merged: CellRange[];
   showGrid: boolean;
@@ -153,6 +153,8 @@ export class SheetPainter {
 
 class PanePainter {
   readonly #merged: CellRange[];
+  readonly #rows: number[];
+  readonly #cols: number[];
 
   constructor(
     private readonly cx: CanvasRenderingContext2D,
@@ -162,6 +164,8 @@ class PanePainter {
     private readonly measure: (font: string, text: string) => number,
   ) {
     const { rows, cols } = pane;
+    this.#rows = view.rows.shown(rows);
+    this.#cols = view.columns.shown(cols);
     this.#merged = sheet.merged.filter(
       (one) => one.rowStart <= rows.last && one.rowEnd >= rows.first && one.colStart <= cols.last && one.colEnd >= cols.first,
     );
@@ -192,28 +196,19 @@ class PanePainter {
     };
   }
 
-  #isMerged(row: number, col: number): boolean {
-    return this.#merged.some((one) => row >= one.rowStart && row <= one.rowEnd && col >= one.colStart && col <= one.colEnd);
+  #blockAt(row: number, col: number): CellRange | undefined {
+    return this.#merged.find((one) => row >= one.rowStart && row <= one.rowEnd && col >= one.colStart && col <= one.colEnd);
   }
 
   #eachCell(run: (row: number, col: number) => void): void {
-    const { rows, cols } = this.pane;
-    for (let row = rows.first; row <= rows.last; row++) {
-      if (this.view.rows.sizeOf(row) === 0) continue;
-      for (let col = cols.first; col <= cols.last; col++) if (this.view.columns.sizeOf(col) > 0) run(row, col);
-    }
+    for (const row of this.#rows) for (const col of this.#cols) run(row, col);
   }
 
   #drawGrid(): void {
     const { cx, pane, view } = this;
-    const { rows, cols } = pane;
     cx.fillStyle = this.sheet.colors.line;
-    for (let col = cols.first; col <= cols.last; col++) {
-      if (view.columns.sizeOf(col) > 0) cx.fillRect(pane.dx + view.columns.endOf(col) - 1, pane.y, 1, pane.height);
-    }
-    for (let row = rows.first; row <= rows.last; row++) {
-      if (view.rows.sizeOf(row) > 0) cx.fillRect(pane.x, pane.dy + view.rows.endOf(row) - 1, pane.width, 1);
-    }
+    for (const col of this.#cols) cx.fillRect(pane.dx + view.columns.endOf(col) - 1, pane.y, 1, pane.height);
+    for (const row of this.#rows) cx.fillRect(pane.x, pane.dy + view.rows.endOf(row) - 1, pane.width, 1);
   }
 
   #drawBackgrounds(): void {
@@ -225,7 +220,7 @@ class PanePainter {
     };
     this.#eachCell((row, col) => {
       const background = sheet.cells.look(row, col)?.background;
-      if (background && !this.#isMerged(row, col)) fill(this.#box(row, col), background);
+      if (background && !this.#blockAt(row, col)) fill(this.#box(row, col), background);
     });
     for (const { rowStart, colStart, rowEnd, colEnd } of this.#merged) {
       const box = this.#box(rowStart, colStart, rowEnd, colEnd);
@@ -242,16 +237,13 @@ class PanePainter {
 
   #drawTexts(): void {
     const { cells } = this.sheet;
-    const { rows, cols } = this.pane;
-    for (let row = rows.first; row <= rows.last; row++) {
-      if (this.view.rows.sizeOf(row) === 0) continue;
+    const { first } = this.pane.cols;
+    const before = this.view.columns.shown({ first: Math.max(0, first - OVERFLOW_COLS), last: first - 1 }).reverse();
+    for (const row of this.#rows) {
       // The nearest text on the left may reach into the view.
-      for (let col = cols.first - 1; col >= Math.max(0, cols.first - OVERFLOW_COLS); col--) {
-        if (cells.text(row, col) === "") continue;
-        this.#drawCell(row, col);
-        break;
-      }
-      for (let col = cols.first; col <= cols.last; col++) this.#drawCell(row, col);
+      const near = before.find((col) => cells.text(row, col) !== "");
+      if (near !== undefined) this.#drawCell(row, near);
+      for (const col of this.#cols) this.#drawCell(row, col);
     }
     for (const { rowStart, colStart, rowEnd, colEnd } of this.#merged) {
       const box = this.#box(rowStart, colStart, rowEnd, colEnd);
@@ -261,12 +253,15 @@ class PanePainter {
 
   #drawCell(row: number, col: number): void {
     const text = this.sheet.cells.text(row, col);
-    if (text === "" || this.view.columns.sizeOf(col) === 0 || this.#isMerged(row, col)) return;
+    if (text === "" || this.#blockAt(row, col)) return;
+    const { columns } = this.view;
     this.#drawText(text, this.sheet.cells.look(row, col), this.#box(row, col), (direction, needed) => {
       let room = 0;
-      for (let next = col + direction; room < needed && next >= 0 && next < COL_COUNT; next += direction) {
-        if (this.sheet.cells.text(row, next) !== "" || this.#isMerged(row, next)) break;
-        room += this.view.columns.sizeOf(next);
+      for (let at = col; room < needed; ) {
+        const next = columns.step(at, direction, COL_COUNT);
+        if (next === at || this.sheet.cells.text(row, next) !== "" || this.#blockAt(row, next)) break;
+        room += columns.sizeOf(next);
+        at = next;
       }
       return room;
     });
@@ -355,10 +350,12 @@ class PanePainter {
       const right = box.x + box.width - 0.5;
       const bottom = box.y + box.height - 0.5;
       if (look.borders) {
-        this.#drawLine(look.borders.top, box.x - 1, box.y - 0.5, right + 0.5, box.y - 0.5);
-        this.#drawLine(look.borders.left, box.x - 0.5, box.y - 1, box.x - 0.5, bottom + 0.5);
-        this.#drawLine(look.borders.bottom, box.x - 1, bottom, right + 0.5, bottom);
-        this.#drawLine(look.borders.right, right, box.y - 1, right, bottom + 0.5);
+        // Merged cells have lines around them, and none inside.
+        const { rowStart, rowEnd, colStart, colEnd } = this.#blockAt(row, col) ?? { rowStart: row, rowEnd: row, colStart: col, colEnd: col };
+        if (row === rowStart) this.#drawLine(look.borders.top, box.x - 1, box.y - 0.5, right + 0.5, box.y - 0.5);
+        if (col === colStart) this.#drawLine(look.borders.left, box.x - 0.5, box.y - 1, box.x - 0.5, bottom + 0.5);
+        if (row === rowEnd) this.#drawLine(look.borders.bottom, box.x - 1, bottom, right + 0.5, bottom);
+        if (col === colEnd) this.#drawLine(look.borders.right, right, box.y - 1, right, bottom + 0.5);
       }
       if (look.comment) {
         const size = Math.round(6 * sheet.zoom);

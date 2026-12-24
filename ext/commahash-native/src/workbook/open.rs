@@ -12,8 +12,8 @@ use ironcalc_base::expressions::parser::{Node, Parser, new_parser_english};
 use ironcalc_base::expressions::token::Error;
 use ironcalc_base::expressions::types::CellReferenceRC;
 use ironcalc_base::types::{
-    ArrayKind, Cell, Col, Color, FormulaValue, Link, MergedCell, Row, SheetData, SheetState,
-    SpillValue, Styles, Workbook, Worksheet,
+    ArrayKind, BorderStyle, Cell, Col, Color, FormulaValue, Link, MergedCell, Row, SheetData,
+    SheetState, SpillValue, Styles, Workbook, Worksheet,
 };
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_predefined_entity, unescape};
@@ -211,6 +211,7 @@ pub(super) fn open(bytes: &[u8]) -> Result<(Engine, Original), String> {
     model.theme = looks.theme;
     let rich_ids = rich.keys().copied().collect();
     let mut engine = Engine::new(model, extras, rich_ids)?;
+    engine.origins.patterns = patterned_fills(&styles);
     engine.reserved = tabs
         .others
         .iter()
@@ -471,8 +472,14 @@ fn read_strings(package: &Package, rels: &[Rel]) -> Result<Strings, String> {
                 "si" => {
                     if special {
                         let end = usize::try_from(reader.buffer_position()).unwrap_or(0);
-                        let raw = data.get(start..end).unwrap_or_default();
-                        rich.insert(to_i32(strings.len()), raw.to_owned());
+                        let mut raw = data.get(start..end).unwrap_or_default().to_owned();
+                        if e.name().as_ref() != "si" {
+                            // The saved list has no prefixes.
+                            let item = xml::parse(raw.as_bytes(), true)?;
+                            raw.clear();
+                            item.write(&mut raw);
+                        }
+                        rich.insert(to_i32(strings.len()), raw);
                     }
                     strings.push(unescape_text(&text));
                 }
@@ -540,7 +547,7 @@ fn read_styles(package: &Package, rels: &[Rel]) -> Result<(String, Element), Str
 }
 
 /// The order of the parts of a style sheet.
-pub(super) const STYLE_PARTS: [&str; 11] = [
+const STYLE_PARTS: [&str; 11] = [
     "numFmts",
     "fonts",
     "fills",
@@ -687,11 +694,66 @@ fn read_looks(styles: &Element, theme: Option<&[u8]>, shells: &[Shell]) -> Resul
             return Err("the styles of the workbook are damaged".to_owned());
         }
     }
+    let mut looks = workbook.styles;
+    correct_looks(&mut looks, styles);
     Ok(Looks {
-        styles: workbook.styles,
+        styles: looks,
         theme: workbook.theme,
         conditional,
     })
+}
+
+/// Puts right what IronCalc misreads: sizes with decimals, properties that are turned off, and kinds
+/// of lines it takes for thin ones.
+fn correct_looks(looks: &mut Styles, styles: &Element) {
+    let list = |name: &str| styles.find(name).into_iter().flat_map(Element::elements);
+    for (font, e) in looks.fonts.iter_mut().zip(list("fonts")) {
+        let on = |name: &str| {
+            let property = e.find(name);
+            property.is_some_and(|p| !matches!(p.attr("val"), Some("0" | "false" | "none")))
+        };
+        (font.b, font.i) = (on("b"), on("i"));
+        (font.u, font.strike) = (on("u"), on("strike"));
+        let size = e.find("sz").and_then(|e| number::<f64>(e, "val"));
+        if let Some(size) = size.filter(|s| (1.0..=409.0).contains(s)) {
+            font.sz = format!("{}", size.round()).parse().unwrap_or(font.sz);
+        }
+    }
+    for (border, e) in looks.borders.iter_mut().zip(list("borders")) {
+        for (name, side) in [
+            ("left", &mut border.left),
+            ("right", &mut border.right),
+            ("top", &mut border.top),
+            ("bottom", &mut border.bottom),
+        ] {
+            let style = match e.find(name).and_then(|e| e.attr("style")) {
+                Some("none") => {
+                    *side = None;
+                    continue;
+                }
+                Some("dotted" | "hair") => BorderStyle::Dotted,
+                Some("dashed" | "mediumDashed") => BorderStyle::MediumDashed,
+                Some("dashDot" | "mediumDashDot") => BorderStyle::MediumDashDot,
+                Some("dashDotDot" | "mediumDashDotDot") => BorderStyle::MediumDashDotDot,
+                Some("slantDashDot") => BorderStyle::SlantDashDot,
+                _ => continue,
+            };
+            if let Some(line) = side {
+                line.style = style;
+            }
+        }
+    }
+}
+
+/// The fills that are more than one color.
+fn patterned_fills(styles: &Element) -> HashSet<i32> {
+    let fills = styles.find("fills").into_iter().flat_map(Element::elements);
+    let plain = |fill: &Element| {
+        let pattern = fill.find("patternFill").and_then(|p| p.attr("patternType"));
+        matches!(pattern, None | Some("none" | "solid"))
+    };
+    let patterned = (0..).zip(fills).filter(|(_, fill)| !plain(fill));
+    patterned.map(|(i, _)| i).collect()
 }
 
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -991,10 +1053,17 @@ fn read_parts(
             "customSheetViews" => drop(losses.insert("custom views")),
             "smartTags" => drop(losses.insert("smart tags")),
             _ => {
+                // These two can be in a choice between versions.
+                for (name, what) in [
+                    ("controls", "form controls"),
+                    ("oleObjects", "embedded objects"),
+                ] {
+                    if e.any(&|e| e.local() == name) {
+                        unseen.insert(what);
+                    }
+                }
                 match e.local() {
                     "dataValidations" => drop(unseen.insert("data validation")),
-                    "controls" => drop(unseen.insert("form controls")),
-                    "oleObjects" => drop(unseen.insert("embedded objects")),
                     "autoFilter" => drop(unseen.insert("filters")),
                     "sheetProtection" if matches!(e.attr("sheet"), Some("1" | "true")) => {
                         unseen.insert("sheet protection");
@@ -1044,7 +1113,15 @@ fn read_parts(
             }
             "threadedComment" => extra.threads = part(&rel.target),
             "vmlDrawing" if shapes.as_deref() == Some(rel.id.as_str()) => {
-                extra.vml = part(&rel.target);
+                extra.vml = part(&rel.target).or_else(|| {
+                    // Excel does not close the line breaks in the texts of these shapes.
+                    let text = std::str::from_utf8(package.part(&rel.target)?).ok()?;
+                    let text = text.replace("<br>", "<br/>");
+                    Some(Part {
+                        name: rel.target.clone(),
+                        root: xml::parse(text.as_bytes(), false).ok()?,
+                    })
+                });
             }
             "pivotTable" => keep_doc(package, &rel.target, docs),
             "table" => drop(unseen.insert("the look and filters of tables")),
@@ -1054,19 +1131,15 @@ fn read_parts(
     }
 }
 
-/// A chart that was read, before its place on the sheet is known in pixels.
-struct Found {
-    chart: chart::Chart,
-}
-
-/// Takes the charts that can be edited out of the drawing of a sheet.
+/// Takes the charts that can be edited out of the drawing of a sheet. Their places are not known in
+/// pixels yet.
 fn take_charts(
     package: &Package,
     extra: &mut SheetExtra,
     docs: &mut BTreeMap<String, Arc<Element>>,
     unseen: &mut BTreeSet<&'static str>,
     sheet: u32,
-) -> Vec<Found> {
+) -> Vec<chart::Chart> {
     let mut found = Vec::new();
     let Some(drawing) = &mut extra.drawing else {
         return found;
@@ -1114,7 +1187,7 @@ fn take_charts(
                 rels: package.rels(&rel.target),
             }));
             drawing.rels.retain(|r| r.id != rel.id);
-            found.push(Found { chart });
+            found.push(chart);
             continue;
         }
         unseen.insert("charts of a kind that is not drawn here");
@@ -1126,9 +1199,9 @@ fn take_charts(
     found
 }
 
-fn place_charts(engine: &mut Engine, found: Vec<Found>) {
+fn place_charts(engine: &mut Engine, found: Vec<chart::Chart>) {
     let mut charts = Vec::new();
-    for Found { mut chart } in found {
+    for mut chart in found {
         let Ok(index) = engine.index_of(chart.sheet) else {
             continue;
         };
@@ -1538,10 +1611,22 @@ impl CellReader<'_> {
             }
             None => self.constant(value, raw.look),
         };
-        if !matches!(cell, Cell::EmptyCell { s: 0 }) {
+        // An empty cell can hold a formula without a value, or not have the look of its row or column.
+        if !matches!(cell, Cell::EmptyCell { s: 0 })
+            || self.extra.idle.contains_key(&(row, col))
+            || self.has_look_around()
+        {
             line.push((col, cell));
         }
         Ok(())
+    }
+
+    /// Whether the row or column of the cell gives its cells a look.
+    fn has_look_around(&self) -> bool {
+        let row = self.sheet.rows.last();
+        let mut cols = self.sheet.cols.iter();
+        row.is_some_and(|r| r.r == self.row && r.custom_format)
+            || cols.any(|c| c.style.is_some() && (c.min..=c.max).contains(&self.col))
     }
 
     fn constant(&mut self, value: RawValue, s: i32) -> Cell {

@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { columnName, growOverMerged, parseRange, rangeName, rangeOf, SheetAxis } from "./sheetGeometry";
+import { COL_COUNT, columnName, growOverMerged, parseRange, rangeName, rangeOf, scrollAtZoom, SheetAxis } from "./sheetGeometry";
 
 const axis = new SheetAxis(
   {
@@ -46,6 +46,23 @@ test("steps go over hidden columns and stop at the edges", () => {
   expect(axis.step(0, -1, 20)).toBe(0);
   expect(axis.step(19, 1, 20)).toBe(19);
   expect(axis.range(45, 200, 10, 1)).toEqual({ first: 1, last: 9 });
+});
+
+test("hidden columns up to the edge of the sheet are passed at once", () => {
+  const hidden = new SheetAxis({ usual: 20, spans: [{ first: 1, last: 1, size: 0 }, { first: 4, last: COL_COUNT - 1, size: 0 }] }, 1);
+  expect(hidden.shown({ first: 0, last: COL_COUNT - 1 })).toEqual([0, 2, 3]);
+  expect(hidden.step(3, 1, COL_COUNT)).toBe(3);
+  expect(hidden.step(2, -1, COL_COUNT)).toBe(0);
+});
+
+test("the view starts at the same cell after zooming", () => {
+  const sizes = { usual: 21, spans: [{ first: 3, last: 3, size: 100 }] };
+  const scroll = new SheetAxis(sizes, 1).startOf(5000) - new SheetAxis(sizes, 1).startOf(2);
+  const zoomed = scrollAtZoom(sizes, 2, scroll, 1, 1.3);
+  const after = new SheetAxis(sizes, 1.3);
+  expect(zoomed).toBe(after.startOf(5000) - after.startOf(2));
+  expect(scrollAtZoom(sizes, 2, zoomed, 1.3, 1)).toBe(scroll);
+  expect(scrollAtZoom(sizes, 0, 0, 1, 2)).toBe(0);
 });
 
 test("cells are named and found as in every spreadsheet", () => {

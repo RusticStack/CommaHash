@@ -127,14 +127,19 @@ impl Package {
         self.parts.keys().cloned().collect()
     }
 
-    #[cfg(test)]
-    pub(super) fn content_type(&self, name: &str) -> Option<&str> {
-        let by_name = self.types.get(name).or_else(|| {
+    /// The content type given to a part by its name, which may be written there in another case.
+    fn own_type(&self, name: &str) -> Option<&String> {
+        self.types.get(name).or_else(|| {
             let mut types = self.types.iter();
             types
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .map(|t| t.1)
-        });
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn content_type(&self, name: &str) -> Option<&str> {
+        let by_name = self.own_type(name);
         let extension = name.rsplit_once('.').map(|(_, e)| e.to_lowercase());
         by_name
             .or_else(|| self.defaults.get(&extension?))
@@ -321,7 +326,7 @@ impl Package {
         };
         self.parts
             .insert(name.to_owned(), Arc::clone(&other.parts[name]));
-        if let Some(kind) = other.types.get(name) {
+        if let Some(kind) = other.own_type(name) {
             self.types.insert(name.to_owned(), kind.clone());
         } else if let Some((_, extension)) = name.rsplit_once('.') {
             let extension = extension.to_lowercase();
@@ -476,6 +481,17 @@ mod tests {
         let rels = read.rels("a/b.xml");
         assert_eq!(rels[0].target, "a/i.png");
         assert!(rels[0].is("image"));
+    }
+
+    #[test]
+    fn a_copied_part_keeps_its_type() {
+        let mut package = Package::default();
+        package.put("a/b.xml", b"<x/>".to_vec(), None);
+        // Some programs write the name here in another case.
+        package.types.insert("A/B.xml".to_owned(), "text/x".into());
+        let mut copy = Package::default();
+        copy.copy_one(&package, "a/b.xml");
+        assert_eq!(copy.content_type("a/b.xml"), Some("text/x"));
     }
 
     #[test]

@@ -70,6 +70,35 @@ impl Engine {
             .try_for_each(|&(row, col, typed)| self.enter_one(index, (row, col), typed, &inherited))
     }
 
+    /// Enters text typed for the cell `from` in every cell of a block. A formula reads in each as if
+    /// it was copied there.
+    pub(super) fn enter_all(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        from: Spot,
+        typed: &str,
+    ) -> Result<(), String> {
+        if rect.count() > MAX_TOUCHED {
+            return Err("select fewer cells to fill".to_owned());
+        }
+        let inherited = Inherited::of(self.sheet(index));
+        for row in rect.r1..=rect.r2 {
+            for col in rect.c1..=rect.c2 {
+                if self.covered_by(index, row, col).is_some() {
+                    continue;
+                }
+                if typed.starts_with('=') {
+                    let formula = refs::translate(typed, row - from.0, col - from.1);
+                    self.enter_one(index, (row, col), &formula, &inherited)?;
+                } else {
+                    self.enter_one(index, (row, col), typed, &inherited)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Enters typed text in a cell, or changes nothing if it cannot be entered.
     fn enter_one(
         &mut self,

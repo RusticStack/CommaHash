@@ -269,7 +269,7 @@ pub(super) fn read(xml: &Element) -> Option<Chart> {
 }
 
 /// The sheet and the cells a reference names.
-pub(super) fn block_of(text: &str) -> Option<(String, Rect)> {
+fn block_of(text: &str) -> Option<(String, Rect)> {
     let token = refs::find_refs(text).into_iter().next()?;
     Some((token.sheet.clone()?, token.rect()?))
 }
@@ -764,7 +764,7 @@ fn each_value(engine: &Engine, text: &str, visit: &mut dyn FnMut(&Value<'_>, i32
     }
 }
 
-/// Whether the cells hold numbers that are no dates, and nothing else.
+/// Whether the cells hold numbers and nothing else.
 fn all_numbers(engine: &Engine, text: &str) -> bool {
     let (mut any, mut other) = (false, false);
     each_value(engine, text, &mut |value, _| match value {

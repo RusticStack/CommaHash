@@ -520,6 +520,9 @@ fn every_change_can_be_undone_and_redone() {
             });
             b.set_cells(s, list.collect())
         }),
+        change("setRange", |b, s, _| {
+            b.set_range(s, cells("F1:G3"), 0, 5, "=A1&\"!\"".to_owned())
+        }),
         change("clearRange", |b, s, _| b.clear_range(s, cells("A1:D5"))),
         change("clearFormats", |b, s, _| b.clear_formats(s, cells("A:D"))),
         change("clearFormats of a row", |b, s, _| {
@@ -543,7 +546,7 @@ fn every_change_can_be_undone_and_redone() {
         style("font.color", "#FF0000"),
         style("fill.color", "#00FF00"),
         style("numFmt", "percent"),
-        style("border.all", "double #0000FF"),
+        style("border.all", "medium #0000FF"),
         style("border.outer", "none"),
         style("alignment.wrapText", "true"),
         change("setStyle of columns", |b, s, _| {
@@ -1135,18 +1138,23 @@ fn rich_file() -> Vec<u8> {
          <c r=\"B1\" t=\"inlineStr\"><is><t>v</t></is></c></row>\
          <row r=\"2\"><c r=\"A2\" t=\"str\"><v>x</v></c><c r=\"B2\"><v>5</v></c></row>\
          <row r=\"3\"><c r=\"A3\" t=\"str\"><v>y</v></c><c r=\"B3\"><v>-3</v></c>\
-         <c r=\"C3\"><f>[1]Sheet1!A1*2</f><v>84</v></c><c r=\"D3\"><f>_xlfn.FROMTHEFUTURE(B2)</f><v>1</v></c></row>\
-         </sheetData><sheetProtection sheet=\"0\"/><conditionalFormatting sqref=\"B2:B3\"><cfRule type=\"cellIs\" \
+         <c r=\"C3\"><f>[1]Sheet1!A1*2</f><v>84</v></c><c r=\"D3\"><f>_xlfn.FROMTHEFUTURE(B2)</f><v>1</v></c>\
+         <c r=\"F3\"><f>_xlfn.FROMTHEFUTURE(A2)</f></c></row></sheetData><sheetProtection sheet=\"0\"/><conditionalFormatting sqref=\"B2:B3\"><cfRule type=\"cellIs\" \
          dxfId=\"0\" priority=\"1\" operator=\"lessThan\"><formula>0</formula></cfRule>\
          </conditionalFormatting><dataValidations count=\"1\"><dataValidation type=\"list\" \
          sqref=\"A2:A3\"><formula1>\"x,y\"</formula1></dataValidation></dataValidations>\
          <pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" \
-         footer=\"0.3\"/><drawing r:id=\"rIdc1\"/><legacyDrawing r:id=\"rIdc2\"/>",
+         footer=\"0.3\"/><drawing r:id=\"rIdc1\"/><legacyDrawing r:id=\"rIdc2\"/>\
+         <mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">\
+         <mc:Choice Requires=\"x14\"><controls><control shapeId=\"1025\" r:id=\"rIdc5\" name=\"Button 1\"/>\
+         </controls></mc:Choice></mc:AlternateContent>",
     );
     rels.add("drawing", "xl/drawings/drawing1.xml");
     rels.add("vmlDrawing", "xl/drawings/vmlDrawing1.vml");
     rels.add("comments", "xl/comments1.xml");
     rels.add("pivotTable", "xl/pivotTables/pivotTable1.xml");
+    rels.add("ctrlProp", "xl/ctrlProps/ctrlProp1.xml");
+    file.part("xl/ctrlProps/ctrlProp1.xml", "<formControlPr/>");
     file.workbook.add("styles", "xl/styles.xml");
     file.part("xl/styles.xml", &format!(
         "<styleSheet {NS}><fonts count=\"1\"><font><sz val=\"10\"/><name val=\"Arial\"/></font></fonts>\
@@ -1163,7 +1171,9 @@ fn rich_file() -> Vec<u8> {
     file.part("xl/drawings/vmlDrawing1.vml",
         "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\
          <v:shape id=\"s1\"><x:ClientData ObjectType=\"Note\"><x:Anchor>2, 15, 1, 2, 4, 15, 5, 1</x:Anchor>\
-         <x:Row>2</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>",
+         <x:Row>2</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>\
+         <v:shape id=\"s2\"><v:textbox><div>Run<br>it</div></v:textbox><x:ClientData ObjectType=\"Button\"/>\
+         </v:shape></xml>",
     );
     file.part(
         "xl/pivotTables/pivotTable1.xml",
@@ -1221,6 +1231,7 @@ fn what_is_not_edited_here_is_kept_or_named() {
         "pivot tables",
         "comments",
         "data validation",
+        "form controls",
         "charts of a kind that is not drawn here",
         "formulas that cannot be calculated here and keep their last value",
     ] {
@@ -1252,13 +1263,16 @@ fn what_is_not_edited_here_is_kept_or_named() {
         "<drawing r:id=",
         "<f>[1]Sheet1!A1*2</f><v>84</v>",
         "<f>_xlfn.FROMTHEFUTURE(B3)</f>",
+        "<c r=\"F4\"><f>_xlfn.FROMTHEFUTURE(A3)</f></c>",
+        "<control ",
     ] {
         assert!(xml.contains(expected), "{expected} in {xml}");
     }
     assert!(part_text(&saved, "xl/pivotTables/pivotTable1.xml").contains("ref=\"F1:G4\""));
     assert!(part_text(&saved, "xl/pivotCache/def1.xml").contains("ref=\"A1:B4\""));
     assert!(part_text(&saved, "xl/comments1.xml").contains("ref=\"B4\""));
-    assert!(part_text(&saved, "xl/drawings/vmlDrawing1.vml").contains("<x:Row>3</x:Row>"));
+    let shapes = part_text(&saved, "xl/drawings/vmlDrawing1.vml");
+    assert!(shapes.contains("<x:Row>3</x:Row>") && shapes.contains("ObjectType=\"Button\""));
     assert!(part_text(&saved, "xl/charts/chart1.xml").contains("$B$3:$B$4"));
     assert!(part_text(&saved, "xl/drawings/drawing1.xml").contains("<xdr:row>5</xdr:row>"));
     assert!(part_text(&saved, "xl/styles.xml").contains("textRotation=\"45\""));
@@ -1271,6 +1285,49 @@ fn what_is_not_edited_here_is_kept_or_named() {
     let reopened = opened(&bytes_of(&book, false)).unwrap();
     let expected = lasting(&book).replace("[\"macros\"]", "[]");
     same(&lasting(&reopened), &expected, "opened again");
+}
+
+#[test]
+fn a_copied_sheet_leaves_its_form_controls() {
+    let mut book = opened(&rich_file()).unwrap();
+    let sheet = first(&book);
+    book.duplicate_sheet(sheet).unwrap();
+    let saved = parts(&bytes_of(&book, false));
+    let has_controls = |part: &str| part_text(&saved, part).contains("<control ");
+    assert!(has_controls("xl/worksheets/sheet1.xml"));
+    assert!(!has_controls("xl/worksheets/sheet2.xml"));
+}
+
+#[test]
+fn fonts_and_lines_look_as_in_excel() {
+    let mut file = File::new();
+    file.sheet(
+        "<cols><col min=\"2\" max=\"2\" width=\"9\" style=\"1\"/></cols><sheetData><row r=\"1\">\
+         <c r=\"A1\" s=\"1\"><v>1</v></c><c r=\"B1\"/></row></sheetData>",
+    );
+    file.workbook.add("styles", "xl/styles.xml");
+    file.part("xl/styles.xml", &format!(
+        "<styleSheet {NS}><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Arial\"/></font><font>\
+         <b val=\"0\"/><i val=\"1\"/><u val=\"none\"/><sz val=\"10.0\"/><name val=\"Arial\"/></font></fonts>\
+         <borders count=\"2\"><border/><border><left style=\"hair\"/><right style=\"mediumDashed\"/>\
+         <top style=\"none\"/><bottom style=\"double\"/></border></borders><cellXfs count=\"2\">\
+         <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+         <xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"1\"/></cellXfs></styleSheet>"
+    ));
+    let book = opened(&file.bytes("")).unwrap();
+    let sheet = first(&book);
+    let one = cell(&book, sheet, "A1");
+    assert_eq!(
+        (one.bold, one.italic, one.underline, one.font_size),
+        (false, true, false, 10)
+    );
+    let lines = one.borders.unwrap();
+    let kinds = [lines.left, lines.right, lines.top, lines.bottom].map(|l| l.map(|l| l.style));
+    use view::NativeBorderStyle::{Dashed, Dotted, Double};
+    assert_eq!(kinds, [Some(Dotted), Some(Dashed), None, Some(Double)]);
+    // An empty cell that is plain in a column that is not.
+    assert_eq!(cell(&book, sheet, "B1").borders, None);
+    assert!(cell(&book, sheet, "B2").borders.is_some());
 }
 
 /// A sheet with the table `Vendas` in A1:C4 and formulas that name it.
@@ -1454,10 +1511,20 @@ fn unusual_files_open() {
         .push(("xl/worksheets/sheet1.xml".to_owned(), Rels::default()));
     file.part("xl/worksheets/sheet1.xml",
         "<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
-         <x:sheetData><x:row r=\"1\"><x:c r=\"A1\"><x:v>7</x:v></x:c></x:row></x:sheetData></x:worksheet>");
+         <x:sheetData><x:row r=\"1\"><x:c r=\"A1\"><x:v>7</x:v></x:c><x:c r=\"B1\" t=\"s\"><x:v>0</x:v></x:c></x:row>\
+         </x:sheetData></x:worksheet>");
+    file.workbook.add("sharedStrings", "xl/sharedStrings.xml");
+    file.part("xl/sharedStrings.xml",
+        "<x:sst xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><x:si><x:r><x:rPr><x:b/>\
+         </x:rPr><x:t xml:space=\"preserve\">a </x:t></x:r><x:r><x:t>b</x:t></x:r></x:si></x:sst>");
     let book = opened(&file.bytes("")).unwrap();
-    assert_eq!(text(&book, "A1"), "7");
-    assert_eq!(text(&again(&book), "A1"), "7");
+    assert_eq!(
+        (text(&book, "A1"), text(&book, "B1")),
+        ("7".into(), "a b".into())
+    );
+    let saved = part_text(&parts(&bytes_of(&book, false)), "xl/sharedStrings.xml");
+    let item = "<si><r><rPr><b/></rPr><t xml:space=\"preserve\">a </t></r><r><t>b</t></r></si>";
+    assert!(saved.contains(item), "{saved}");
 }
 
 #[test]
@@ -1700,6 +1767,30 @@ fn a_sheet_prints_to_pages() {
 }
 
 #[test]
+fn print_areas_and_merged_cells_are_printed_whole() {
+    let mut file = File::new();
+    // The fonts of a PDF do not have these letters, so each one printed is counted.
+    file.sheet(
+        "<sheetData><row r=\"1\" hidden=\"1\"><c r=\"A1\" t=\"str\"><v>销</v></c></row><row r=\"2\"/>\
+         <row r=\"9\"><c r=\"A9\" t=\"str\"><v>价</v></c></row><row r=\"200\"><c r=\"B200\"><v>1</v></c></row>\
+         </sheetData><mergeCells><mergeCell ref=\"A1:A2\"/><mergeCell ref=\"A9:A200\"/></mergeCells>",
+    );
+    let areas = "<definedNames><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">\
+         'S1'!$A$1:$B$2,'S1'!$A$9:$B$200</definedName></definedNames>";
+    let book = opened(&file.bytes(areas)).unwrap();
+    let engine = book.engine.snapshot().into_engine(true).unwrap();
+    let setup = pdf::Setup {
+        landscape: false,
+        fit_width: true,
+        margin_mm: 15.0,
+        grid: true,
+    };
+    let printed = pdf::print(&engine, 0, &setup).unwrap();
+    assert!(printed.pages > 2, "{}", printed.pages);
+    assert_eq!(printed.missing, 2);
+}
+
+#[test]
 fn charts_follow_their_cells() {
     let mut book = full();
     let sheet = first(&book);
@@ -1745,6 +1836,21 @@ fn charts_follow_their_cells() {
     assert!(
         moved.iter().any(|c| c.title == "Outro" && c.row == 30),
         "{moved:?}"
+    );
+    // Every shape has its own number, also when a chart takes the place of one of the file.
+    file.delete_chart(chart.id).unwrap();
+    let another = NativeChartChange {
+        range: Some("A1:B4".to_owned()),
+        ..NativeChartChange::default()
+    };
+    file.add_chart(sheet, another).unwrap();
+    let drawing = part_text(&parts(&bytes_of(&file, false)), "xl/drawings/drawing1.xml");
+    let numbers = drawing.split("cNvPr id=\"").skip(1);
+    let numbers: Vec<_> = numbers.map(|rest| rest.split('"').next()).collect();
+    let different: BTreeSet<_> = numbers.iter().collect();
+    assert!(
+        numbers.len() > 1 && different.len() == numbers.len(),
+        "{numbers:?}"
     );
     let bad = NativeChartChange {
         range: Some("nonsense".to_owned()),

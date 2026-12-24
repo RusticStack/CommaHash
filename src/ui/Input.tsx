@@ -114,10 +114,12 @@ export function CellField(props: {
   ref: (node: InputRef) => void;
   /** The look of the cell, which is data of the file. */
   look: TextStyle;
+  background?: string;
 }) {
   return (
     <View
       class={`flex-1 bg-page outline-2 outline-page-primary ${props.shown ? "opacity-100 shadow-md" : "pointer-events-none opacity-0"}`}
+      style={props.background ? { backgroundColor: props.background } : undefined}
     >
       <BaseInput
         ref={props.ref}

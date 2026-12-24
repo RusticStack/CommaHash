@@ -5,7 +5,7 @@ import { PIXELS_PER_POINT, SheetPainter } from "./drawSheet";
 import { nextFixed } from "./formulaText";
 import type { Cell, OpenSheet } from "./openSheet";
 import { copyCells, pasteCells } from "./sheetClipboard";
-import { COL_COUNT, rangeName, rangeOf, ROW_COUNT, type CellRange } from "./sheetGeometry";
+import { COL_COUNT, isWholeColumns, isWholeRows, rangeName, rangeOf, ROW_COUNT, type CellRange } from "./sheetGeometry";
 import { HEAD_HEIGHT, SheetView } from "./sheetView";
 
 /** What one line of a mouse wheel scrolls. */
@@ -13,9 +13,6 @@ const WHEEL_LINE = 20;
 const DOUBLE_PRESS_MS = 450;
 /** How often a selection goes on growing while the pointer is held outside of the cells. */
 const DRAG_SCROLL_MS = 40;
-
-export const ZOOM_MIN = 0.5;
-export const ZOOM_MAX = 2;
 
 type Drag =
   | { kind: "cells" | "columns" | "rows" | "point"; from: Cell }
@@ -234,13 +231,13 @@ export function SheetGrid(props: {
   /** All the selected columns take the new width when the resized one is among them. */
   const resizeColumns = (col: number, width: number | null) => {
     const { range } = untracked(() => open.selection());
-    const isWhole = range.rowStart === 0 && range.rowEnd >= ROW_COUNT - 1 && col >= range.colStart && col <= range.colEnd;
+    const isWhole = isWholeColumns(range) && col >= range.colStart && col <= range.colEnd;
     const [first, last] = isWhole ? [range.colStart, range.colEnd] : [col, col];
     open.change((_, sheet) => (width === null ? book.fitColumns(sheet, first, last) : book.setColumnWidth(sheet, first, last, width)));
   };
   const resizeRows = (row: number, height: number | null) => {
     const { range } = untracked(() => open.selection());
-    const isWhole = range.colStart === 0 && range.colEnd >= COL_COUNT - 1 && row >= range.rowStart && row <= range.rowEnd;
+    const isWhole = isWholeRows(range) && row >= range.rowStart && row <= range.rowEnd;
     const [first, last] = isWhole ? [range.rowStart, range.rowEnd] : [row, row];
     open.change((_, sheet) => book.setRowHeight(sheet, first, last, height));
   };
@@ -335,6 +332,15 @@ export function SheetGrid(props: {
     });
   };
 
+  /** Deletes the selected chart: false when cells are selected. */
+  const deleteChart = () => {
+    const chart = untracked(open.chart);
+    if (chart === null) return false;
+    open.act((book) => book.deleteChart(chart));
+    open.chart.set(null);
+    return true;
+  };
+
   const idleKeys = (): Record<string, () => void> => {
     const keys: Record<string, () => void> = {
       enter: () => open.next(1, 0),
@@ -345,9 +351,13 @@ export function SheetGrid(props: {
         open.edit("cell");
         open.caret.set(untracked(open.draft)?.text.length ?? 0);
       },
-      delete: () => void open.act((_, sheet, range) => book.clearRange(sheet, range)),
-      backspace: () => open.edit("cell", ""),
-      escape: () => open.copied.set(null),
+      delete: () => {
+        if (!deleteChart()) open.act((_, sheet, range) => book.clearRange(sheet, range));
+      },
+      backspace: () => {
+        if (!deleteChart()) open.edit("cell", "");
+      },
+      escape: () => (untracked(open.chart) === null ? open.copied : open.chart).set(null),
       home: () => goTo({ row: untracked(() => open.selection()).active.row, col: 0 }, false),
       "shift+home": () => goTo({ row: untracked(() => open.selection()).head.row, col: 0 }, true),
       "mod+home": () => goTo({ row: 0, col: 0 }, false),
@@ -530,10 +540,8 @@ export function SheetGrid(props: {
       onLayout={({ bounds }) => size.set({ width: bounds.size.width, height: bounds.size.height })}
       onWheel={(event) => {
         const unit = event.deltaMode === "lines" ? WHEEL_LINE : 1;
-        if (event.modifiers.control) {
-          const step = event.delta.y > 0 ? -0.1 : 0.1;
-          open.zoom.update((zoom) => Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom + step)) * 10) / 10);
-        } else if (event.modifiers.shift && event.delta.x === 0) scrollBy(event.delta.y * unit, 0);
+        if (event.modifiers.control) open.zoomBy(event.delta.y > 0 ? -1 : 1);
+        else if (event.modifiers.shift && event.delta.x === 0) scrollBy(event.delta.y * unit, 0);
         else scrollBy(event.delta.x * unit, event.delta.y * unit);
       }}
     >
@@ -657,6 +665,7 @@ export function SheetGrid(props: {
           onBlur={() => hasFocus.set(false)}
           shown={isShown()}
           look={look()}
+          background={open.activeCell().background ?? undefined}
           accessibilityLabel={label()}
           testID="sheet-field"
         />
