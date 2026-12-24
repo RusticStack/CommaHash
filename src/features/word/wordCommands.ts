@@ -1,13 +1,19 @@
 import type { NativeWordStyle } from "commahash-native";
 import {
   chain,
+  selectAll,
+  setCellSelection,
   setNode,
   setNodeAttribute,
+  setNodeSelection,
   setTextSelection,
   type RichCommand,
   type RichEditorSession,
+  type RichNodeJSON,
+  type RichSelectionJSON,
 } from "nsh/base";
-import { paragraphsIn, type PlacedNode } from "./docWalk";
+import { cellsBetween, paragraphsIn, sizeOf, type PlacedNode } from "./docWalk";
+import { styleOf, type WordStyles } from "./wordLook";
 import type { WordParagraphAttrs } from "./wordSchema";
 
 /** Half an inch, what one press of the indent buttons moves a paragraph by. */
@@ -15,22 +21,32 @@ const INDENT_STEP = 36;
 
 function selectedParagraphs(session: RichEditorSession): PlacedNode[] {
   const { doc, selection } = session;
-  const { anchor, head } = selection as { anchor?: number; head?: number };
-  if (anchor === undefined || head === undefined) return paragraphsIn(doc, 0, Number.POSITIVE_INFINITY);
+  const { type, anchor = 0, head = anchor } = selection;
+  if (type === "all") return paragraphsIn(doc, 0, Number.POSITIVE_INFINITY);
+  if (type === "cell") {
+    const { node: table, pos } = session.findParentNode("table", anchor) as { node: RichNodeJSON; pos: number };
+    return cellsBetween(table, pos, anchor, head).flatMap(({ node, from, to }) => paragraphsIn(node, from, to, from));
+  }
+  // A picture is in a paragraph; what stands between two of them is in none.
+  if (type === "node") return paragraphsIn(doc, anchor, anchor + sizeOf(session.nodeAt(anchor)!));
+  if (type !== "text") return [];
   const [start, end] = anchor < head ? [anchor, head] : [head, anchor];
   // A caret is in the paragraph around it.
   return paragraphsIn(doc, start === end ? start - 0.5 : start, start === end ? end + 0.5 : end);
 }
 
+/** Selects what a selection was, after steps that moved the caret. */
+function reselect({ type, anchor = 0, head }: RichSelectionJSON): RichCommand {
+  if (type === "all") return selectAll();
+  if (type === "cell") return setCellSelection({ anchorCell: anchor, headCell: head });
+  if (type === "node") return setNodeSelection(anchor);
+  return setTextSelection(anchor, head);
+}
+
 /** Sets what every selected paragraph says itself, over its style. One step to undo. */
-export function setParagraphs(
-  session: RichEditorSession,
-  attrs: (current: WordParagraphAttrs) => WordParagraphAttrs,
-): boolean {
+export function setParagraphs(session: RichEditorSession, attrs: (paragraph: RichNodeJSON) => WordParagraphAttrs): boolean {
   const steps = selectedParagraphs(session).flatMap(({ node, from }) =>
-    Object.entries(attrs((node.attrs ?? {}) as WordParagraphAttrs)).map(([name, value]) =>
-      setNodeAttribute(from, name, value),
-    ),
+    Object.entries(attrs(node)).map(([name, value]) => setNodeAttribute(from, name, value)),
   );
   return steps.length > 0 && session.run(chain(steps));
 }
@@ -51,14 +67,13 @@ export function applyStyle(session: RichEditorSession, style: NativeWordStyle): 
       if (node.type !== type) return [setTextSelection(from + 1), setNode(type, { styleId, ...(isHeading && { level }) })];
       return [setNodeAttribute(from, "styleId", styleId), ...(isHeading ? [setNodeAttribute(from, "level", level)] : [])];
     });
-  if (steps.length === 0) return false;
-  const { anchor, head } = session.selection as { anchor?: number; head?: number };
-  return session.run(chain(anchor === undefined ? steps : [...steps, setTextSelection(anchor, head)]));
+  return steps.length > 0 && session.run(chain([...steps, reselect(session.selection)]));
 }
 
 /** Moves the selected paragraphs in (1) or out (-1) by a step, never past the margin. */
-export function indentParagraphs(session: RichEditorSession, direction: 1 | -1): boolean {
-  return setParagraphs(session, ({ indentLeft }) => ({
-    indentLeft: Math.max(0, (indentLeft ?? 0) + direction * INDENT_STEP),
-  }));
+export function indentParagraphs(session: RichEditorSession, styles: WordStyles, direction: 1 | -1): boolean {
+  return setParagraphs(session, (paragraph) => {
+    const own = (paragraph.attrs as WordParagraphAttrs | undefined)?.indentLeft;
+    return { indentLeft: Math.max(0, (own ?? styleOf(styles, paragraph).indentLeft) + direction * INDENT_STEP) };
+  });
 }

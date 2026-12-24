@@ -123,7 +123,7 @@ export function WordToolbar(props: {
       run(direction > 0 ? sinkListItem("listItem") : liftListItem("listItem"));
       return;
     }
-    indentParagraphs(props.session, direction);
+    indentParagraphs(props.session, props.styles, direction);
     props.onFocusEditor();
   };
 

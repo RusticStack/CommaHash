@@ -23,7 +23,7 @@ test("a paragraph looks as its style says, and as it says itself over that", asy
 test("every paragraph is found where the editor has it", async () => {
   const styles = indexStyles((await WordDocument.createAsync()).styles());
   const item = (...content: RichNodeJSON[]) => ({ type: "listItem", content }) as RichNodeJSON;
-  const cell = (text: string) => ({ type: "tableCell", content: [line(text)] }) as RichNodeJSON;
+  const cell = (text: string, rowspan = 1) => ({ type: "tableCell", attrs: { rowspan }, content: [line(text)] }) as RichNodeJSON;
   const session = createWordSession(
     JSON.stringify({
       type: "doc",
@@ -33,6 +33,8 @@ test("every paragraph is found where the editor has it", async () => {
         { type: "bulletList", content: [item(line("one")), item(line("two"))] },
         { type: "pageBreak" },
         { type: "table", content: [{ type: "tableRow", content: [cell("left"), cell("right")] }] },
+        // Every cell of the second row goes on from the first.
+        { type: "table", content: [{ type: "tableRow", content: [cell("tall", 2)] }, { type: "tableRow" }] },
         line("end"),
       ],
     }),
@@ -41,7 +43,7 @@ test("every paragraph is found where the editor has it", async () => {
   session.setDecorations(WORD_LOOK, drawn);
   const paragraphs = drawn.filter(({ attrs }) => (attrs!.class as string).includes("leading-"));
   const found = paragraphs.map(({ from, to }) => session.textBetween(from + 1, to! - 1));
-  expect(found).toEqual(["Title", "", "one", "two", "left", "right", "end"]);
+  expect(found).toEqual(["Title", "", "one", "two", "left", "right", "tall", "end"]);
 });
 
 test("two paragraphs share the larger of the spaces between them", async () => {
