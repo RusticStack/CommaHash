@@ -6,7 +6,6 @@ import {
   Tab as BaseTab,
   Tabs as BaseTabs,
   Toggle as BaseToggle,
-  ToggleGroup as BaseToggleGroup,
   Toolbar as BaseToolbar,
   ToolbarGroup as BaseToolbarGroup,
   ToolbarSeparator as BaseToolbarSeparator,
@@ -20,35 +19,23 @@ import { POPUP_SURFACE_CLASS, Tooltip } from "./Overlays";
 /** Styled Checkbox wrapping `nsh/base`'s Checkbox. */
 export function Checkbox(props: {
   checked: boolean;
-  indeterminate?: boolean;
-  disabled?: boolean;
-  label?: string;
-  accessibilityLabel?: string;
+  label: string;
   onChange: (checked: boolean) => void;
-  class?: string;
 }) {
   return (
     <BaseCheckbox
       checked={props.checked}
-      indeterminate={props.indeterminate}
-      disabled={props.disabled}
-      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      accessibilityLabel={props.label}
       onChange={({ checked }) => props.onChange(checked)}
-      class={`flex-row items-center gap-2 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-45 ${props.class ?? ""}`}
-      indicatorClass="size-4 items-center justify-center rounded-(--radius-sm) border border-input bg-background transition-colors duration-100 checked:border-primary checked:bg-primary indeterminate:border-primary indeterminate:bg-primary"
+      class="flex-row items-center gap-2 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+      indicatorClass="size-4 items-center justify-center rounded-(--radius-sm) border border-input bg-background transition-colors duration-100 checked:border-primary checked:bg-primary"
       indicator={
-        <If when={props.checked || props.indeterminate}>
-          <Icon
-            name={props.indeterminate ? "minus" : "check"}
-            size="xs"
-            tone="primary-foreground"
-          />
+        <If when={props.checked}>
+          <Icon name="check" size="xs" tone="primary-foreground" />
         </If>
       }
     >
-      <If when={props.label}>
-        {(lbl) => <Text class="text-sm text-foreground">{lbl()}</Text>}
-      </If>
+      <Text class="text-sm text-foreground">{props.label}</Text>
     </BaseCheckbox>
   );
 }
@@ -56,19 +43,16 @@ export function Checkbox(props: {
 /** Styled Switch wrapping `nsh/base`'s Switch (track & thumb styled via semantic tokens). */
 export function Switch(props: {
   checked: boolean;
-  disabled?: boolean;
   label?: string;
   accessibilityLabel?: string;
   onChange: (checked: boolean) => void;
-  class?: string;
 }) {
   return (
     <BaseSwitch
       checked={props.checked}
-      disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       onChange={({ checked }) => props.onChange(checked)}
-      class={`flex-row items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-45 ${props.class ?? ""}`}
+      class="flex-row items-center gap-2.5 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
       trackClass="w-9 rounded-(--radius-full) bg-input p-0.5 transition-colors duration-150 checked:bg-primary"
       thumbClass="size-4 rounded-(--radius-full) bg-background shadow-sm transition-transform duration-150 checked:translate-x-4"
     >
@@ -79,10 +63,9 @@ export function Switch(props: {
   );
 }
 
-export interface SelectOption {
+interface SelectOption {
   value: string;
   label: string;
-  disabled?: boolean;
 }
 
 /** Styled Select wrapping `nsh/base`'s Select with trigger-matched popup width. */
@@ -90,30 +73,18 @@ export function Select(props: {
   items: SelectOption[];
   value: string | null;
   onChange: (value: string | null) => void;
-  placeholder?: string;
   accessibilityLabel: string;
   size?: ControlSize;
-  disabled?: boolean;
   class?: string;
 }) {
   const size = () => props.size ?? "sm";
-  const selectItems = (): SelectItem[] =>
-    props.items.map((item) => ({
-      value: item.value,
-      title: item.label,
-      disabled: item.disabled,
-    }));
-  const selectedLabel = () => {
-    const found = props.items.find((i) => i.value === props.value);
-    return found ? found.label : props.placeholder ?? "Select…";
-  };
+  const selectItems = (): SelectItem[] => props.items.map((item) => ({ value: item.value, title: item.label }));
+  const selectedLabel = () => props.items.find((i) => i.value === props.value)?.label ?? "Select…";
 
   return (
     <BaseSelect
       items={selectItems()}
       value={props.value}
-      disabled={props.disabled}
-      placeholder={props.placeholder}
       accessibilityLabel={props.accessibilityLabel}
       onChange={({ value }) => props.onChange(value)}
       offset={4}
@@ -122,7 +93,7 @@ export function Select(props: {
       popupStartingClass={motionClass.popupStarting}
       popupEndingClass={motionClass.popupEnding}
       listClass="max-h-60"
-      itemClass="group flex-row items-center justify-between gap-2 rounded-(--radius) px-2.5 py-1.5 text-xs text-popover-foreground focus:bg-muted selected:bg-accent selected:text-accent-foreground disabled:opacity-40"
+      itemClass="group flex-row items-center justify-between gap-2 rounded-(--radius) px-2.5 py-1.5 text-xs text-popover-foreground focus:bg-muted selected:bg-accent selected:text-accent-foreground"
       renderItem={(entry) => (
         <View class="flex-row flex-1 items-center justify-between gap-2">
           <Text class="truncate text-xs font-medium text-popover-foreground group-selected:text-accent-foreground">
@@ -135,7 +106,7 @@ export function Select(props: {
       )}
       trigger={
         <View
-          class={`flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/65 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-45 ${
+          class={`flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/65 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 ${
             size() === "xs"
               ? "min-h-6 px-2.5"
               : size() === "sm"
@@ -163,10 +134,8 @@ export function Toggle(props: {
   label?: string;
   accessibilityLabel: string;
   tooltip?: string;
-  disabled?: boolean;
-  size?: ControlSize;
+  size?: "xs" | "sm";
   testID?: string;
-  class?: string;
 }) {
   const size = () => props.size ?? "sm";
   const boxClass = () => {
@@ -181,12 +150,11 @@ export function Toggle(props: {
   return (
     <BaseToggle
       pressed={props.pressed}
-      disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel}
       testID={props.testID}
       tooltip={props.tooltip ? <Tooltip text={props.tooltip} /> : undefined}
       onChange={({ pressed }) => props.onChange(pressed)}
-      class={`group flex-row items-center justify-center bg-transparent hover:bg-muted active:bg-secondary aria-pressed:bg-accent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-40 ${motionClass.iconControl} ${boxClass()} ${props.class ?? ""}`}
+      class={`group flex-row items-center justify-center bg-transparent hover:bg-muted active:bg-secondary aria-pressed:bg-accent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 ${motionClass.iconControl} ${boxClass()}`}
     >
       <If when={props.icon}>
         {(name) => (
@@ -205,24 +173,6 @@ export function Toggle(props: {
         )}
       </If>
     </BaseToggle>
-  );
-}
-
-/** Styled ToggleGroup wrapping `nsh/base`'s ToggleGroup. */
-export function ToggleGroup(props: {
-  axis?: "horizontal" | "vertical";
-  disabled?: boolean;
-  class?: string;
-  children: JSX.Element;
-}) {
-  return (
-    <BaseToggleGroup
-      axis={props.axis ?? "horizontal"}
-      disabled={props.disabled}
-      class={`flex-row items-center gap-0.5 ${props.class ?? ""}`}
-    >
-      {props.children}
-    </BaseToggleGroup>
   );
 }
 
@@ -265,7 +215,6 @@ export function ToolbarSeparator() {
 /** Segmented / Pill Tabs wrapping `nsh/base`'s Tabs with native spring sliding indicator. */
 export function SegmentedTabs(props: {
   accessibilityLabel: string;
-  class?: string;
   children: JSX.Element;
 }) {
   return (
@@ -273,7 +222,7 @@ export function SegmentedTabs(props: {
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
       indicatorClass="inset-y-0.5 rounded-(--radius-sm) bg-background shadow-xs"
-      class={`self-start flex-row items-center rounded-(--radius) bg-muted/70 p-0.5 ${props.class ?? ""}`}
+      class="self-start flex-row items-center rounded-(--radius) bg-muted/70 p-0.5"
     >
       {props.children}
     </BaseTabs>
@@ -284,18 +233,16 @@ export function SegmentedTab(props: {
   label: string;
   icon?: IconName;
   selected: boolean;
-  disabled?: boolean;
   testID?: string;
   onPress: () => void;
 }) {
   return (
     <BaseTab
       selected={props.selected}
-      disabled={props.disabled}
       testID={props.testID}
       onPress={props.onPress}
       desktop={{ windowDrag: false }}
-      class="group flex-row items-center gap-1.5 rounded-(--radius-sm) px-2.5 py-1 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1 disabled:opacity-40"
+      class="group flex-row items-center gap-1.5 rounded-(--radius-sm) px-2.5 py-1 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
     >
       <If when={props.icon}>
         {(name) => (
@@ -318,7 +265,6 @@ export function SegmentedTab(props: {
 /** Underline document Tabs wrapping `nsh/base`'s Tabs. */
 export function UnderlineTabs(props: {
   accessibilityLabel: string;
-  class?: string;
   children: JSX.Element;
 }) {
   return (
@@ -326,7 +272,7 @@ export function UnderlineTabs(props: {
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
       indicatorClass="bottom-0 h-[2px] bg-primary rounded-(--radius-full)"
-      class={`flex-row items-center ${props.class ?? ""}`}
+      class="flex-row items-center"
     >
       {props.children}
     </BaseTabs>
@@ -356,16 +302,13 @@ export function SheetTab(props: {
   );
 }
 
-export type BadgeTone = "neutral" | "primary" | "info" | "tip" | "success" | "warning" | "danger" | "example";
+type BadgeTone = "neutral" | "primary" | "info" | "success" | "example";
 
 const BADGE_CLASSES: Record<BadgeTone, string> = {
   neutral: "bg-muted/85 text-muted-foreground",
   primary: "bg-accent text-accent-foreground",
   info: "bg-info-soft text-info",
-  tip: "bg-tip-soft text-tip",
   success: "bg-success-soft text-success",
-  warning: "bg-warning-soft text-warning",
-  danger: "bg-danger-soft text-danger",
   example: "bg-example-soft text-example",
 };
 
@@ -373,27 +316,21 @@ const PAGE_BADGE_CLASSES: Record<BadgeTone, string> = {
   neutral: "bg-page-muted text-page-muted-foreground",
   primary: "bg-page-accent text-page-accent-foreground",
   info: "bg-page-info-soft text-page-info",
-  tip: "bg-page-tip-soft text-page-tip",
   success: "bg-page-success-soft text-page-success",
-  warning: "bg-page-warning-soft text-page-warning",
-  danger: "bg-page-danger-soft text-page-danger",
   example: "bg-page-example-soft text-page-example",
 };
 
-/** Compact semantic Badge (neutral by default; colored tones scarce). */
+/** Compact semantic Badge (colored tones scarce). */
 export function Badge(props: {
   label: string;
-  tone?: BadgeTone;
+  tone: BadgeTone;
   mono?: boolean;
   /** It lies on the document page, which has its own colors. */
   onPage?: boolean;
-  class?: string;
 }) {
-  const tone = () => (props.onPage ? PAGE_BADGE_CLASSES : BADGE_CLASSES)[props.tone ?? "neutral"];
+  const tone = () => (props.onPage ? PAGE_BADGE_CLASSES : BADGE_CLASSES)[props.tone];
   return (
-    <View
-      class={`flex-row items-center rounded-(--radius-sm) px-2 py-0.5 ${tone()} ${props.class ?? ""}`}
-    >
+    <View class={`flex-row items-center rounded-(--radius-sm) px-2 py-0.5 ${tone()}`}>
       <Text
         class={`truncate text-xs font-medium ${props.mono ? "font-mono tabular-nums" : ""}`}
       >
@@ -403,38 +340,20 @@ export function Badge(props: {
   );
 }
 
-/** Hairline Separator using theme border token. */
-export function Separator(props: { orientation?: "horizontal" | "vertical"; class?: string }) {
-  return (
-    <View
-      accessibilityElementsHidden
-      class={
-        props.orientation === "vertical"
-          ? `w-px self-stretch bg-border/60 ${props.class ?? ""}`
-          : `h-px w-full bg-border/60 ${props.class ?? ""}`
-      }
-    />
-  );
-}
-
 /** Grouped card Surface with soft rounded elevation and low-contrast tonal separation. */
 export function Surface(props: {
   /** `page`: a block on the document page, which has its own colors. */
-  variant?: "card" | "background" | "muted" | "soft" | "page";
+  variant: "card" | "soft" | "page";
   class?: string;
   children: JSX.Element;
 }) {
   const bg = () => {
-    switch (props.variant ?? "card") {
-      case "background":
-        return "bg-background border border-border/55";
-      case "muted":
-        return "bg-muted/70";
+    switch (props.variant) {
       case "soft":
         return "bg-card/85";
       case "page":
         return "bg-page-card";
-      default:
+      case "card":
         return "bg-card border border-border/45";
     }
   };
@@ -449,10 +368,9 @@ export function EmptyState(props: {
   action?: JSX.Element;
   /** It lies on the document page, which has its own colors. */
   onPage?: boolean;
-  class?: string;
 }) {
   return (
-    <View class={`items-center justify-center gap-3.5 p-8 ${props.class ?? ""}`}>
+    <View class="items-center justify-center gap-3.5 p-8">
       <View class={`size-12 items-center justify-center rounded-(--radius-lg) ${props.onPage ? "bg-page-card" : "bg-card"}`}>
         <Icon name={props.icon} size="lg" tone={props.onPage ? "page-muted-foreground" : "muted-foreground"} />
       </View>
@@ -475,28 +393,12 @@ export function EmptyState(props: {
   );
 }
 
-/** Loading placeholder bar honoring reduced motion. */
-export function Skeleton(props: { class?: string }) {
-  return (
-    <View
-      accessibilityElementsHidden
-      class={`h-4 rounded-(--radius-sm) bg-muted animate-pulse motion-reduce:animate-none ${props.class ?? ""}`}
-    />
-  );
-}
-
 /** Subtle inline loading indicator. */
-export function Spinner(props: { label?: string; class?: string }) {
+export function Spinner(props: { label: string }) {
   return (
-    <View
-      role="progressbar"
-      accessibilityLabel={props.label ?? "Loading"}
-      class={`flex-row items-center gap-2 ${props.class ?? ""}`}
-    >
+    <View role="progressbar" accessibilityLabel={props.label} class="flex-row items-center gap-2">
       <View class="size-3.5 rounded-(--radius-full) border-2 border-border border-t-primary animate-spin motion-reduce:animate-none" />
-      <If when={props.label}>
-        {(lbl) => <Text class="text-xs text-muted-foreground">{lbl()}</Text>}
-      </If>
+      <Text class="text-xs text-muted-foreground">{props.label}</Text>
     </View>
   );
 }

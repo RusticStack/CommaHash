@@ -118,7 +118,7 @@ function CommaHashShell() {
       <TitleBarHeader />
 
       <View class="flex-1 min-h-0">
-        <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
+        <ResizablePanelGroup class="flex-1 min-h-0">
           <ResizablePanel
             size={sidebarWidth()}
             minSize={SIDEBAR_MIN_WIDTH}

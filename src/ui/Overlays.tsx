@@ -13,13 +13,11 @@ import {
 import {
   AlertDialog,
   Button as BaseButton,
-  ContextMenu as BaseContextMenu,
   Dialog as BaseDialog,
   Menu as BaseMenu,
   MenuItem as BaseMenuItem,
   MenuSeparator as BaseMenuSeparator,
   Popover as BasePopover,
-  Sheet as BaseSheet,
   Submenu as BaseSubmenu,
   Toast as BaseToast,
   ToastManager,
@@ -33,19 +31,19 @@ import {
 import { Icon, type ColorToken, type IconName } from "./Icon";
 import { motionClass } from "./motion";
 
-/** Unified popup surface treatment shared across Menu, ContextMenu, Popover, and Select. */
+/** Unified popup surface treatment shared across Menu, Popover, and Select. */
 export const POPUP_SURFACE_CLASS =
   "rounded-(--radius-lg) border border-border/65 bg-popover p-1.5 shadow-xl";
 
-/** Unified MenuItem row class shared across Menu and ContextMenu. */
-export const MENU_ITEM_CLASS =
+/** Unified row class shared across MenuItem and Submenu. */
+const MENU_ITEM_CLASS =
   "group flex-row items-center gap-2.5 rounded-(--radius) px-2.5 py-1.5 text-sm text-popover-foreground hover:bg-muted/75 focus:bg-muted/75 active:bg-secondary disabled:opacity-40 data-destructive:text-destructive data-destructive:hover:bg-danger-soft data-destructive:focus:bg-danger-soft";
 
 /** Tooltip bubble matching the app's unified popover tokens. */
-export function Tooltip(props: { text: string; placement?: Placement }) {
+export function Tooltip(props: { text: string }) {
   return (
     <BaseTooltip
-      placement={props.placement ?? "bottom"}
+      placement="bottom"
       offset={6}
       startingClass={motionClass.tooltipStarting}
       endingClass={motionClass.tooltipEnding}
@@ -56,12 +54,12 @@ export function Tooltip(props: { text: string; placement?: Placement }) {
   );
 }
 
-export interface DialogProps {
+interface DialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
   description?: string;
-  width?: "sm" | "md" | "lg";
+  width?: "sm" | "md";
   children: JSX.Element;
   footer?: JSX.Element;
   testID?: string;
@@ -70,7 +68,6 @@ export interface DialogProps {
 const DIALOG_WIDTH = {
   sm: "w-[380px]",
   md: "w-[480px]",
-  lg: "w-[580px]",
 } as const;
 
 /** Titled modal Dialog wrapping `nsh/base`'s Dialog with focus trapping and desktop/mobile backdrop rules. */
@@ -107,7 +104,6 @@ export function ModalSurface(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accessibilityLabel: string;
-  width?: "md" | "lg";
   children: JSX.Element;
   testID?: string;
 }) {
@@ -119,51 +115,14 @@ export function ModalSurface(props: {
       animation={reduceMotion() ? "none" : "fade"}
       backdropClass={platform.desktop ? "bg-sidebar/60" : "bg-sidebar/75"}
       testID={props.testID}
-      class={`mx-auto mt-20 max-w-full overflow-hidden rounded-(--radius-lg) border border-border/65 bg-popover shadow-xl ${
-        props.width === "lg" ? "w-[620px]" : "w-[520px]"
-      }`}
+      class="mx-auto mt-20 w-[520px] max-w-full overflow-hidden rounded-(--radius-lg) border border-border/65 bg-popover shadow-xl"
     >
       {props.children}
     </BaseDialog>
   );
 }
 
-export interface SheetProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: string;
-  side?: Placement;
-  children: JSX.Element;
-  footer?: JSX.Element;
-}
-
-/** Edge-anchored supplementary Sheet wrapping `nsh/base`'s Sheet. */
-export function Sheet(props: SheetProps) {
-  return (
-    <BaseSheet
-      open={props.open}
-      onOpenChange={(e) => props.onOpenChange(e.open)}
-      side={props.side ?? "right"}
-      accessibilityLabel={props.title}
-      backdropClass="bg-foreground/20"
-      popupClass="w-[380px] max-w-full border-l border-border bg-popover shadow-xl"
-      footer={props.footer}
-      footerClass="flex-row justify-end gap-2 border-t border-border px-4 py-3"
-    >
-      <View class="flex-1 gap-4 p-4">
-        <Text role="header" class="text-base font-semibold text-popover-foreground">
-          {props.title}
-        </Text>
-        {props.children}
-      </View>
-    </BaseSheet>
-  );
-}
-
-export interface MenuProps {
-  open?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  placement?: Placement;
+interface MenuProps {
   align?: Align;
   trigger: JSX.Element;
   children: JSX.Element;
@@ -173,9 +132,7 @@ export interface MenuProps {
 export function Menu(props: MenuProps) {
   return (
     <BaseMenu
-      open={props.open}
-      onOpenChange={(e) => props.onOpenChange?.(e.open)}
-      placement={props.placement ?? "bottom"}
+      placement="bottom"
       align={props.align ?? "start"}
       offset={4}
       popupClass={`min-w-48 ${POPUP_SURFACE_CLASS} ${motionClass.popup}`}
@@ -189,7 +146,7 @@ export function Menu(props: MenuProps) {
   );
 }
 
-export interface MenuItemProps {
+interface MenuItemProps {
   label: string;
   icon?: IconName;
   shortcut?: string;
@@ -230,7 +187,7 @@ export function MenuItem(props: MenuItemProps) {
   );
 }
 
-/** Hairline separator inside Menu / ContextMenu. */
+/** Hairline separator inside Menu. */
 export function MenuSeparator() {
   return <BaseMenuSeparator class="my-1 h-px bg-border" />;
 }
@@ -265,33 +222,11 @@ export function Submenu(props: {
   );
 }
 
-/** Context menu wrapping `nsh/base`'s ContextMenu. */
-export function ContextMenu(props: {
-  trigger: JSX.Element;
-  children: JSX.Element;
-  disabled?: boolean;
-}) {
-  return (
-    <BaseContextMenu
-      disabled={props.disabled}
-      offset={4}
-      popupClass={`min-w-48 ${POPUP_SURFACE_CLASS} ${motionClass.popup}`}
-      popupStartingClass={motionClass.popupStarting}
-      popupEndingClass={motionClass.popupEnding}
-      backdropClass="bg-foreground/30"
-      trigger={props.trigger}
-    >
-      {props.children}
-    </BaseContextMenu>
-  );
-}
-
 /** Anchored contextual Popover wrapping `nsh/base`'s Popover. */
 export function Popover(props: {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   placement?: Placement;
-  align?: Align;
   trigger: JSX.Element;
   children: JSX.Element;
   class?: string;
@@ -301,7 +236,7 @@ export function Popover(props: {
       open={props.open}
       onOpenChange={(e) => props.onOpenChange?.(e.open)}
       placement={props.placement ?? "bottom"}
-      align={props.align ?? "start"}
+      align="start"
       offset={6}
       popupClass={`${POPUP_SURFACE_CLASS} p-3 ${motionClass.popup} ${props.class ?? ""}`}
       popupStartingClass={motionClass.popupStarting}
@@ -379,9 +314,9 @@ export async function confirmAction(options: {
 
 /* ── Toast notification system backed by nsh/base ToastManager + ToastStack ── */
 
-export type ToastTone = "info" | "success" | "warning" | "danger";
+type ToastTone = "info" | "success" | "warning" | "danger";
 
-export interface ToastPayload {
+interface ToastPayload {
   title: string;
   description?: string;
   tone: ToastTone;
@@ -412,7 +347,7 @@ export function showToast(
   return id;
 }
 
-export function dismissToast(id: string): void {
+function dismissToast(id: string): void {
   if (toastManager.dismiss(id)) {
     syncToasts();
   }
