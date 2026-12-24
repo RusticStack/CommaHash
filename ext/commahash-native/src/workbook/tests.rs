@@ -1,6 +1,7 @@
 //! Tests of whole workbooks, through the methods the interface calls.
 
 use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::package::{Package, Rels};
@@ -61,6 +62,12 @@ fn fill(book: &mut Workbook, sheet: u32, from: &str, rows: &[&[&str]]) {
         }
     }
     book.set_cells(sheet, list).unwrap();
+}
+
+/// All workbooks share what was copied last, so only one test at a time copies and pastes.
+fn clipboard() -> MutexGuard<'static, ()> {
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
+    CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[test]
@@ -613,10 +620,12 @@ fn every_change_can_be_undone_and_redone() {
         change("setSheetHidden", |b, _, o| b.set_sheet_hidden(o, true)),
         change("setShowGrid", |b, s, _| b.set_show_grid(s, false)),
         change("copy and paste", |b, s, o| {
+            let _alone = clipboard();
             let text = b.copy(s, cells("A1:D6"), None)?;
             b.paste(o, cells("C3"), text, None)
         }),
         change("cut and paste", |b, s, o| {
+            let _alone = clipboard();
             let text = b.copy(s, cells("B1:C6"), Some(true))?;
             b.paste(o, cells("C3"), text, None)
         }),
@@ -784,6 +793,7 @@ fn a_long_history_goes_back_step_by_step() {
             5 => book.merge(at, range).map(|_| ()),
             6 => book.sort_range(at, range, col, step % 2 == 0, false),
             7 => {
+                let _alone = clipboard();
                 let text = book.copy(at, range, Some(step % 3 == 0)).unwrap();
                 let target = NativeCellRange {
                     row_start: 14,
@@ -829,6 +839,7 @@ fn a_long_history_goes_back_step_by_step() {
 
 #[test]
 fn copied_formulas_adjust_and_other_text_is_typed_in() {
+    let _alone = clipboard();
     let mut book = blank();
     let sheet = first(&book);
     fill(
@@ -875,6 +886,90 @@ fn copied_formulas_adjust_and_other_text_is_typed_in() {
 }
 
 #[test]
+fn results_that_fill_cells_are_copied_once() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(&mut book, sheet, "A1", &[&["3"], &["1"], &["2"]]);
+    put(&mut book, sheet, "C1", "=SORT(A1:A3)");
+    let shown =
+        |book: &Workbook, col: &str| [1, 2, 3].map(|row| text(book, &format!("{col}{row}")));
+    let copied = book.copy(sheet, cells("C1:C3"), None).unwrap();
+    let values = Some(NativePasteMode::Values);
+    book.paste(sheet, cells("E1"), copied.clone(), None)
+        .unwrap();
+    assert_eq!(input(&book, "E1"), "=SORT(C1:C3)");
+    assert_eq!(shown(&book, "E"), ["1", "2", "3"]);
+    book.paste(sheet, cells("G1"), copied.clone(), values)
+        .unwrap();
+    assert_eq!(input(&book, "G1"), "1");
+    assert_eq!(shown(&book, "G"), ["1", "2", "3"]);
+    let mut other = blank();
+    other.paste(sheet, cells("D1"), copied, None).unwrap();
+    assert_eq!(input(&other, "D1"), "=SORT(B1:B3)");
+    // Without the formula there are only its results.
+    let part = book.copy(sheet, cells("C2:C3"), None).unwrap();
+    book.paste(sheet, cells("I2"), part, None).unwrap();
+    assert_eq!(shown(&book, "I"), ["", "2", "3"]);
+}
+
+#[test]
+fn pasting_values_empties_cells_and_keeps_their_looks() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(
+        &mut book,
+        sheet,
+        "A1",
+        &[&["1", "", "3"], &["7", "8%", "9"]],
+    );
+    let copied = book.copy(sheet, cells("A1:C1"), None).unwrap();
+    book.paste(sheet, cells("A2"), copied, Some(NativePasteMode::Values))
+        .unwrap();
+    assert_eq!(["A2", "B2", "C2"].map(|c| text(&book, c)), ["1", "", "3"]);
+    assert_eq!(cell(&book, sheet, "B2").number_format, "0%");
+}
+
+#[test]
+fn a_link_goes_with_the_content_it_was_for() {
+    let _alone = clipboard();
+    let mut book = blank();
+    let sheet = first(&book);
+    fill(&mut book, sheet, "A1", &[&["x", "y", "z"]]);
+    let link = "https://example.com";
+    let linked = |book: &Workbook, a1: &str| cell(book, sheet, a1).link.is_some();
+    for range in ["A3:C3", "A5:C5", "A7:C7", "A9:C9"] {
+        fill(&mut book, sheet, &range[..2], &[&[link, link, link]]);
+    }
+    let copied = book.copy(sheet, cells("A1:B1"), None).unwrap();
+    book.paste(sheet, cells("A3"), copied.clone(), None)
+        .unwrap();
+    assert_eq!(
+        ["A3", "B3", "C3"].map(|c| linked(&book, c)),
+        [false, false, true]
+    );
+    let looks = Some(NativePasteMode::Looks);
+    book.paste(sheet, cells("A5"), copied, looks).unwrap();
+    assert!(linked(&book, "A5"));
+    let cut = book.copy(sheet, cells("A1:B1"), Some(true)).unwrap();
+    book.paste(sheet, cells("A5"), cut, None).unwrap();
+    assert_eq!(
+        ["A5", "B5", "C5"].map(|c| linked(&book, c)),
+        [false, false, true]
+    );
+    book.fill(sheet, cells("B5"), cells("B5:B8")).unwrap();
+    assert_eq!(
+        ["A7", "B7", "C7"].map(|c| linked(&book, c)),
+        [true, false, true]
+    );
+    // Cells that are cut take their link along.
+    let cut = book.copy(sheet, cells("A9"), Some(true)).unwrap();
+    book.paste(sheet, cells("A11"), cut, None).unwrap();
+    assert!(linked(&book, "A11") && !linked(&book, "A9"));
+}
+
+#[test]
 fn filling_continues_series() {
     let mut book = blank();
     let sheet = first(&book);
@@ -902,6 +997,30 @@ fn filling_continues_series() {
         row(&book, 3),
         ["3", "Feb", "Item 2", "28/02/2026", "6", "x"]
     );
+}
+
+#[test]
+fn whole_rows_and_columns_are_filled() {
+    let mut book = blank();
+    let sheet = first(&book);
+    let bold = |book: &mut Workbook, range: &str| {
+        book.set_style(sheet, cells(range), "font.b".to_owned(), "true".to_owned())
+            .unwrap();
+    };
+    fill(&mut book, sheet, "A1", &[&["a", "b"]]);
+    bold(&mut book, "1:1");
+    book.fill_down(sheet, cells("1:500")).unwrap();
+    assert_eq!(text(&book, "B500"), "b");
+    assert!(cell(&book, sheet, "B500").bold && cell(&book, sheet, "Z500").bold);
+    assert!(!cell(&book, sheet, "B501").bold);
+
+    let mut book = blank();
+    fill(&mut book, sheet, "A1", &[&["a"], &["b"]]);
+    bold(&mut book, "A:A");
+    book.fill_right(sheet, cells("A:C")).unwrap();
+    assert_eq!(text(&book, "C2"), "b");
+    assert!(cell(&book, sheet, "C2").bold && cell(&book, sheet, "C900").bold);
+    assert!(!cell(&book, sheet, "D2").bold);
 }
 
 #[test]
@@ -1399,6 +1518,7 @@ fn table_file() -> Vec<u8> {
 
 #[test]
 fn formulas_keep_the_names_of_tables() {
+    let _alone = clipboard();
     let mut book = opened(&table_file()).unwrap();
     let sheet = first(&book);
     let shown = |book: &Workbook| ["E1", "F1", "G1", "C3"].map(|c| text(book, c));
