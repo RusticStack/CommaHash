@@ -1,18 +1,10 @@
-import { MarkdownDoc, SystemNative } from "commahash-native";
+import { CsvSheet, MarkdownDoc, SystemNative } from "commahash-native";
 import { expect, test } from "nsh/test";
 import path from "path";
 import { exportDocxToFile, generateDocxBytes } from "../features/export/docxExporter";
 import { preparePngForPdfAsync } from "../features/export/imageBytes";
 import { exportPdfToFile, generatePdfBytes } from "../features/export/pdfExporter";
 import { iconDataUri } from "../ui/Icon";
-import {
-  CsvSheet,
-  filterAndSortCsvIndices,
-  filterAndSortCsvRows,
-  parseCsv,
-  parseNumericCell,
-  serializeCsv,
-} from "./csv";
 import { classifyDocument, fileUriToPath, pathToFileUri, relativeMarkdownPath } from "./files";
 import {
   computeDocumentStats,
@@ -24,27 +16,6 @@ import {
   toggleTaskInMarkdown,
 } from "./obsidian";
 import { scanVaultDirectory } from "./vaultFs";
-
-test("CSV parser handles quotes, numeric detection, sorting, filtering, and round-trip serialization", () => {
-  const raw = 'Name,Amount,Note\n"Alpha, Inc.",1200,"Line 1\nLine 2"\nBeta,450,Simple\nGamma,2800,"Quoted ""ok"""\n';
-  const doc = parseCsv(raw);
-  expect(doc.headers).toEqual(["Name", "Amount", "Note"]);
-  expect(doc.rows.length).toBe(3);
-  expect(doc.rows[0][0]).toBe("Alpha, Inc.");
-  expect(doc.rows[2][2]).toBe('Quoted "ok"');
-  expect(doc.columns[1].isNumeric).toBe(true);
-  expect(doc.columns[0].isNumeric).toBe(false);
-
-  const sortedDesc = filterAndSortCsvRows(doc.rows, "", { columnIndex: 1, direction: "desc" }, doc.columns);
-  expect(sortedDesc.map((r) => r.cells[0])).toEqual(["Gamma", "Alpha, Inc.", "Beta"]);
-
-  const filtered = filterAndSortCsvRows(doc.rows, "beta", null, doc.columns);
-  expect(filtered.length).toBe(1);
-  expect(filtered[0].sourceIndex).toBe(1);
-
-  const roundTrip = parseCsv(serializeCsv(doc.headers, doc.rows));
-  expect(roundTrip.rows).toEqual(doc.rows);
-});
 
 test("Obsidian frontmatter, callouts, comments, task toggling, and A4 pagination work cleanly", () => {
   const md = [
@@ -201,60 +172,12 @@ test("cross-platform path, URI, and file classification helpers work on Windows,
   expect(relativeMarkdownPath("/vault/Notes", "/vault/assets/arch.png")).toBe("../assets/arch.png");
 });
 
-test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markdown stats match exact semantics", () => {
-  const multilineCsv =
-    '\uFEFFName,Amount,Note\r\n"Acme, Inc.","$1,250.50","Line 1\r\nLine ""2"" here"\r\nBeta,-42.5%,Plain\r\n';
-  const parsed = parseCsv(multilineCsv);
-  expect(parsed.headers).toEqual(["Name", "Amount", "Note"]);
-  expect(parsed.rows.length).toBe(2);
-  expect(parsed.rows[0][0]).toBe("Acme, Inc.");
-  expect(parsed.rows[0][2]).toBe('Line 1\nLine "2" here');
-  expect(parsed.columns[1].isNumeric).toBe(true);
-
-  expect(parseNumericCell("$1,250.50")).toBe(1250.5);
-  expect(parseNumericCell("-42.5%")).toBe(-42.5);
-  expect(parseNumericCell("€3,400")).toBe(3400);
-  expect(parseNumericCell("1.5e3")).toBe(1500);
-  expect(parseNumericCell("not-a-num")).toBeNull();
-
+test("Markdown stats count what is read, and reading chunks keep the numbers of the tasks", () => {
   const md = "---\ntitle: Stats\n---\nHello   world\nSecond line here\n";
   const stats = computeDocumentStats(md);
   expect(stats.words).toBe(5);
   expect(stats.lines).toBe(6);
   expect(stats.readingMinutes).toBe(1);
-
-  // Verify C-native BigUint64Array numeric sort with negatives, -0, extremes, decimals, ties, and empty cells
-  const numCsv = parseCsv(
-    "Item,Val\nA,10.5\nB,-25.25\nC,\nD,10.5\nE,0\nF,1000000.123456\nG,1000000.123457\nH,-0\nI,-1e200\nJ,1e200\nK,\n",
-  );
-  const asc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "asc" }, numCsv.columns);
-  expect(Array.from(asc).map((i) => numCsv.rows[i][0])).toEqual([
-    "I",
-    "B",
-    "E",
-    "H",
-    "A",
-    "D",
-    "F",
-    "G",
-    "J",
-    "C",
-    "K",
-  ]);
-  const desc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "desc" }, numCsv.columns);
-  expect(Array.from(desc).map((i) => numCsv.rows[i][0])).toEqual([
-    "J",
-    "G",
-    "F",
-    "A",
-    "D",
-    "E",
-    "H",
-    "B",
-    "I",
-    "C",
-    "K",
-  ]);
 
   // Verify Reading View section chunking preserves global task offsets and code fences
   const bigMd = [

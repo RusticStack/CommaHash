@@ -1,5 +1,4 @@
-import { ExportNative, type MarkdownDoc, type NativeAssetPair } from "commahash-native";
-import { CsvSheet } from "../../lib/csv";
+import { CsvSheet, ExportNative, type MarkdownDoc, type NativeAssetPair } from "commahash-native";
 import type { DocumentKind } from "../../lib/files";
 
 export interface ExportOptions {
@@ -34,7 +33,7 @@ export function vaultAssetsToPairs(assets?: Map<string, string>): NativeAssetPai
  */
 export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Array> {
   if (options.kind === "csv") {
-    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, options.docPath);
     try {
       const sheet = options.csvSheet ?? ownedSheet!;
       return sheet.exportDocxBytes(
@@ -68,7 +67,7 @@ export async function generateDocxBytes(options: ExportOptions): Promise<Uint8Ar
  */
 export async function exportDocxToFile(options: ExportOptions, outPath: string): Promise<number> {
   if (options.kind === "csv") {
-    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, null, options.docPath);
+    const ownedSheet = options.csvSheet ? null : new CsvSheet(options.content, options.docPath);
     try {
       const sheet = options.csvSheet ?? ownedSheet!;
       return await sheet.exportDocxToFileAsync(

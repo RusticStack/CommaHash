@@ -507,12 +507,6 @@ fn has_extension(path: &str, extension: &str) -> bool {
     found.is_some_and(|e| e.eq_ignore_ascii_case(extension))
 }
 
-/// The name of a file without its folder and extension.
-fn stem_of(path: &str) -> String {
-    let stem = Path::new(path).file_stem();
-    stem.map_or_else(String::new, |s| s.to_string_lossy().into_owned())
-}
-
 /// A sentence as an answer to somebody: it starts with a capital and ends with a period.
 fn sentence(problem: String) -> String {
     let mut chars = problem.chars();
@@ -834,31 +828,6 @@ impl Workbook {
         })
         .await
         .map_err(|e| format!("The workbook could not be made: {e}"))?
-        .map_err(sentence)
-    }
-
-    /// A workbook with one sheet that holds the rows of a CSV or TSV file.
-    pub async fn from_csv_file_async(
-        path: String,
-        day_first: Option<bool>,
-    ) -> Result<Self, String> {
-        blocking(move || {
-            let name = stem_of(&path);
-            let csv = crate::csv::CsvSheet::from_file(path)?;
-            let data = csv.data_ref();
-            let cols = data.columns_slice().len();
-            let titles = data.headers_slice();
-            let rows = (0..=data.row_count_usize()).map(|row| {
-                (0..cols).map(move |col| match row {
-                    0 => titles.get(col).map_or("", String::as_str),
-                    _ => data.cell_str(row - 1, col),
-                })
-            });
-            let engine = rows::from_rows(&name, rows, day_first.unwrap_or(false))?;
-            Ok(Self::started(engine, Original::blank()?, None))
-        })
-        .await
-        .map_err(|e| format!("The file could not be opened: {e}"))?
         .map_err(sentence)
     }
 

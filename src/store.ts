@@ -1,8 +1,7 @@
-import { MarkdownDoc, SystemNative, TextNative, type NativeTextFormat } from "commahash-native";
+import { CsvSheet, MarkdownDoc, SystemNative, TextNative, type NativeTextFormat } from "commahash-native";
 import fs from "fs/promises";
 import { batch, Clipboard, computed, effect, Picker, platform, setColorScheme, signal, Storage, untracked, type Signal } from "nsh";
 import path from "path";
-import { CsvSheet, parseCsv } from "./lib/csv";
 import {
   classifyDocument,
   documentKindLabel,
@@ -168,7 +167,7 @@ interface TabRuntime {
   csvSheet: CsvSheet | null;
   csvVersion: Signal<number>;
   csvSerializationPending: boolean;
-  /** False when a CSV tab was opened directly via CsvSheet.fromFile (avoids 5-10MB QuickJS string). */
+  /** False when a CSV tab was opened directly via CsvSheet.fromFileAsync (avoids 5-10MB QuickJS string). */
   csvContentMaterialized: boolean;
   /** Native Rust arena-backed Markdown document with cached stats, YAML, Reading chunks & A4 pages. */
   mdDoc: MarkdownDoc | null;
@@ -599,7 +598,7 @@ export const tabExternalRevision = (id: string): number => getRuntime(id)?.exter
 export const tabUndoDepth = (id: string): number => getRuntime(id)?.undoDepth() ?? 0;
 export const tabRedoDepth = (id: string): number => getRuntime(id)?.redoDepth() ?? 0;
 
-const EMPTY_CSV_SHEET = new CsvSheet("", null, null);
+const EMPTY_CSV_SHEET = new CsvSheet("", null);
 const EMPTY_MARKDOWN_DOC = new MarkdownDoc("");
 
 function disposeCsvSheet(rt: TabRuntime): void {
@@ -623,7 +622,7 @@ export const tabCsvSheet = (id: string): CsvSheet => {
   // Subscribe callers to CSV version bumps without allocating wrapper objects
   rt.csvVersion();
   if (!rt.csvSheet) {
-    rt.csvSheet = new CsvSheet(rt.content(), null, rt.path());
+    rt.csvSheet = new CsvSheet(rt.content(), rt.path());
   }
   return rt.csvSheet;
 };
@@ -1546,9 +1545,11 @@ export async function openCsvAsWorkbook(tabId: string): Promise<void> {
   const rt = getRuntime(tabId);
   if (rt?.kind() !== "csv") return;
   try {
-    const { headers, rows } = parseCsv(flushTabContent(tabId), undefined, rt.path());
+    flushTabEditorOnly(tabId);
+    const sheet = tabCsvSheet(tabId);
+    const rows = [sheet.headers(), ...sheet.rawRowsRange(0, sheet.rowCount)];
     const { name } = path.parse(rt.title());
-    openNewTab(`${name}.xlsx`, "xlsx", "", await OpenSheet.fromRows([headers, ...rows], name));
+    openNewTab(`${name}.xlsx`, "xlsx", "", await OpenSheet.fromRows(rows, name));
   } catch (err) {
     showToast("Could not make a workbook of this table", {
       description: err instanceof Error ? err.message : String(err),
@@ -1922,7 +1923,7 @@ export function deleteCsvTabColumn(tabId: string, colIndex: number): boolean {
   const rt = getRuntime(tabId);
   if (!rt) return false;
   const sheet = tabCsvSheet(tabId);
-  const header = sheet.headers()[colIndex] ?? "";
+  const header = sheet.headerCell(colIndex);
   const cells = sheet.deleteColumn(colIndex);
   if (!cells) return false;
   commitCsvEdit(rt, [{ kind: "csv-del-col", colIndex, header, cells }]);
