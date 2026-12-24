@@ -580,17 +580,15 @@ fn every_change_can_be_undone_and_redone() {
         }),
         change("fillDown", |b, s, _| b.fill_down(s, cells("B2:D7"))),
         change("fillRight", |b, s, _| b.fill_right(s, cells("B2:G4"))),
-        change("fill", |b, s, _| {
-            b.fill(s, cells("A2:A3"), cells("A2:A7"), None)
-        }),
+        change("fill", |b, s, _| b.fill(s, cells("A2:A3"), cells("A2:A7"))),
         change("sortRange", |b, s, _| {
             b.sort_range(s, cells("A1:D4"), 1, false, true)
         }),
         change("replaceAll", |b, _, _| {
-            b.replace_all("a".to_owned(), "ã".to_owned(), None)
+            b.replace_all("a".to_owned(), "ã".to_owned())
         }),
         change("replace", |b, s, _| {
-            b.replace(s, 1, 0, "Jan".to_owned(), "January".to_owned(), None)
+            b.replace(s, 1, 0, "Jan".to_owned(), "January".to_owned())
         }),
         change("addChart", |b, s, _| {
             let range = Some("A1:B4".to_owned());
@@ -833,8 +831,7 @@ fn filling_continues_series() {
             &["3", "Feb", "Item 2", "28/02/2026", "=A2*2", "x"],
         ],
     );
-    book.fill(sheet, cells("A1:F2"), cells("A1:F4"), None)
-        .unwrap();
+    book.fill(sheet, cells("A1:F2"), cells("A1:F4")).unwrap();
     let row = |book: &Workbook, row: u32| {
         let window = book.window(sheet, row, 1, 0, 6).unwrap();
         window.texts[0].clone()
@@ -844,8 +841,7 @@ fn filling_continues_series() {
         ["7", "Apr", "Item 4", "30/04/2026", "14", "x"]
     );
     book.undo().unwrap();
-    book.fill(sheet, cells("A1:F2"), cells("A1:F4"), Some(true))
-        .unwrap();
+    book.fill_down(sheet, cells("A2:F4")).unwrap();
     assert_eq!(
         row(&book, 3),
         ["3", "Feb", "Item 2", "28/02/2026", "6", "x"]
@@ -897,34 +893,18 @@ fn searching_and_replacing() {
         book.find("SUM(D2".to_owned(), None).unwrap().matches.len(),
         1
     );
-    let limit = NativeFindOptions {
-        limit: Some(2),
-        ..NativeFindOptions::default()
-    };
+    let limit = NativeFindOptions { limit: Some(2) };
     let some = book.find("a".to_owned(), Some(limit)).unwrap();
     assert!(some.more && some.matches.len() == 2);
-    let exact = NativeFindOptions {
-        match_case: Some(true),
-        whole_cell: Some(true),
-        ..NativeFindOptions::default()
-    };
-    assert!(
-        book.find("jan".to_owned(), Some(exact))
-            .unwrap()
-            .matches
-            .is_empty()
-    );
     let done = book
-        .replace_all("vendas".to_owned(), "Compras".to_owned(), None)
+        .replace_all("vendas".to_owned(), "Compras".to_owned())
         .unwrap();
     assert_eq!((done.changed, done.skipped), (0, 1));
     assert!(
-        book.replace(sheet, 1, 3, "B2".to_owned(), "*".to_owned(), None)
+        book.replace(sheet, 1, 3, "B2".to_owned(), "*".to_owned())
             .is_err()
     );
-    let done = book
-        .replace_all("B2".to_owned(), "B3".to_owned(), None)
-        .unwrap();
+    let done = book.replace_all("B2".to_owned(), "B3".to_owned()).unwrap();
     assert_eq!((done.changed, done.skipped), (2, 0));
     assert_eq!(cell(&book, sheet, "D2").input, "=B3-C2");
     book.undo().unwrap();
@@ -1655,13 +1635,8 @@ fn tables_of_text_become_workbooks() {
     use NativeCellKind::{Number, Text};
     assert_eq!(kinds, [Text, Number, Number, Text, Number]);
     put(&mut book, sheet, "C5", "=C2*2");
-    let csv = rows::to_csv(&book.engine, 0, b',');
-    let lines: Vec<&str> = csv.lines().collect();
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0], "Código,Data,Valor,Nota");
-    assert_eq!(lines[3], ",,,");
     // The formula took the format of the cell it names.
-    assert_eq!(lines[4], ",,\"2,469.00\",");
+    assert_eq!(text(&book, "C5"), "2,469.00");
 }
 
 #[test]
@@ -1685,16 +1660,17 @@ fn a_sheet_prints_to_pages() {
         };
         pdf::print(&engine, 0, &setup).unwrap()
     };
+    let pages = |printed: &pdf::Printed| {
+        let page = b"/Type /Page ";
+        let all = printed.bytes.windows(page.len());
+        all.filter(|bytes| bytes == page).count()
+    };
     let upright = print(false, true);
     assert!(upright.bytes.starts_with(b"%PDF-1.4"));
     assert_eq!(upright.missing, 6);
-    assert!(
-        upright.pages >= 4 && upright.pages < 12,
-        "{}",
-        upright.pages
-    );
+    assert!((4..12).contains(&pages(&upright)), "{}", pages(&upright));
     let wide = print(true, true);
-    assert!(wide.pages > upright.pages);
+    assert!(pages(&wide) > pages(&upright));
     let box_text = b"/MediaBox [0 0 841.89 595.28]";
     assert!(wide.bytes.windows(box_text.len()).any(|w| w == box_text));
 }
@@ -1722,15 +1698,16 @@ fn charts_follow_their_cells() {
     book.update_chart(
         id,
         NativeChartChange {
-            by_rows: Some(true),
+            // More columns than rows: every row is a series.
+            range: Some("A1:D3".to_owned()),
             title: Some("Por mês".to_owned()),
             ..NativeChartChange::default()
         },
     )
     .unwrap();
     let data = book.chart_data(id).unwrap();
-    assert_eq!(data.categories, ["Sales", "Cost"]);
-    assert_eq!(data.series.len(), 3);
+    assert_eq!(data.categories, ["Sales", "Cost", "Profit"]);
+    assert_eq!(data.series.len(), 2);
     // Moving and renaming a chart of a file leaves its look alone.
     let mut file = again(&book);
     let chart = file.charts(sheet).unwrap().remove(0);
@@ -1874,7 +1851,6 @@ fn times_of_a_large_sheet() {
         cell(&opened, sheet, "J99999").input,
         cell(&book, sheet, "J99999").input
     );
-    timed("save as CSV", || rows::to_csv(&book.engine, 0, b','));
     let setup = pdf::Setup {
         landscape: false,
         fit_width: true,
@@ -1882,9 +1858,5 @@ fn times_of_a_large_sheet() {
         grid: false,
     };
     let printed = timed("print", || pdf::print(&book.engine, 0, &setup).unwrap());
-    println!(
-        "pdf: {} pages, {} KB",
-        printed.pages,
-        printed.bytes.len() / 1024
-    );
+    println!("pdf: {} KB", printed.bytes.len() / 1024);
 }

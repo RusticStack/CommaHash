@@ -163,7 +163,7 @@ fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
         .map_err(|_| "this could not be calculated; nothing was changed".to_owned())
 }
 
-/// The `si` of a number of items, which the file format limits.
+/// A count as an `i32`, at most `i32::MAX`.
 pub(super) fn to_i32(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }

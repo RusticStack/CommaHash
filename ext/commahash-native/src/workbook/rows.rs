@@ -172,34 +172,3 @@ pub(super) fn place_of_line(engine: &Engine, line: usize, text: &str) -> Option<
     let (col, _) = found.or_else(|| cells.first())?;
     Some((index, row, *col))
 }
-
-/// A sheet as lines of CSV.
-pub(super) fn to_csv(engine: &Engine, index: usize, delimiter: u8) -> String {
-    let lines = lines_of(engine, index);
-    let last_col = lines.iter().filter_map(|(_, line)| Some(line.last()?.0)).max().unwrap_or(0);
-    let mut out = String::new();
-    let mut next_row = 1;
-    let separator = char::from(delimiter);
-    for (row, line) in lines {
-        while next_row < row {
-            (1..last_col).for_each(|_| out.push(separator));
-            out.push('\n');
-            next_row += 1;
-        }
-        let mut next_col = 1;
-        for (col, text) in line {
-            while next_col < col {
-                out.push(separator);
-                next_col += 1;
-            }
-            crate::csv::push_escaped_csv_cell(&mut out, &text, delimiter);
-        }
-        while next_col < last_col {
-            out.push(separator);
-            next_col += 1;
-        }
-        out.push('\n');
-        next_row += 1;
-    }
-    out
-}

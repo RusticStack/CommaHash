@@ -343,8 +343,6 @@ pub(super) fn all() -> Vec<Help> {
         .filter_map(|line| line.split_once(' '))
         .collect();
     let groups = ARGUMENTS.lines().filter_map(|line| line.rsplit_once(": "));
-    // The first group takes nothing.
-    let groups = groups.map(|(arguments, names)| (arguments.trim_start_matches(':'), names));
     let mut list: Vec<Help> = groups
         .flat_map(|(arguments, names)| names.split(' ').map(move |name| (name, arguments.trim())))
         .map(|(name, arguments)| Help {

@@ -254,15 +254,9 @@ pub struct NativeRangeSummary {
     pub max: Option<f64>,
 }
 
-/// Where and how to search.
+/// How to search.
 #[derive(Debug, Clone, PartialEq, Default, JsObject)]
 pub struct NativeFindOptions {
-    /// The id of the only sheet to search. All visible sheets if left out.
-    pub sheet: Option<u32>,
-    /// Whether capital letters matter.
-    pub match_case: Option<bool>,
-    /// Whether the whole cell has to be the text.
-    pub whole_cell: Option<bool>,
     /// The most matches to return.
     pub limit: Option<u32>,
 }
@@ -382,8 +376,6 @@ pub struct NativeChartChange {
     pub range: Option<String>,
     /// Whether the first row or column of the cells names the series.
     pub has_header: Option<bool>,
-    /// Whether every row is a series, instead of every column.
-    pub by_rows: Option<bool>,
     /// Whether the series are on top of each other.
     pub stacked: Option<bool>,
     /// Row of its top left corner, counted from zero.
@@ -420,24 +412,9 @@ pub struct NativeChartData {
     pub series: Vec<NativeChartSeries>,
 }
 
-/// How to print a sheet. The paper is A4.
-#[derive(Debug, Clone, PartialEq, Default, JsObject)]
-pub struct NativePrintOptions {
-    /// Whether the long side of the paper is at the top.
-    pub landscape: Option<bool>,
-    /// Whether all columns are made to fit on one page. They are if left out.
-    pub fit_width: Option<bool>,
-    /// The empty space around the page in millimetres; 15 if left out.
-    pub margin_mm: Option<f64>,
-    /// Whether the lines between the cells are printed.
-    pub show_grid: Option<bool>,
-}
-
 /// What came of printing a sheet.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct NativePrintResult {
-    /// Pages in the file.
-    pub pages: u32,
     /// Size of the file in bytes.
     pub bytes: u64,
     /// Characters the fonts of the PDF do not have, such as Chinese ones; they became `?`.
@@ -505,12 +482,6 @@ impl NativeCellRange {
 fn has_extension(path: &str, extension: &str) -> bool {
     let found = Path::new(path).extension();
     found.is_some_and(|e| e.eq_ignore_ascii_case(extension))
-}
-
-/// The name of a file without its folder and extension.
-fn stem_of(path: &str) -> String {
-    let stem = Path::new(path).file_stem();
-    stem.map_or_else(String::new, |s| s.to_string_lossy().into_owned())
 }
 
 /// A sentence as an answer to somebody: it starts with a capital and ends with a period.
@@ -771,15 +742,11 @@ impl Workbook {
         Some(text)
     }
 
-    fn query(text: &str, options: &NativeFindOptions) -> Result<Query, String> {
+    fn query(text: &str) -> Result<Query, String> {
         if text.is_empty() {
             return Err("There is no text to search for.".to_owned());
         }
-        Ok(Query::new(
-            text,
-            options.match_case.unwrap_or(false),
-            options.whole_cell.unwrap_or(false),
-        ))
+        Ok(Query::new(text))
     }
 }
 
@@ -837,31 +804,6 @@ impl Workbook {
         .map_err(sentence)
     }
 
-    /// A workbook with one sheet that holds the rows of a CSV or TSV file.
-    pub async fn from_csv_file_async(
-        path: String,
-        day_first: Option<bool>,
-    ) -> Result<Self, String> {
-        blocking(move || {
-            let name = stem_of(&path);
-            let csv = crate::csv::CsvSheet::from_file(path)?;
-            let data = csv.data_ref();
-            let cols = data.columns_slice().len();
-            let titles = data.headers_slice();
-            let rows = (0..=data.row_count_usize()).map(|row| {
-                (0..cols).map(move |col| match row {
-                    0 => titles.get(col).map_or("", String::as_str),
-                    _ => data.cell_str(row - 1, col),
-                })
-            });
-            let engine = rows::from_rows(&name, rows, day_first.unwrap_or(false))?;
-            Ok(Self::started(engine, Original::blank()?, None))
-        })
-        .await
-        .map_err(|e| format!("The file could not be opened: {e}"))?
-        .map_err(sentence)
-    }
-
     /// Saves the workbook as .xlsx or .xlsm and returns the size of the file. `active` is the id of
     /// the sheet to show when it is opened again. The old file stays until the new one is complete.
     pub async fn save_to_file_async(
@@ -886,46 +828,20 @@ impl Workbook {
         .map_err(sentence)
     }
 
-    /// Saves the values of one sheet as CSV, or with tabs if the name ends with .tsv, and returns the
-    /// size of the file.
-    pub async fn save_csv_async(
-        this: Instance<Self>,
-        path: String,
-        sheet: u32,
-    ) -> Result<u64, String> {
-        let state = this.with(|w| w.index(sheet).map(|index| (w.engine.snapshot(), index)));
-        let (state, index) = state?;
-        blocking(move || {
-            let engine = state.into_engine(false)?;
-            let delimiter = if has_extension(&path, "tsv") {
-                b'\t'
-            } else {
-                b','
-            };
-            let text = rows::to_csv(&engine, index, delimiter);
-            crate::export::write_bytes_to_file(&path, text.as_bytes())
-        })
-        .await
-        .map_err(|e| format!("The file could not be saved: {e}"))?
-        .map_err(sentence)
-    }
-
-    /// Prints one sheet to a PDF file.
+    /// Prints one sheet to a PDF file with A4 pages.
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         path: String,
         sheet: u32,
-        options: Option<NativePrintOptions>,
     ) -> Result<NativePrintResult, String> {
         let state = this.with(|w| w.index(sheet).map(|index| (w.engine.snapshot(), index)));
         let (state, index) = state?;
-        let options = options.unwrap_or_default();
         blocking(move || {
             let setup = pdf::Setup {
-                landscape: options.landscape.unwrap_or(false),
-                fit_width: options.fit_width.unwrap_or(true),
-                margin_mm: options.margin_mm.unwrap_or(15.0),
-                grid: options.show_grid.unwrap_or(false),
+                landscape: false,
+                fit_width: true,
+                margin_mm: 15.0,
+                grid: false,
             };
             let printed = with_room(move || {
                 let engine = state.into_engine(true)?;
@@ -933,7 +849,6 @@ impl Workbook {
             })?;
             let bytes = crate::export::write_bytes_to_file(&path, &printed.bytes)?;
             Ok(NativePrintResult {
-                pages: count_of(printed.pages),
                 bytes,
                 missing_characters: count_of(printed.missing),
             })
@@ -1567,18 +1482,16 @@ impl Workbook {
     }
 
     /// Continues the cells of `source` over `target`, which contains them, as dragging the corner of
-    /// a selection does. Numbers, dates, names of months and texts like `Item 1` go on counting;
-    /// with `copy` they repeat.
+    /// a selection does. Numbers, dates, names of months and texts like `Item 1` go on counting.
     pub fn fill(
         &mut self,
         sheet: u32,
         source: NativeCellRange,
         target: NativeCellRange,
-        copy: Option<bool>,
     ) -> Result<(), String> {
         let (source, target) = (source.rect()?, target.rect()?);
         self.edit(sheet, target, |e, index| {
-            e.fill(index, source, target, copy.unwrap_or(false))
+            e.fill(index, source, target, false)
         })
     }
 
@@ -1624,22 +1537,16 @@ impl Workbook {
         query: String,
         options: Option<NativeFindOptions>,
     ) -> Result<NativeFindResult, String> {
-        let options = options.unwrap_or_default();
-        let wanted = Self::query(&query, &options)?;
-        let limit = options.limit.unwrap_or(1000).min(MAX_MATCHES);
-        let limit = usize::try_from(limit).unwrap_or(0);
-        let only = options.sheet.map(|id| self.index(id)).transpose()?;
+        let wanted = Self::query(&query)?;
+        let limit = options.unwrap_or_default().limit.unwrap_or(1000);
+        let limit = usize::try_from(limit.min(MAX_MATCHES)).unwrap_or(0);
         let mut result = NativeFindResult {
             matches: Vec::new(),
             more: false,
         };
         let strings = &self.engine.model.workbook.shared_strings;
         for (index, sheet) in self.engine.sheets().iter().enumerate() {
-            let wanted_here = match only {
-                Some(only) => only == index,
-                None => Engine::is_visible(sheet),
-            };
-            if !wanted_here {
+            if !Engine::is_visible(sheet) {
                 continue;
             }
             let engine = &self.engine;
@@ -1713,9 +1620,8 @@ impl Workbook {
         col: u32,
         query: String,
         replacement: String,
-        options: Option<NativeFindOptions>,
     ) -> Result<bool, String> {
-        let wanted = Self::query(&query, &options.unwrap_or_default())?;
+        let wanted = Self::query(&query)?;
         let (row, col) = (row_of(row)?, col_of(col)?);
         self.edit(sheet, Rect::cell(row, col), |e, index| {
             e.replace_in(index, (row, col), &wanted, &replacement)
@@ -1727,14 +1633,11 @@ impl Workbook {
         &mut self,
         query: String,
         replacement: String,
-        options: Option<NativeFindOptions>,
     ) -> Result<NativeReplaceResult, String> {
-        let options = options.unwrap_or_default();
-        let wanted = Self::query(&query, &options)?;
-        let only = options.sheet.map(|id| self.index(id)).transpose()?;
+        let wanted = Self::query(&query)?;
         self.engine
             .change(|e| {
-                let (changed, skipped) = e.replace_all(only, &wanted, &replacement);
+                let (changed, skipped) = e.replace_all(None, &wanted, &replacement);
                 Ok(NativeReplaceResult { changed, skipped })
             })
             .map_err(sentence)
@@ -1930,7 +1833,7 @@ impl Workbook {
                 source: None,
             };
             Self::place_chart(&mut new, &chart)?;
-            Self::compose(e, &mut new, cells, chart.by_rows)?;
+            Self::compose(e, &mut new, cells, None)?;
             e.focus = Some((sheet, Rect::cell(new.at.0, new.at.1)));
             let id = new.id;
             Arc::make_mut(&mut e.extras.charts).push(Arc::new(new));
@@ -1958,15 +1861,11 @@ impl Workbook {
             let other_sort = new.kind != old.kind && (alone(new.kind) || alone(old.kind));
             let anew = change.range.as_ref().is_some_and(|r| *r != old.range)
                 || new.has_header != old.has_header
-                || change.by_rows.is_some()
                 || other_sort;
             if anew {
                 let range = change.range.as_deref().unwrap_or(&old.range);
                 let cells = Self::chart_cells(e, index, range)?;
-                let by_rows = change.by_rows.or_else(|| {
-                    let same = change.range.is_none();
-                    same.then(|| old.is_by_rows())
-                });
+                let by_rows = change.range.is_none().then(|| old.is_by_rows());
                 Self::compose(e, &mut new, cells, by_rows)?;
             } else if (new.kind, new.stacked) != (old.kind, old.stacked) {
                 new.source = None;

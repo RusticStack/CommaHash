@@ -33,7 +33,6 @@ pub(super) struct Setup {
 
 pub(super) struct Printed {
     pub(super) bytes: Vec<u8>,
-    pub(super) pages: usize,
     /// Characters the fonts of the PDF do not have, printed as question marks.
     pub(super) missing: usize,
 }
@@ -108,7 +107,6 @@ pub(super) fn print(engine: &Engine, index: usize, setup: &Setup) -> Result<Prin
     }
     Ok(Printed {
         bytes: crate::export::pdf_from_streams(&streams, (width, height)),
-        pages: streams.len(),
         missing: printer.missing,
     })
 }

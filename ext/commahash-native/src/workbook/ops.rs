@@ -86,10 +86,7 @@ impl Engine {
             return Err("this cell is hidden in a merged cell".to_owned());
         }
         let look = self.look_from(index, row, col, inherited);
-        let has_lines = typed.contains('\n') && !typed.starts_with('=');
-        let style = self.style(look);
-        let shows_lines = style.alignment.is_some_and(|a| a.wrap_text);
-        let as_text = style.num_fmt == "@";
+        let as_text = self.style(look).num_fmt == "@";
         let typed = match typed {
             "" => Typed::Empty,
             text if as_text => Typed::Text {
@@ -98,12 +95,7 @@ impl Engine {
             },
             text => input::read(text, self.day_first),
         };
-        self.put_typed(index, (row, col), typed, look, inherited)?;
-        if has_lines && !shows_lines {
-            let wrap = StyleChange::parse("alignment.wrapText", "true")?;
-            self.set_style(index, Rect::cell(row, col), &wrap)?;
-        }
-        Ok(())
+        self.put_typed(index, (row, col), typed, look, inherited)
     }
 
     pub(super) fn look_from(&self, index: usize, row: i32, col: i32, from: &Inherited) -> i32 {
@@ -1181,24 +1173,17 @@ impl Engine {
 #[derive(Debug, Clone)]
 pub(super) struct Query {
     chars: Vec<char>,
-    match_case: bool,
-    whole: bool,
 }
 
-fn fold(c: char, match_case: bool) -> char {
-    if match_case {
-        c
-    } else {
-        c.to_lowercase().next().unwrap_or(c)
-    }
+/// A letter without the difference between capital and small ones.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 impl Query {
-    pub(super) fn new(text: &str, match_case: bool, whole: bool) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         Self {
-            chars: text.chars().map(|c| fold(c, match_case)).collect(),
-            match_case,
-            whole,
+            chars: text.chars().map(fold).collect(),
         }
     }
 
@@ -1207,7 +1192,7 @@ impl Query {
         let mut chars = text.char_indices();
         for &wanted in &self.chars {
             let (_, c) = chars.next()?;
-            if fold(c, self.match_case) != wanted {
+            if fold(c) != wanted {
                 return None;
             }
         }
@@ -1218,9 +1203,6 @@ impl Query {
         if self.chars.is_empty() {
             return false;
         }
-        if self.whole {
-            return self.at_start(text) == Some(text.len());
-        }
         text.char_indices()
             .any(|(at, _)| self.at_start(&text[at..]).is_some())
     }
@@ -1228,9 +1210,6 @@ impl Query {
     fn replace(&self, text: &str, with: &str) -> Option<String> {
         if !self.is_in(text) {
             return None;
-        }
-        if self.whole {
-            return (with != text).then(|| with.to_owned());
         }
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
