@@ -412,7 +412,6 @@ export class OpenSheet implements OfficeDocument {
   /* ── The file ── */
 
   async save(filePath: string): Promise<void> {
-    this.commit();
     await this.book.saveToFileAsync(filePath, untracked(this.sheetId));
   }
 

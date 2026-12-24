@@ -173,7 +173,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       head = (session.doc.attrs?.properties as string | null) ?? opened.head;
     }
     lastAppliedBody = bridge.merge(session.getMarkdown());
-    updateTabContent(props.tabId, head + lastAppliedBody, { external: false, recordUndo: false });
+    updateTabContent(props.tabId, head + lastAppliedBody);
   };
 
   registerTabFlush(props.tabId, flushMarkdownToStore);
@@ -248,7 +248,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
 
   const openHref = async (href: string) => {
     if (/^https?:|^mailto:/i.test(href)) await openUrl(href).catch(() => {});
-    else if (!href.startsWith("#")) await openNoteLink(tabPath(props.tabId), href);
+    else await openNoteLink(tabPath(props.tabId), href);
   };
 
   const stopHistory = session.on("transaction", (tr) => {

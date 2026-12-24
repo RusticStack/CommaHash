@@ -24,10 +24,10 @@ async function makeBook(name: string, rows: string[][]): Promise<{ dir: string; 
 }
 
 /** The app with the workbook double-clicked in the file manager. */
-async function openBook(dir: string): Promise<App> {
+async function openBook(dir: string, storage: Record<string, string> = {}): Promise<App> {
   const app = await open("./App.tsx", {
     ...DESKTOP,
-    storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false" },
+    storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false", ...storage },
     modules: { "commahash-native": { "SystemNative.launchFileArgs": [path.join(dir, "Book.xlsx")] } },
   });
   await app.waitFor("label:Close Book.xlsx", SLOW);
@@ -79,6 +79,22 @@ test("typing goes into the cells, formulas count, and the workbook is saved", as
   await saves(app, file, 4, 2, "Item|Price\nPen|5\nBook|10\nTotal|15");
   await app.keyboard.press("mod+z");
   await saves(app, file, 4, 2, "Item|Price\nPen|2\nBook|10\nTotal|12");
+});
+
+test("autosave leaves alone what is being typed in a cell", async () => {
+  const { dir, file } = await makeBook("sheet-autosave", [["1"], ["2"]]);
+  const app = await openBook(dir, { "commahash.autosave": "true" });
+  await goTo(app, "A2");
+  await app.type(FIELD, "5");
+  await app.keyboard.press("enter");
+  await app.type(FIELD, "=SUM(A1");
+  const now = () => textIn(file, 3, 1).catch(() => "");
+  for (let i = 0; i < 100 && (await now()) !== "1\n5\n"; i++) await app.wait(100);
+  expect(await now()).toBe("1\n5\n");
+  await app.type(FIELD, ":A2)");
+  await app.keyboard.press("enter");
+  for (let i = 0; i < 100 && (await now()) !== "1\n5\n6"; i++) await app.wait(100);
+  expect(await now()).toBe("1\n5\n6");
 });
 
 test("typing a formula shows functions to pick from, and what the one being typed takes", async () => {

@@ -395,7 +395,7 @@ export function MarkdownContent(props: {
     onLinkPress: ({ url }) => {
       if (/^https?:|^mailto:/i.test(url)) {
         void openUrl(url).catch(() => {});
-      } else if (!url.startsWith("#")) {
+      } else {
         void openNoteLink(props.docPath, url);
       }
     },

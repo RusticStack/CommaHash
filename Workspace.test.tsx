@@ -28,7 +28,12 @@ async function openVault(dir: string, launched: string[], options: OpenOptions =
     ...DESKTOP,
     ...options,
     storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false", ...options.storage },
-    modules: { "commahash-native": { "SystemNative.launchFileArgs": launched.map((f) => path.join(dir, f)) } },
+    modules: {
+      "commahash-native": {
+        "SystemNative.launchFileArgs": launched.map((f) => path.join(dir, f)),
+        ...options.modules?.["commahash-native"],
+      },
+    },
   });
   await app.waitFor(`label:Close ${launched[0]}`, SLOW);
   return app;
@@ -127,6 +132,33 @@ test("closing the window with unsaved edits asks first", async () => {
   expect(tabsOf(app, "Note.md")).toBe(1);
 });
 
+test("what is typed while a closing tab is saved is saved too", async () => {
+  const dir = await makeVault("closing", { "Note.md": "text\n" });
+  const file = path.join(dir, "Note.md");
+  let finish: (() => void) | undefined;
+  const app = await openVault(dir, ["Note.md"], {
+    storage: { "commahash.autosave": "true" },
+    modules: {
+      "commahash-native": {
+        "TextNative.saveTextAsync": async (target: string, text: string) => {
+          if (!finish) await new Promise<void>((resolve) => (finish = resolve));
+          await fs.writeFile(target, text);
+          return text.length;
+        },
+      },
+    },
+  });
+  await app.press("id:mode-source");
+  await app.waitFor("label:Source editor for Note.md", SLOW);
+  await app.type("label:Source editor for Note.md", "one ");
+  await app.press("label:Close Note.md");
+  await app.waitUntil(() => finish !== undefined, SLOW);
+  await app.type("label:Source editor for Note.md", "two ");
+  finish?.();
+  await app.waitUntil(() => tabsOf(app, "Note.md") === 0, SLOW);
+  expect(await fs.readFile(file, "utf8")).toBe("one two text\n");
+});
+
 test("undo in Source mode stays in its own tab", async () => {
   const dir = await makeVault("undo", { "One.md": "one\n", "Two.md": "two\n" });
   const app = await openVault(dir, ["One.md", "Two.md"]);
@@ -181,6 +213,26 @@ test("a cell chosen while another is being typed stays chosen when the sorted ro
   await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nzulu,first\nbravo,new\ncharlie,third\n");
   await app.keyboard.press("delete");
   await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nzulu,first\nbravo,\ncharlie,third\n");
+});
+
+test("autosave leaves alone what is being typed in a cell", async () => {
+  const dir = await makeVault("autosave-cell", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"], { storage: { "commahash.autosave": "true" } });
+  const has = async (text: string) => {
+    for (let i = 0; i < 200 && (await fs.readFile(file, "utf8")) !== text; i++) await app.wait(50);
+    expect(await fs.readFile(file, "utf8")).toBe(text);
+  };
+  await app.waitFor("text:first", SLOW);
+  await app.press("text:first");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+  await app.keyboard.press("delete");
+  await app.press("text:second");
+  await app.clear("id:csv-cell-editor");
+  await app.type("id:csv-cell-editor", "half");
+  await has("Name,Note\nalpha,\nbravo,second\n");
+  await app.type("id:csv-cell-editor", " done\n");
+  await has("Name,Note\nalpha,\nbravo,half done\n");
 });
 
 test("a pasted block fills cells and adds the rows it needs, as one undo step", async () => {
