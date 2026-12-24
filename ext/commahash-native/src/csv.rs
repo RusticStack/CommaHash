@@ -277,7 +277,7 @@ fn delimiter_to_string(delim: u8) -> String {
 }
 
 /// Parses numeric, currency (`$`, `€`, `£`, `¥`), comma-grouped, percentage, or scientific
-/// notation cells into finite `f64`. Matches `src/lib/csv.ts::parseNumericCell` semantics.
+/// notation cells into finite `f64`.
 #[must_use]
 pub fn parse_numeric_cell(raw: &str) -> Option<f64> {
     let bytes = raw.as_bytes();
@@ -2218,26 +2218,16 @@ impl CsvSheet {
     }
 }
 
-/// Stateless native CSV helpers for direct utility calls and backwards-compatible APIs.
+/// Stateless native CSV helpers.
 #[module]
 pub struct CsvNative;
 
 #[module]
 impl CsvNative {
-    /// Detects delimiter (`","`, `"\t"`, or `";"`) in O(1) time.
-    pub fn detect_delimiter(text: String, file_path: Option<String>) -> String {
-        delimiter_to_string(detect_delimiter_byte(&text, file_path.as_deref()))
-    }
-
     /// The cells of text copied from a spreadsheet or a table: tabs between cells, line breaks between
     /// rows. Text from elsewhere is one cell a line.
     pub fn parse_clipboard(text: String) -> Vec<Vec<String>> {
         parse_clipboard_text(&text)
-    }
-
-    /// Parses a numeric/currency/percentage CSV cell, or `null` if non-numeric.
-    pub fn parse_numeric(value: String) -> Option<f64> {
-        parse_numeric_cell(&value)
     }
 
     /// Parses CSV/TSV text into a plain [`NativeCsvDocument`] snapshot.
@@ -2273,140 +2263,6 @@ impl CsvNative {
             rows,
             columns,
         }
-    }
-
-    /// Serializes headers and rows into RFC 4180 CSV/TSV text.
-    pub fn serialize_csv(
-        headers: Vec<String>,
-        rows: Vec<Vec<String>>,
-        delimiter: Option<String>,
-    ) -> String {
-        let delim = parse_explicit_delimiter(delimiter.as_deref()).unwrap_or(b',');
-        let delim_char = delim as char;
-        let col_count = headers.len();
-        let mut out = String::with_capacity(rows.len() * col_count * 10 + 64);
-
-        for (c, hdr) in headers.iter().enumerate() {
-            if c > 0 {
-                out.push(delim_char);
-            }
-            push_escaped_csv_cell(&mut out, hdr, delim);
-        }
-        out.push('\n');
-
-        for row in &rows {
-            for c in 0..col_count {
-                if c > 0 {
-                    out.push(delim_char);
-                }
-                let val = row.get(c).map_or("", String::as_str);
-                push_escaped_csv_cell(&mut out, val, delim);
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    /// Filters and sorts a plain row matrix in Rust, returning matching source row indices.
-    pub fn filter_and_sort_indices(
-        rows: Vec<Vec<String>>,
-        query: String,
-        sort_col: i32,
-        sort_asc: bool,
-        is_numeric_col: bool,
-    ) -> Vec<u32> {
-        let q = query.trim().to_lowercase();
-        let mut indices: Vec<u32> = if q.is_empty() {
-            (0..rows.len() as u32).collect()
-        } else {
-            let needle = q.as_bytes();
-            let is_ascii_q = q.is_ascii();
-            let mut matched = Vec::new();
-            for (r, cells) in rows.iter().enumerate() {
-                let mut hit = false;
-                for cell in cells {
-                    if is_ascii_q && cell.is_ascii() {
-                        if contains_ascii_ci(cell.as_bytes(), needle) {
-                            hit = true;
-                            break;
-                        }
-                    } else if cell.to_lowercase().contains(&q) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if hit {
-                    matched.push(r as u32);
-                }
-            }
-            matched
-        };
-
-        if sort_col >= 0 && indices.len() > 1 {
-            let col = sort_col as usize;
-            if is_numeric_col {
-                let m = indices.len();
-                let mut num_keys = vec![f64::NAN; m];
-                let mut is_empty = vec![false; m];
-                for (pos, &r) in indices.iter().enumerate() {
-                    let raw = rows[r as usize].get(col).map_or("", String::as_str);
-                    if raw.is_empty() {
-                        is_empty[pos] = true;
-                    } else if let Some(val) = parse_numeric_cell(raw) {
-                        num_keys[pos] = if val == 0.0 { 0.0 } else { val };
-                    } else if raw.trim().is_empty() {
-                        is_empty[pos] = true;
-                    }
-                }
-                let mut order: Vec<u32> = (0..m as u32).collect();
-                order.sort_unstable_by(|&a, &b| {
-                    let ia = a as usize;
-                    let ib = b as usize;
-                    match (is_empty[ia], is_empty[ib]) {
-                        (true, true) => indices[ia].cmp(&indices[ib]),
-                        (true, false) => Ordering::Greater,
-                        (false, true) => Ordering::Less,
-                        (false, false) => {
-                            let na = num_keys[ia];
-                            let nb = num_keys[ib];
-                            let ord = if !na.is_nan() && !nb.is_nan() {
-                                na.total_cmp(&nb)
-                            } else {
-                                let sa = rows[indices[ia] as usize]
-                                    .get(col)
-                                    .map_or("", String::as_str)
-                                    .trim();
-                                let sb = rows[indices[ib] as usize]
-                                    .get(col)
-                                    .map_or("", String::as_str)
-                                    .trim();
-                                cmp_natural_ci(sa, sb)
-                            };
-                            let directed = if sort_asc { ord } else { ord.reverse() };
-                            directed.then_with(|| indices[ia].cmp(&indices[ib]))
-                        }
-                    }
-                });
-                indices = order.into_iter().map(|i| indices[i as usize]).collect();
-            } else {
-                indices.sort_unstable_by(|&ra, &rb| {
-                    let sa = rows[ra as usize].get(col).map_or("", String::as_str).trim();
-                    let sb = rows[rb as usize].get(col).map_or("", String::as_str).trim();
-                    match (sa.is_empty(), sb.is_empty()) {
-                        (true, true) => ra.cmp(&rb),
-                        (true, false) => Ordering::Greater,
-                        (false, true) => Ordering::Less,
-                        (false, false) => {
-                            let ord = cmp_natural_ci(sa, sb);
-                            let directed = if sort_asc { ord } else { ord.reverse() };
-                            directed.then_with(|| ra.cmp(&rb))
-                        }
-                    }
-                });
-            }
-        }
-
-        indices
     }
 }
 

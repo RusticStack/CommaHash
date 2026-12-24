@@ -5,14 +5,7 @@ import { exportDocxToFile, generateDocxBytes } from "../features/export/docxExpo
 import { preparePngForPdfAsync } from "../features/export/imageBytes";
 import { exportPdfToFile, generatePdfBytes } from "../features/export/pdfExporter";
 import { iconDataUri } from "../ui/Icon";
-import {
-  CsvSheet,
-  filterAndSortCsvIndices,
-  filterAndSortCsvRows,
-  parseCsv,
-  parseNumericCell,
-  serializeCsv,
-} from "./csv";
+import { CsvSheet, parseCsv } from "./csv";
 import { classifyDocument, fileUriToPath, pathToFileUri, relativeMarkdownPath } from "./files";
 import {
   computeDocumentStats,
@@ -25,7 +18,7 @@ import {
 } from "./obsidian";
 import { scanVaultDirectory } from "./vaultFs";
 
-test("CSV parser handles quotes, numeric detection, sorting, filtering, and round-trip serialization", () => {
+test("CSV parser handles quotes and numeric detection", () => {
   const raw = 'Name,Amount,Note\n"Alpha, Inc.",1200,"Line 1\nLine 2"\nBeta,450,Simple\nGamma,2800,"Quoted ""ok"""\n';
   const doc = parseCsv(raw);
   expect(doc.headers).toEqual(["Name", "Amount", "Note"]);
@@ -34,16 +27,6 @@ test("CSV parser handles quotes, numeric detection, sorting, filtering, and roun
   expect(doc.rows[2][2]).toBe('Quoted "ok"');
   expect(doc.columns[1].isNumeric).toBe(true);
   expect(doc.columns[0].isNumeric).toBe(false);
-
-  const sortedDesc = filterAndSortCsvRows(doc.rows, "", { columnIndex: 1, direction: "desc" }, doc.columns);
-  expect(sortedDesc.map((r) => r.cells[0])).toEqual(["Gamma", "Alpha, Inc.", "Beta"]);
-
-  const filtered = filterAndSortCsvRows(doc.rows, "beta", null, doc.columns);
-  expect(filtered.length).toBe(1);
-  expect(filtered[0].sourceIndex).toBe(1);
-
-  const roundTrip = parseCsv(serializeCsv(doc.headers, doc.rows));
-  expect(roundTrip.rows).toEqual(doc.rows);
 });
 
 test("Obsidian frontmatter, callouts, comments, task toggling, and A4 pagination work cleanly", () => {
@@ -201,7 +184,7 @@ test("cross-platform path, URI, and file classification helpers work on Windows,
   expect(relativeMarkdownPath("/vault/Notes", "/vault/assets/arch.png")).toBe("../assets/arch.png");
 });
 
-test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markdown stats match exact semantics", () => {
+test("CSV multiline quotes, Markdown stats and reading chunks match exact semantics", () => {
   const multilineCsv =
     '\uFEFFName,Amount,Note\r\n"Acme, Inc.","$1,250.50","Line 1\r\nLine ""2"" here"\r\nBeta,-42.5%,Plain\r\n';
   const parsed = parseCsv(multilineCsv);
@@ -211,50 +194,11 @@ test("optimized CSV multiline quotes, fast numeric parsing, and zero-alloc Markd
   expect(parsed.rows[0][2]).toBe('Line 1\nLine "2" here');
   expect(parsed.columns[1].isNumeric).toBe(true);
 
-  expect(parseNumericCell("$1,250.50")).toBe(1250.5);
-  expect(parseNumericCell("-42.5%")).toBe(-42.5);
-  expect(parseNumericCell("€3,400")).toBe(3400);
-  expect(parseNumericCell("1.5e3")).toBe(1500);
-  expect(parseNumericCell("not-a-num")).toBeNull();
-
   const md = "---\ntitle: Stats\n---\nHello   world\nSecond line here\n";
   const stats = computeDocumentStats(md);
   expect(stats.words).toBe(5);
   expect(stats.lines).toBe(6);
   expect(stats.readingMinutes).toBe(1);
-
-  // Verify C-native BigUint64Array numeric sort with negatives, -0, extremes, decimals, ties, and empty cells
-  const numCsv = parseCsv(
-    "Item,Val\nA,10.5\nB,-25.25\nC,\nD,10.5\nE,0\nF,1000000.123456\nG,1000000.123457\nH,-0\nI,-1e200\nJ,1e200\nK,\n",
-  );
-  const asc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "asc" }, numCsv.columns);
-  expect(Array.from(asc).map((i) => numCsv.rows[i][0])).toEqual([
-    "I",
-    "B",
-    "E",
-    "H",
-    "A",
-    "D",
-    "F",
-    "G",
-    "J",
-    "C",
-    "K",
-  ]);
-  const desc = filterAndSortCsvIndices(numCsv.rows, "", { columnIndex: 1, direction: "desc" }, numCsv.columns);
-  expect(Array.from(desc).map((i) => numCsv.rows[i][0])).toEqual([
-    "J",
-    "G",
-    "F",
-    "A",
-    "D",
-    "E",
-    "H",
-    "B",
-    "I",
-    "C",
-    "K",
-  ]);
 
   // Verify Reading View section chunking preserves global task offsets and code fences
   const bigMd = [
@@ -308,6 +252,23 @@ test("native Rust async CSV loader, vault scanner, and PNG PDF preparation work 
   expect(defaultApps.formats.some((f) => f.ext === ".csv")).toBe(true);
   expect(defaultApps.isDevRuntime).toBe(true);
   expect(Array.isArray(SystemNative.launchFileArgs())).toBe(true);
+});
+
+test("of files with one name, links and embeds find the one nearest the folder's root", async () => {
+  const fs = await import("fs/promises");
+  const dir = path.resolve(".nsh", "test-vaults", `index-${Date.now()}`);
+  const files = ["Archive/Plan.md", "Plan.md", "Beach/Old/Trip.md", "Zoo/Trip.md", "logo.png", "work/logo.png"];
+  for (const file of files) {
+    await fs.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+    await fs.writeFile(path.join(dir, file), "x");
+  }
+  const { noteIndex, assetIndex } = await scanVaultDirectory(dir);
+  expect(noteIndex.get("plan")).toBe(path.join(dir, "Plan.md"));
+  expect(noteIndex.get("plan.md")).toBe(path.join(dir, "Plan.md"));
+  expect(noteIndex.get("archive/plan.md")).toBe(path.join(dir, "Archive", "Plan.md"));
+  expect(noteIndex.get("trip")).toBe(path.join(dir, "Zoo", "Trip.md"));
+  expect(assetIndex.get("logo.png")).toBe(path.join(dir, "logo.png"));
+  expect(assetIndex.get("work/logo.png")).toBe(path.join(dir, "work", "logo.png"));
 });
 
 test("v1.5.0 MarkdownDoc arena, direct-to-disk Rust save/export, and iconDataUri cache work cleanly", async () => {

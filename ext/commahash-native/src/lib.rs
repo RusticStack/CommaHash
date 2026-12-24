@@ -150,13 +150,6 @@ mod bench_tests {
             md232k.len() / 1024
         );
 
-        run_bench("csv10k detectDelimiter", || {
-            let _ = CsvNative::detect_delimiter(csv10k.clone(), None);
-        });
-        run_bench("csv25k detectDelimiter", || {
-            let _ = CsvNative::detect_delimiter(csv25k.clone(), None);
-        });
-
         let mut s10 = CsvSheet::new(String::new(), None, None);
         run_bench("csv10k CsvSheet::new (arena parse)", || {
             s10 = CsvSheet::new(csv10k.clone(), None, None);
