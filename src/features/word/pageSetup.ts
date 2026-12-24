@@ -31,13 +31,33 @@ export function paperOf(page: Paper): (typeof PAPERS)[number] | undefined {
 type Sides<T> = { top: T; bottom: T; left: T; right: T };
 type Margins = Pick<NativeWordPage, "marginTop" | "marginBottom" | "marginLeft" | "marginRight">;
 
-/** Margins typed in centimeters (with a point or a comma), or why they do not work on the paper. */
-export function marginsFrom(typed: Sides<string>, paper: Paper): { margins: Margins | null; error: string | null } {
-  const points = (value: string) => (/^\s*\d+([.,]\d+)?\s*$/.test(value) ? (Number(value.replace(",", ".")) / 2.54) * 72 : Number.NaN);
-  const [top, bottom, left, right] = [typed.top, typed.bottom, typed.left, typed.right].map(points);
+const inCentimeters = (points: number) => String(Math.round((points / 72) * 254) / 100);
+
+/** The margins of a page as the user reads and types them. */
+export function typedMargins(page: Margins): Sides<string> {
+  return {
+    top: inCentimeters(page.marginTop),
+    bottom: inCentimeters(page.marginBottom),
+    left: inCentimeters(page.marginLeft),
+    right: inCentimeters(page.marginRight),
+  };
+}
+
+/** Margins typed in centimeters (with a point or a comma), or why they do not work on the page. */
+export function marginsFrom(typed: Sides<string>, page: Paper & Margins): { margins: Margins | null; error: string | null } {
+  const shown = typedMargins(page);
+  const points = (side: keyof Sides<string>, own: number) => {
+    // One left as it was stays exactly that, also when the text of the file reaches over the edge.
+    if (typed[side] === shown[side]) return own;
+    return /^\s*\d+([.,]\d+)?\s*$/.test(typed[side]) ? (Number(typed[side].replace(",", ".")) / 2.54) * 72 : Number.NaN;
+  };
+  const top = points("top", page.marginTop);
+  const bottom = points("bottom", page.marginBottom);
+  const left = points("left", page.marginLeft);
+  const right = points("right", page.marginRight);
   if ([top, bottom, left, right].some(Number.isNaN)) return { margins: null, error: "Enter the margins as numbers" };
   // An inch is what a line of text needs at least.
-  if (left + right > paper.widthPt - 72 || top + bottom > paper.heightPt - 72) {
+  if (left + right > page.widthPt - 72 || top + bottom > page.heightPt - 72) {
     return { margins: null, error: "These margins leave no room for text" };
   }
   return { margins: { marginTop: top, marginBottom: bottom, marginLeft: left, marginRight: right }, error: null };

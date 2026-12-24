@@ -1,6 +1,7 @@
-import { Text, View, type JSX } from "nsh";
-import { defineExtension, type RichExtension, type RichNodeViewProps } from "nsh/base";
+import { Text, View } from "nsh";
+import type { RichExtension, RichNodeViewProps } from "nsh/base";
 import { Icon } from "../../ui";
+import { KeptBlock, KeptInline, PageBreak } from "./wordSchema";
 
 const ring = (props: RichNodeViewProps) => (props.selected ? "outline-2 outline-page-primary" : "");
 
@@ -43,25 +44,9 @@ function KeptInlineView(props: RichNodeViewProps) {
   );
 }
 
-const kept = (name: string, isInline: boolean, view: (props: RichNodeViewProps) => JSX.Element) =>
-  defineExtension({
-    name,
-    node: {
-      group: isInline ? "inline" : "block",
-      inline: isInline,
-      atom: true,
-      attrs: { id: { default: "" }, label: { default: "" }, text: { default: "" } },
-    },
-    addNodeView: () => view,
-  });
-
 /** How the parts of a Word document that are not text are drawn. */
 export const wordNodeViews: RichExtension[] = [
-  defineExtension({
-    name: "pageBreak",
-    node: { group: "block", atom: true, attrs: { src: { default: null } } },
-    addNodeView: () => PageBreakView,
-  }),
-  kept("docxBlock", false, KeptBlockView),
-  kept("docxInline", true, KeptInlineView),
+  PageBreak.extend({ addNodeView: () => PageBreakView }),
+  KeptBlock.extend({ addNodeView: () => KeptBlockView }),
+  KeptInline.extend({ addNodeView: () => KeptInlineView }),
 ];

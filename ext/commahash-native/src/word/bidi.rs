@@ -6,6 +6,16 @@ pub(super) fn is_rtl(c: char) -> bool {
         && !matches!(c, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
 }
 
+/// Whether a letter is Arabic or of a script like it, after which numbers do not take signs such as `%` along.
+fn is_arabic(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{07BF}' | '\u{0860}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}')
+}
+
+/// Signs that go with the number they stand next to.
+fn is_unit(c: char) -> bool {
+    matches!(c, '#' | '$' | '%' | '°' | '‰' | '\u{A2}'..='\u{A5}' | '\u{20A0}'..='\u{20CF}')
+}
+
 /// The places of a line's signs from left to right, each with whether it runs from right to left.
 pub(super) fn visual(signs: &[char], from_right: bool) -> Vec<(usize, bool)> {
     let base = u8::from(from_right);
@@ -25,6 +35,32 @@ pub(super) fn visual(signs: &[char], from_right: bool) -> Vec<(usize, bool)> {
         } else {
             None
         });
+    }
+    // Signs in a number and next to it are part of it.
+    let number = Some((2, true));
+    let mut after_arabic = false;
+    for at in 0..signs.len() {
+        let c = signs[at];
+        if c.is_alphabetic() {
+            after_arabic = is_arabic(c);
+        }
+        let is_digit = |at: usize| levels[at] == number && signs[at].is_numeric();
+        let joins = match c {
+            '.' | ',' | ':' | '/' | '\u{A0}' | '٫' | '٬' => true,
+            '+' | '-' => !after_arabic,
+            _ => false,
+        };
+        let is_inside =
+            joins && at > 0 && at + 1 < signs.len() && is_digit(at - 1) && is_digit(at + 1);
+        let is_beside = is_unit(c)
+            && !after_arabic
+            && (at > 0 && levels[at - 1] == number
+                || (at..signs.len())
+                    .find(|next| !is_unit(signs[*next]))
+                    .is_some_and(is_digit));
+        if is_inside || is_beside {
+            levels[at] = number;
+        }
     }
     // What stands between two pieces goes with them when they agree, else with the paragraph.
     let mut at = 0;
@@ -147,8 +183,9 @@ fn is_mark(c: char) -> bool {
 }
 
 /// The signs to draw for a text: Arabic letters in the shapes they take, everything else as it is. The second
-/// of each pair is the letter itself, for fonts without the shape.
-pub(super) fn shaped(text: &str) -> Vec<(char, char)> {
+/// of each pair is the letter itself, for fonts without the shape. `has_both` says whether there is a sign for lam
+/// and alef in one.
+pub(super) fn shaped(text: &str, mut has_both: impl FnMut(char) -> bool) -> Vec<(char, char)> {
     let signs: Vec<char> = text.chars().collect();
     if !signs.iter().any(|c| matches!(c, '\u{0600}'..='\u{06FF}')) {
         return signs.into_iter().map(|c| (c, c)).collect();
@@ -175,7 +212,10 @@ pub(super) fn shaped(text: &str) -> Vec<(char, char)> {
                 'ا' => Some(0xFEFB),
                 _ => None,
             });
-        if let Some(sign) = alef.and_then(|first: u32| char::from_u32(first + u32::from(before))) {
+        if let Some(sign) = alef
+            .and_then(|first: u32| char::from_u32(first + u32::from(before)))
+            .filter(|sign| has_both(*sign))
+        {
             out.push((sign, c));
             at += 2;
             continue;
@@ -217,10 +257,40 @@ mod tests {
     }
 
     #[test]
+    fn numbers_keep_their_signs() {
+        for number in [
+            "12.5",
+            "10:30",
+            "1,234.50",
+            "24/12/2026",
+            "1\u{A0}000",
+            "10-20",
+            "50%",
+            "$50",
+            "€1,50",
+        ] {
+            assert_eq!(
+                order(&format!("שלום {number} עולם"), true),
+                format!("םלוע {number} םולש")
+            );
+        }
+        assert_eq!(order("abc שלום 12.5 def", false), "abc 12.5 םולש def");
+        // After Arabic, only what is inside of a number belongs to it.
+        assert_eq!(order("سعر 12.50 ريال", true), "لاير 12.50 رعس");
+        assert_eq!(order("سعر 50%", true), "%50 رعس");
+        // A full stop ends the sentence, not the number.
+        assert_eq!(order("שלום 12.", true), ".12 םולש");
+    }
+
+    #[test]
     fn arabic_letters_join() {
-        let drawn: String = shaped("سلام ab").into_iter().map(|(c, _)| c).collect();
-        assert_eq!(drawn, "\u{FEB3}\u{FEFC}\u{FEE1} ab");
-        let drawn: String = shaped("بيت").into_iter().map(|(c, _)| c).collect();
-        assert_eq!(drawn, "\u{FE91}\u{FEF4}\u{FE96}");
+        let drawn = |text: &str, has_both: bool| -> String {
+            let signs = shaped(text, |_| has_both).into_iter();
+            signs.map(|(c, _)| c).collect()
+        };
+        assert_eq!(drawn("سلام ab", true), "\u{FEB3}\u{FEFC}\u{FEE1} ab");
+        assert_eq!(drawn("بيت", true), "\u{FE91}\u{FEF4}\u{FE96}");
+        // Without the sign for both, lam and alef are drawn one after the other.
+        assert_eq!(drawn("سلام", false), "\u{FEB3}\u{FEE0}\u{FE8E}\u{FEE1}");
     }
 }

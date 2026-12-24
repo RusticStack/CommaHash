@@ -85,6 +85,7 @@ pub struct NativeWordStyle {
 pub struct WordDocument {
     doc: Arc<Document>,
     pictures: Arc<Pictures>,
+    /// The page the file has.
     page: NativeWordPage,
 }
 
@@ -320,6 +321,11 @@ impl WordDocument {
         out
     }
 
+    /// What [`Self::plain_text`] is for the file that saving the editor's document writes.
+    pub fn plain_text_of(&self, doc_json: String) -> Result<String, String> {
+        Ok(Self::from_bytes(self.job(None).docx(&doc_json)?)?.plain_text())
+    }
+
     /// The page most of the document has.
     pub fn page(&self) -> NativeWordPage {
         self.page.clone()
@@ -336,7 +342,7 @@ impl WordDocument {
     }
 
     /// Saves the editor's document into the file it came from or another one, replacing it at once. Returns the
-    /// size of the file. `page` replaces the page the document has; sections with the same page change along.
+    /// size of the file. `page` is another page than [`Self::page`]; sections with the same one change along.
     pub async fn save_to_file_async(
         this: Instance<Self>,
         file_path: String,
@@ -349,7 +355,8 @@ impl WordDocument {
             .map_err(|err| format!("The document could not be saved: {err}"))?
     }
 
-    /// Writes the editor's document as a PDF. Returns the size of the file. `page` as for saving.
+    /// Writes the editor's document as a PDF. Returns the size of the file. `page` is another page than
+    /// [`Self::page`].
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         file_path: String,

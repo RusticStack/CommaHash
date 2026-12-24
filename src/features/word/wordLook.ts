@@ -1,5 +1,6 @@
 import type { NativeWordStyle } from "commahash-native";
 import type { RichDecoration, RichNodeJSON } from "nsh/base";
+import { isLeaf } from "./docWalk";
 import type { WordParagraphAttrs } from "./wordSchema";
 
 /** Points of the screen (1/96 inch) in a point of print (1/72 inch), at 100%. */
@@ -53,7 +54,7 @@ function listLook(styles: WordStyles, list: RichNodeJSON): number {
 }
 
 /** How a paragraph looks on the page, in points of the screen. */
-export interface ParagraphLook {
+interface ParagraphLook {
   fontFamily: string;
   fontSize: number;
   bold: boolean;
@@ -206,8 +207,7 @@ export function wordDecorations(
       return to;
     }
     const isParagraph = node.type === "paragraph" || node.type === "heading";
-    // Without content it is a leaf (an image, a break), which counts one, or a line of text that is empty.
-    if (!node.content && !isParagraph && node.type !== "codeBlock") {
+    if (isLeaf(node)) {
       if (!INLINE.has(node.type)) above = null;
       return at + 1;
     }

@@ -1297,6 +1297,11 @@ fn the_page_is_read_and_changed() {
         "{footer}"
     );
 
+    // Text may reach over the sides of the page, as it does in some files.
+    new.margin_left = -18.0;
+    let bytes = save_with(&doc, Some(new.clone()), &content(&doc));
+    assert_eq!(WordDocument::from_bytes(bytes).expect("opens").page(), new);
+
     new.margin_left = 800.0;
     assert!(new.check().is_err());
 }
@@ -1476,6 +1481,7 @@ fn a_new_document_is_made_from_json() {
         again.plain_text(),
         "\t\n☑ done\n☐ open\nsaid\na = 1\n  b = 2\n\n"
     );
+    assert_eq!(doc.plain_text_of(bare.to_string()), Ok(again.plain_text()));
     let mut shown = content(&again);
     assert_eq!(
         block_with(&mut shown, "paragraph", "said")["attrs"]["styleId"],
@@ -2190,6 +2196,37 @@ fn pictures_go_into_a_pdf() {
     assert!(
         text.contains("/Predictor 15"),
         "a plain PNG goes in as it is"
+    );
+}
+
+#[test]
+fn a_picture_as_high_as_the_page_comes_right_after_its_break() {
+    let doc = WordDocument::create().expect("a new document");
+    let src = format!("data:image/png;base64,{}", base64_of(&pixel()));
+    let json = json!({ "type": "doc", "content": [
+        paragraph("before"), { "type": "pageBreak" },
+        { "type": "paragraph", "content": [{ "type": "image", "attrs": { "src": src, "width": 400, "height": 4000 } }] }] });
+    let Some(pdf) = pdf_of(&doc, None, &json) else {
+        return;
+    };
+    assert_eq!(read_pdf(&pdf).len(), 2);
+}
+
+#[test]
+fn arabic_keeps_its_letters_in_a_font_without_them() {
+    let doc = WordDocument::create().expect("a new document");
+    let text = |marks: Value| json!({ "type": "paragraph", "content": [{ "type": "text", "text": "سلام", "marks": marks }] });
+    let json = json!({ "type": "doc", "content": [
+        text(json!([{ "type": "textStyle", "attrs": { "fontFamily": "Consolas" } }]))] });
+    let Some(pdf) = pdf_of(&doc, None, &json) else {
+        return;
+    };
+    let shown = all_text(&read_pdf(&pdf)[0]);
+    // From left to right: meem, lam with alef, seen. Without any font for them, each is a question mark.
+    let no_font = cfg!(target_os = "linux") && shown.contains("??");
+    assert!(
+        shown.contains("\u{FEE1}\u{FEFC}\u{FEB3}") || no_font,
+        "{shown}"
     );
 }
 
