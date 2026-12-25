@@ -178,14 +178,14 @@ function FrontmatterCard(props: { yaml: string; compact?: boolean }) {
 const IMAGE_MAX_WIDTH = 640;
 
 /** An image in its own proportions, as wide as the note asks. */
-function NoteImage(props: { src: string; alt: string; width?: number }) {
+function NoteImage(props: { src: string; alt: string; width?: number; most?: number }) {
   const natural = resource(
     () => props.src,
     (src) => Image.getSize(src).catch(() => null),
   );
   const box = () => {
     const size = natural();
-    const width = Math.min(IMAGE_MAX_WIDTH, props.width ?? size?.width ?? 520);
+    const width = Math.min(props.most ?? IMAGE_MAX_WIDTH, IMAGE_MAX_WIDTH, props.width ?? size?.width ?? 520);
     return { width, aspectRatio: size?.width && size.height ? size.width / size.height : 16 / 9 };
   };
   return (
@@ -201,7 +201,7 @@ function NoteImage(props: { src: string; alt: string; width?: number }) {
 /** The width that `|300` or `|300x200` behind an image's name asks for. */
 const askedWidth = (hint: string | undefined) => parseInt(hint ?? "", 10) || undefined;
 
-function ObsidianEmbedView(props: { rawInner: string; docPath: string | null; embedded?: boolean }) {
+function ObsidianEmbedView(props: { rawInner: string; docPath: string | null; embedded?: boolean; textWidth?: number }) {
   const parts = () => props.rawInner.split("|");
   const target = () => (parts()[0] ?? "").split("#")[0].trim();
 
@@ -221,7 +221,7 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null; em
     const uri = () => resolveImageSource(target(), props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     return (
       <View class="my-3 gap-1.5">
-        <NoteImage src={uri()} alt={target()} width={askedWidth(parts()[1])} />
+        <NoteImage src={uri()} alt={target()} width={askedWidth(parts()[1])} most={props.textWidth} />
         <Text class="text-xs text-page-muted-foreground/80">{target()}</Text>
       </View>
     );
@@ -283,6 +283,8 @@ export function MarkdownContent(props: {
   includeFrontmatter?: boolean;
   /** It is shown inside another note. */
   embedded?: boolean;
+  /** How wide the text is, where that is fixed. No image is wider. */
+  textWidth?: number;
   onToggleTask?: (press: NativeTaskPress) => void;
   /** The text to mark. */
   marks?: FindMarks | null;
@@ -314,7 +316,7 @@ export function MarkdownContent(props: {
         );
       case "embed": {
         const inner = node.attributes?.["1"] ?? node.text ?? "";
-        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} embedded={props.embedded} />;
+        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} embedded={props.embedded} textWidth={props.textWidth} />;
       }
       case "wikilink": {
         const { target, label } = wikilinkParts(node);
@@ -391,7 +393,7 @@ export function MarkdownContent(props: {
     const width = typeof image.width === "number" ? image.width : askedWidth(altParts[1]);
     return (
       <View class="my-3 gap-1.5">
-        <NoteImage src={resolved} alt={altText} width={width} />
+        <NoteImage src={resolved} alt={altText} width={width} most={props.textWidth} />
         <If when={altText && altText !== "Embedded image"}>
           <Text class="text-xs text-page-muted-foreground/80">{altText}</Text>
         </If>

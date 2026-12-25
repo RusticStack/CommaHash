@@ -26,7 +26,7 @@ All notable changes to **CommaHash** are documented in this file.
 - Nothing is cut off at the end of a page or in a note's tables, and the columns of a CSV table are as wide as their text needs.
 - Letters of every script are in the PDF. A message says so when no font on the computer has a character.
 - Comments stay out. Nested lists, callouts, links, footnotes and image sizes come out as the note shows them.
-- The A4 preview has the same pages as the PDF, and long notes open in it without a wait.
+- The A4 preview has the same pages as the PDF, and long notes open in it without a wait. Its zoom makes the text larger too.
 - Properties over several lines are exported with all their text.
 
 ### Markdown
@@ -41,12 +41,16 @@ All notable changes to **CommaHash** are documented in this file.
 - Long and zoomed documents show whole. Table cells inside form fields show and are saved.
 - Numbers, Arabic letters and page breaks are right in the PDF.
 - Changing a header or footer keeps its pictures and page numbers.
+- Numbered headings show their numbers, and count anew when headings come and go.
+- Long documents are on pages too. They used to be one page without an end.
 
 ### Excel workbooks
 
 - Numbers and dates are read the way your system writes them: with a decimal comma, `1,5` is one and a half.
 - Pasting, moving, filling, sorting and replacing change only the cells they should, and keep formulas and colors.
 - All print areas are printed. Sheets with thousands of hidden rows open quickly.
+- Charts are in the PDF of a sheet, each whole on one page where it fits.
+- Dates of January and February 1900 are the ones Excel shows, in cells and in formulas.
 
 ### Look and keyboard
 
