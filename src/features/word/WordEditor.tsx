@@ -143,6 +143,7 @@ export function WordEditor(props: {
         ref={(ref) => (editor = ref)}
         session={session}
         styles={styles}
+        numbers={props.open.headingNumbers()}
         page={page()}
         zoom={zoom()}
         title={tabTitle(props.tabId)}

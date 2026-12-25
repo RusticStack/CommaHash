@@ -127,10 +127,23 @@ test("what starts a page gets its room, a paragraph and a table alike", async ()
   const styles = indexStyles((await WordDocument.createAsync()).styles());
   const table = { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [line("c")] }] }] };
   const doc = { type: "doc", content: [line("a", { spaceBefore: 6 }), table] } as RichNodeJSON;
-  const drawn = wordDecorations(doc, styles, new Map([[0, 100], [3, 50]]));
+  const drawn = wordDecorations(doc, styles, new Map([[0, { above: 100, bottom: 7 }], [3, { above: 50 }]]));
   const at = (from: number) => drawn.find((one) => one.from === from)!.attrs!.class as string;
-  expect(at(0)).toContain("mt-[108px]");
+  expect(at(0)).toContain("mt-[108px] pb-[7px]");
   expect(at(3)).toBe("mt-[50px]");
+});
+
+test("in a long document no room is between the blocks", async () => {
+  const styles = indexStyles((await WordDocument.createAsync()).styles());
+  const list = { type: "bulletList", content: [{ type: "listItem", content: [line("b", { spaceBefore: 0, spaceAfter: 3 })] }] };
+  const doc = { type: "doc", content: [line("a", { spaceBefore: 6, spaceAfter: 12 }), list] } as RichNodeJSON;
+  const spaces = new Map<number, { before: number; after: number }>();
+  const drawn = wordDecorations(doc, styles, new Map([[0, { top: 100 }]]), new Map(), spaces);
+  const at = (from: number) => drawn.filter((one) => one.from === from).map(({ attrs }) => attrs!.class as string).join(" ");
+  expect(at(0)).toContain("my-0 pt-[108px] pb-[16px]");
+  expect(at(3)).toContain("my-0");
+  expect(at(5)).toContain("mb-[4px]");
+  expect([...spaces]).toEqual([[0, { before: 8, after: 16 }]]);
 });
 
 test("a list is indented once, by what its lines say, and one in it by what is left", async () => {

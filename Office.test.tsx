@@ -139,18 +139,58 @@ test("a copy from Word pastes its text, a picture alone pastes the picture", asy
   expect(await textOf(file)).toContain("Pasted words");
 });
 
-test("a very long document is one page, with its footer below the text", async () => {
+test("a very long document is on pages too, from the first to the last", async () => {
   const dir = await makeFolder("word-long");
-  const lines = Array.from({ length: 400 }, (_, i) => paragraph(`Line ${i + 1}`));
+  const lines = Array.from({ length: 900 }, (_, i) => paragraph(`Line ${i + 1}`));
   await writeWord(path.join(dir, "Long.docx"), lines, { footerText: "Last words" });
   const app = await openFolder(dir, ["Long.docx"]);
-  await app.waitFor("800 words", SLOW);
-  await app.waitUntil(() => app.count("text:Page 1 of 1") === 0, SLOW);
-  const footer = () => app.layout("text:Last words")!.y;
-  await app.waitUntil(() => footer() > 400 * 20, SLOW);
-  const before = footer();
-  await app.wheel(page("Long.docx"), { y: 600 });
-  expect(footer()).toBeLessThan(before - 300);
+  await app.waitFor("1800 words", SLOW);
+  const place = () => {
+    const [, current, total] = /Page (\d+) of (\d+)/.exec(app.texts().join(" ")) ?? [];
+    return { current: Number(current), total: Number(total) };
+  };
+  await app.waitUntil(() => place().total > 20, SLOW);
+  expect(place().current).toBe(1);
+  const { total } = place();
+
+  // The pages follow each other at the same distance.
+  const distance = () => {
+    const [one, two] = [0, 1].map((nth) => app.layout(`text:Last words >> nth=${nth}`)!.y);
+    return Math.round(two - one);
+  };
+  await app.waitUntil(() => distance() > 1000, SLOW);
+  const first = distance();
+  await app.wheel(page("Long.docx"), { y: first * 10 });
+  await app.waitUntil(() => place().current > 8, SLOW);
+  await app.waitUntil(() => distance() === first, SLOW);
+  expect(Math.abs(place().total - total)).toBeLessThan(2);
+
+  for (let i = 0; i < 6 && place().current < place().total; i++) {
+    await app.wheel(page("Long.docx"), { y: first * 10 });
+    await app.wait(300);
+  }
+  await app.waitUntil(() => place().current === place().total, SLOW);
+  expect(app.count(page("Long.docx"))).toBe(1);
+});
+
+test("numbered headings show their numbers, also after a change", async () => {
+  const dir = await makeFolder("word-numbers");
+  const file = path.join(dir, "Numbers.docx");
+  await fs.writeFile(file, await fs.readFile(path.resolve("tools/test-files/numbered.docx")));
+  const app = await openFolder(dir, ["Numbers.docx"]);
+  for (const number of ["1", "1.1", "1.2", "2"]) await app.waitFor(`text:${number}`, SLOW);
+  // The number stands in front of its heading.
+  const [number, first] = [app.layout("text:1.2")!, app.layout("text:Second part")!];
+  expect(number.x + number.width).toBeLessThan(first.x + 1);
+  expect(Math.abs(number.y - first.y)).toBeLessThan(6);
+
+  // One more main heading: those after it are counted anew.
+  await app.press("text:First part");
+  await app.press("label:Paragraph style");
+  await app.press("Heading 1");
+  await app.waitFor("text:2.1", SLOW);
+  await app.waitFor("text:3");
+  expect(app.count("text:1.1")).toBe(0);
 });
 
 test("a page wider than the window starts at its left edge", async () => {

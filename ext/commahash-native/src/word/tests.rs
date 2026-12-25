@@ -1788,6 +1788,33 @@ fn documents_in_a_folder_survive() {
 
 /// How long a long document takes. Run it with --release.
 #[test]
+fn headings_have_the_numbers_of_the_saved_file() {
+    let doc = WordDocument::from_bytes(package(
+        r#"<w:p><w:pPr><w:pStyle w:val="Ttulo1"/></w:pPr><w:r><w:t>One</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Ttulo2"/></w:pPr><w:r><w:t>Two</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Ttulo1"/></w:pPr><w:r><w:t>Three</w:t></w:r></w:p>"#,
+    ))
+    .expect("opens");
+    assert!(doc.has_numbered_headings());
+    let numbers = heading_numbers(&doc.content());
+    assert_eq!(numbers.len(), 3);
+    assert!(
+        numbers.iter().all(|number| !number.is_empty()),
+        "{numbers:?}"
+    );
+
+    // One more in front of the last: it takes that one's number.
+    let mut json: Value = serde_json::from_str(&doc.content()).unwrap();
+    let mut added = json["content"][2].clone();
+    added["attrs"]["src"] = Value::Null;
+    added["content"][0]["text"] = "New".into();
+    json["content"].as_array_mut().unwrap().insert(2, added);
+    let saved = Document::open(doc.job(None).docx(&json.to_string()).unwrap()).unwrap();
+    let after = heading_numbers(&saved.json);
+    assert_eq!(after[..3], numbers[..]);
+    assert_ne!(after[3], numbers[2]);
+    assert!(!WordDocument::create().unwrap().has_numbered_headings());
+}
+
+#[test]
 #[ignore = "measures time"]
 fn a_long_document_is_quick() {
     let words = "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore";

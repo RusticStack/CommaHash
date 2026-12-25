@@ -17,6 +17,10 @@ export interface Pagination {
   /** The room to add above each block, so that it starts where its page does. */
   shifts: number[];
   pages: PageBox[];
+  /** The first block of each page. */
+  starts: number[];
+  /** What is left free at the end of the last page. */
+  rest: number;
 }
 
 /**
@@ -26,23 +30,27 @@ export interface Pagination {
 export function paginate(blocks: FlowBlock[], pageHeight: number, gap: number): Pagination {
   const shifts: number[] = [];
   const pages: PageBox[] = [{ top: 0, height: pageHeight }];
+  const starts = [0];
   let shift = 0;
   let isEmpty = true;
-  for (const { top, bottom, startsPage } of blocks) {
+  let end = 0;
+  for (const [index, { top, bottom, startsPage }] of blocks.entries()) {
     let page = pages[pages.length - 1];
     const overflows = bottom + shift > page.top + page.height + 0.5;
     let added = 0;
     if (!isEmpty && (startsPage || overflows)) {
       page = { top: page.top + page.height + gap, height: pageHeight };
       pages.push(page);
+      starts.push(index);
       added = Math.max(0, page.top - (top + shift));
       shift += added;
     }
     shifts.push(added);
     page.height = Math.max(page.height, bottom + shift - page.top);
     isEmpty = false;
+    end = bottom + shift - page.top;
   }
-  return { shifts, pages };
+  return { shifts, pages, starts, rest: pages[pages.length - 1].height - end };
 }
 
 /** The page a place of the document is on, from 0. */
