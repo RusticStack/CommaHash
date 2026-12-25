@@ -3,7 +3,6 @@
 use std::sync::OnceLock;
 
 use ironcalc_base::expressions::token::Error;
-use ironcalc_base::formatter::dates::date_to_serial_number;
 
 /// How the system of the user writes dates and numbers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -434,7 +433,7 @@ fn read_date(text: &str, day_first: bool) -> Option<(i32, &'static str)> {
     };
     let serial = |day: u32, month: u32, year: i32| {
         ((1..=12).contains(&month) && (1..=31).contains(&day))
-            .then(|| date_to_serial_number(day, month, year).ok())?
+            .then(|| super::early_dates::serial_of(day, month, year))?
     };
 
     if let Some(month) = month(b) {

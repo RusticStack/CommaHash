@@ -2,7 +2,9 @@
 //! PDF. IronCalc calculates; everything a file holds beyond that is kept by the modules here.
 
 mod chart;
+mod chart_pdf;
 mod clip;
+mod early_dates;
 mod engine;
 mod extras;
 mod functions;
@@ -1909,7 +1911,8 @@ impl Workbook {
             .map(|(name, values, across)| NativeChartSeries {
                 name,
                 values,
-                across: Some(across).filter(|a| scatter && !a.is_empty()),
+                // Points without numbers to stand at are counted, as Excel does.
+                across: Some(across).filter(|a| scatter && a.iter().any(Option::is_some)),
             });
         Ok(NativeChartData {
             categories: values.categories,

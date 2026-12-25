@@ -9,6 +9,7 @@ use ironcalc_base::locale::get_locale;
 use ironcalc_base::number_format::{to_excel_precision, to_excel_precision_str};
 use ironcalc_base::types::{Cell, FormulaValue, SpillValue};
 
+use super::early_dates;
 use super::input::{self, Conventions, Typed};
 
 /// The value of a cell, calculated or not.
@@ -61,6 +62,9 @@ pub(super) fn is_money(format: &str) -> bool {
 /// A number as its format shows it, with the color the format gives it.
 pub(super) fn show_number(value: f64, format: &str) -> Formatted {
     match get_locale("en") {
+        Ok(locale) if (0.0..61.0).contains(&value) && is_moment(format) => {
+            early_dates::show(value, format, locale)
+        }
         Ok(locale) => format_number(value, format, locale),
         Err(_) => Formatted {
             text: value.to_string(),
@@ -77,7 +81,7 @@ pub(super) fn show(value: &Value<'_>, format: &str) -> String {
         Value::Number(value) => {
             let shown = show_number(*value, format);
             match shown.error {
-                // Dates before 1900 and formats that make no sense.
+                // Days before the first one and formats that make no sense.
                 Some(_) => plain_number(*value),
                 None => shown.text,
             }
@@ -198,6 +202,8 @@ mod tests {
             (Value::Number(46_053.0), "mmm yy", "2026-01-31"),
             (Value::Number(46_053.5), "dd/mm/yyyy", "2026-01-31 12:00"),
             (Value::Number(0.5), "hh:mm", "12:00"),
+            (Value::Number(15.0), "dd/mm/yyyy", "15/01/1900"),
+            (Value::Number(60.0), "dd/mm/yyyy", "29/02/1900"),
             (Value::Number(1234.5), "#,##0 €", "1234.5"),
             (Value::Text("007"), "general", "'007"),
             (Value::Text("007"), "@", "007"),
@@ -230,6 +236,16 @@ mod tests {
             (1.5, "[h]:mm", "36:00"),
             (-5.0, "0.00", "-5.00"),
             (12.0, "general", "12"),
+            // As Excel counts, with a day that never was.
+            (0.0, "dd/mm/yyyy", "00/01/1900"),
+            (0.75, "yyyy-mm-dd hh:mm", "1900-01-00 18:00"),
+            (0.75, "hh:mm", "18:00"),
+            (1.0, "d mmm yyyy", "1 Jan 1900"),
+            (31.0, "dd/mm/yyyy", "31/01/1900"),
+            (59.0, "dd/mm/yyyy", "28/02/1900"),
+            (60.0, "dd/mm/yyyy", "29/02/1900"),
+            (60.5, "d mmm yyyy hh:mm", "29 Feb 1900 12:00"),
+            (61.0, "dd/mm/yyyy", "01/03/1900"),
         ];
         for (value, format, expected) in cases {
             assert_eq!(show(&Value::Number(value), format), expected, "{format}");

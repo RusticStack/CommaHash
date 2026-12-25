@@ -170,6 +170,50 @@ fn again(book: &Workbook) -> Workbook {
 // --- Formulas -------------------------------------------------------------------------------
 
 #[test]
+fn the_first_days_of_1900_are_counted_as_excel_counts_them() {
+    let mut book = blank();
+    let sheet = first(&book);
+    for (typed, serial) in [
+        ("1/1/1900", "1"),
+        ("28/2/1900", "59"),
+        ("29/2/1900", "60"),
+        ("1/3/1900", "61"),
+        ("1/1/2026", "46023"),
+    ] {
+        put(&mut book, sheet, "A1", typed);
+        put(&mut book, sheet, "B1", "=A1*1&\"\"");
+        assert_eq!(text(&book, "B1"), serial, "{typed}");
+    }
+    put(&mut book, sheet, "A1", "15/1/1900");
+    for (formula, expected) in [
+        ("=DATE(1900,1,1)*1&\"\"", "1"),
+        ("=DATE(1900,3,1)-DATE(1900,2,28)&\"\"", "2"),
+        ("=DATE(2026,1,1)*1&\"\"", "46023"),
+        ("=YEAR(A1)&\"-\"&MONTH(A1)&\"-\"&DAY(A1)", "1900-1-15"),
+        ("=DAY(1)", "1"),
+        ("=YEAR(DATE(1900,1,1))", "1900"),
+        ("=MONTH(EDATE(A1,1))", "2"),
+        ("=DAY(EOMONTH(A1,0))", "31"),
+        ("=EOMONTH(A1,1)*1&\"\"", "59"),
+        ("=TEXT(A1,\"dd/mm/yyyy\")", "15/01/1900"),
+        ("=TEXT(1.5,\"[h]:mm\")", "36:00"),
+        (
+            "=TEXT(DATE(1900,1,EDATE(DATE(1900,1,2),0)),\"d mmm\")",
+            "2 Jan",
+        ),
+        ("=DATEDIF(A1,DATE(1900,2,15),\"d\")", "31"),
+        ("=SUM(1,DAY(\"x\"))", "#VALUE!"),
+    ] {
+        put(&mut book, sheet, "C1", formula);
+        assert_eq!(text(&book, "C1"), expected, "{formula}");
+        assert_eq!(input(&book, "C1"), formula);
+    }
+    // Filled on, days and months go over the end of February.
+    fill(&mut book, sheet, "E1", &[&["28/2/1900"]]);
+    assert_eq!(text(&book, "E1"), "28/02/1900");
+}
+
+#[test]
 fn formulas_calculate() {
     let mut book = blank();
     let sheet = first(&book);
@@ -2013,6 +2057,95 @@ fn a_sheet_prints_to_pages() {
     assert!(pages(&wide) > pages(&upright));
     let box_text = b"/MediaBox [0 0 841.89 595.28]";
     assert!(wide.bytes.windows(box_text.len()).any(|w| w == box_text));
+}
+
+/// What is drawn on each page.
+fn drawn(printed: &pdf::Printed) -> Vec<String> {
+    let start = b"<< /Filter /FlateDecode /Length ";
+    let found = printed.bytes.windows(start.len()).enumerate();
+    let starts = found.filter(|(_, bytes)| bytes == start).map(|(at, _)| at);
+    let pages = starts.map(|at| {
+        let stream = printed.bytes[at..]
+            .windows(7)
+            .position(|bytes| bytes == b"stream\n");
+        let mut out = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::ZlibDecoder::new(&printed.bytes[at + stream.unwrap() + 7..]),
+            &mut out,
+        )
+        .unwrap();
+        out
+    });
+    pages.collect()
+}
+
+#[test]
+fn charts_are_printed_whole_beside_and_below_the_cells() {
+    let mut book = blank();
+    let sheet = first(&book);
+    for (cell, text) in [
+        ("A1", "Month"),
+        ("B1", "Sales"),
+        ("C1", "Cost"),
+        ("A2", "Jan"),
+        ("B2", "120"),
+        ("C2", "80"),
+        ("A3", "Feb"),
+        ("B3", "-30"),
+        ("C3", "70"),
+        ("A4", "Mar"),
+        ("B4", "200"),
+        ("C4", ""),
+    ] {
+        put(&mut book, sheet, cell, text);
+    }
+    let kinds = [
+        NativeChartKind::Column,
+        NativeChartKind::Bar,
+        NativeChartKind::Line,
+        NativeChartKind::Area,
+        NativeChartKind::Pie,
+        NativeChartKind::Scatter,
+    ];
+    for (at, kind) in kinds.into_iter().enumerate() {
+        let chart = NativeChartChange {
+            kind: Some(kind),
+            title: Some(format!("Chart {at}")),
+            range: Some("A1:C4".to_owned()),
+            row: Some(6 + 18 * at as u32),
+            col: Some(1),
+            stacked: Some(at % 2 == 1),
+            ..NativeChartChange::default()
+        };
+        book.add_chart(sheet, chart).unwrap();
+    }
+    let engine = book.engine.snapshot().into_engine(true).unwrap();
+    let setup = pdf::Setup {
+        landscape: false,
+        fit_width: true,
+        margin_mm: 15.0,
+        grid: false,
+    };
+    let printed = pdf::print(&engine, 0, &setup).unwrap();
+    assert_eq!(printed.missing, 0);
+    let drawn = drawn(&printed);
+    assert_eq!(drawn.len(), pages(&printed));
+    // Each is on one page only, with its names and numbers.
+    for at in 0..kinds.len() {
+        let title = format!("(Chart {at}) Tj");
+        let on = drawn.iter().filter(|page| page.contains(&title)).count();
+        assert_eq!(on, 1, "{title}");
+    }
+    let all = drawn.concat();
+    for text in [
+        "(Sales) Tj",
+        "(Cost) Tj",
+        "(Feb) Tj",
+        "(200) Tj",
+        "(62.5%) Tj",
+    ] {
+        assert!(all.contains(text), "{text}");
+    }
 }
 
 fn pages(printed: &pdf::Printed) -> usize {

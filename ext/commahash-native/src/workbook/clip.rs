@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironcalc_base::expressions::token::Error;
-use ironcalc_base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc_base::types::{Cell, MergedCell, Style};
 
+use super::early_dates;
 use super::engine::{Engine, Inherited, to_i32, to_usize};
 use super::extras::Spot;
 use super::input::Typed;
@@ -891,7 +891,7 @@ impl Series {
                 let month = u32::try_from(month.rem_euclid(12) + 1).unwrap_or(1);
                 // The last day of a shorter month stands in for a day it does not have.
                 let days = (28..=*day).rev().chain([*day]);
-                let mut days = days.filter_map(|d| date_to_serial_number(d, month, year).ok());
+                let mut days = days.filter_map(|d| early_dates::serial_of(d, month, year));
                 Some(Content::Number(f64::from(days.next()?)))
             }
             Self::Numbered {
@@ -952,13 +952,7 @@ fn month_series(days: &[f64]) -> Option<Series> {
     }
     let mut parts = Vec::new();
     for day in days {
-        let text = from_excel_date(format!("{day}").parse().ok()?).ok()?;
-        // Year, month and day as in 2026-01-31.
-        let text = text.to_string();
-        let mut pieces = text.split('-');
-        let year: i32 = pieces.next()?.parse().ok()?;
-        let month: i32 = pieces.next()?.parse().ok()?;
-        let day: u32 = pieces.next()?.parse().ok()?;
+        let (year, month, day) = early_dates::date_of(format!("{day}").parse().ok()?)?;
         parts.push((year * 12 + month - 1, day));
     }
     let step = parts[1].0 - parts[0].0;

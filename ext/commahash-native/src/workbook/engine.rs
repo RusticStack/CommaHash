@@ -19,6 +19,7 @@ use ironcalc_base::types::{
     Worksheet,
 };
 
+use super::early_dates;
 use super::extras::{Extras, Spot, shift_pivot, shift_table};
 use super::heights::Heights;
 use super::input::Conventions;
@@ -667,7 +668,9 @@ impl Engine {
             }
             full.push((at, list));
         }
+        let dates = early_dates::adapt(&mut self.model);
         let done = guarded(|| self.model.evaluate());
+        early_dates::restore(&mut self.model, dates);
         for (at, list) in full {
             self.model.workbook.worksheets[at].conditional_formatting = list;
         }
