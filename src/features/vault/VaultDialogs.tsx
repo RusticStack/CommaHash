@@ -1,5 +1,5 @@
 import fs from "fs/promises";
-import { effect, resource, Scroll, signal, Text, View } from "nsh";
+import { resource, Scroll, signal, Text, View } from "nsh";
 import path from "path";
 import type { DocumentKind } from "../../lib/files";
 import { listSubdirectories, pickNativeFolder, safeHomeDir } from "../../lib/vaultFs";
@@ -32,19 +32,14 @@ export function OpenFolderDialog() {
   const sampleVault = path.resolve("sample-vault");
   const hasSampleVault = resource(() => fs.exists(sampleVault));
 
+  let latest = 0;
   const loadSubdirs = async (dir: string) => {
+    const request = ++latest;
     const entries = await listSubdirectories(dir);
-    subdirs.set(entries);
+    // A slow folder may answer after the one the user went to next.
+    if (request === latest) subdirs.set(entries);
   };
-
-  effect(() => {
-    if (openFolderDialogOpen()) {
-      const start = vaultRoot() ?? safeHomeDir();
-      pathDraft.set(start);
-      error.set(null);
-      void loadSubdirs(start);
-    }
-  });
+  void loadSubdirs(pathDraft());
 
   const handleBrowseNative = async () => {
     browsingNative.set(true);
@@ -198,19 +193,11 @@ const NAME_EXAMPLE: Record<DocumentKind, string> = {
   xlsx: "Quarterly Budget.xlsx",
 };
 
-/** Create New File dialog for Markdown, MDX, or CSV inside the current vault. */
+/** Asks for the name and the format of a new document in the current folder. */
 export function NewFileDialog() {
   const nameDraft = signal("");
   const kind = signal<DocumentKind>("markdown");
   const tried = signal(false);
-
-  effect(() => {
-    if (newFileDialogOpen()) {
-      nameDraft.set("");
-      kind.set("markdown");
-      tried.set(false);
-    }
-  });
 
   const error = () => (tried() && !nameDraft().trim() ? "Enter a file name." : null);
   const activePath = () => {
@@ -294,25 +281,19 @@ export function NewFileDialog() {
 /** Rename File dialog triggered from the vault context menu. */
 export function RenameFileDialog() {
   const target = () => renameTargetPath();
-  const initialTarget = target();
-  const nameDraft = signal(initialTarget ? path.basename(initialTarget) : "");
+  const nameDraft = signal(path.basename(target() ?? ""));
   const tried = signal(false);
-
-  effect(() => {
-    const p = target();
-    if (p) {
-      nameDraft.set(path.basename(p));
-      tried.set(false);
-    }
-  });
+  const busy = signal(false);
 
   const error = () => (tried() && !nameDraft().trim() ? "Enter a file name." : null);
 
   const submit = async () => {
     tried.set(true);
     const p = target();
-    if (!p || !nameDraft().trim()) return;
+    if (busy() || !p || !nameDraft().trim()) return;
+    busy.set(true);
     const ok = await renameVaultFile(p, nameDraft().trim());
+    busy.set(false);
     if (ok) setRenameTargetPath(null);
   };
 
@@ -327,7 +308,7 @@ export function RenameFileDialog() {
       footer={
         <>
           <Button variant="secondary" label="Cancel" onPress={() => setRenameTargetPath(null)} />
-          <Button variant="primary" label="Rename" onPress={() => void submit()} />
+          <Button variant="primary" label="Rename" disabled={busy()} onPress={() => void submit()} />
         </>
       }
     >

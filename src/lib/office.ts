@@ -5,7 +5,6 @@ import type { DocumentKind } from "./files";
  * text, and what the app does not know in it stays as it was in the file.
  */
 export interface OfficeDocument {
-  readonly kind: OfficeKind;
   /** Saves what is open now. */
   save(filePath: string): Promise<void>;
   /** Writes it as a PDF and gives its size in bytes. */

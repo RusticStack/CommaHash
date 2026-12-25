@@ -10,6 +10,13 @@ export interface InsertableImage {
   alt: string;
 }
 
+/** An image that is not one of the note's files yet. */
+export interface LooseImage {
+  bytes: Uint8Array;
+  mime: string;
+  name?: string;
+}
+
 async function addImage(alt: string, add: () => Promise<NoteImage>): Promise<InsertableImage | null> {
   try {
     const { markdownSrc } = await add();
@@ -38,20 +45,14 @@ export async function addImageFiles(tabId: string, imagePaths: string[]): Promis
 }
 
 /** Saves image data as an image of the tab's note. */
-export async function addImageData(
-  tabId: string,
-  bytes: Uint8Array,
-  mime: string,
-  name?: string,
-): Promise<InsertableImage | null> {
+export async function addImageData(tabId: string, { bytes, mime, name }: LooseImage): Promise<InsertableImage | null> {
   return addImage(name ? getBaseNameWithoutExt(name) : "Pasted image", () =>
     saveImageAsset(vaultRoot(tabPath(tabId)), tabPath(tabId), bytes, mime, name),
   );
 }
 
-/** Saves the image on the clipboard as an image of the tab's note. */
-export async function addClipboardImage(tabId: string): Promise<InsertableImage | null> {
-  let bytes: Uint8Array;
+/** The image on the clipboard. Without one, it tells the user so. */
+export async function readClipboardImage(): Promise<LooseImage | null> {
   try {
     const clip = await Clipboard.readImage();
     if (!clip) {
@@ -62,7 +63,7 @@ export async function addClipboardImage(tabId: string): Promise<InsertableImage 
       });
       return null;
     }
-    bytes = new Uint8Array(await (await fetch(clip.url)).arrayBuffer());
+    return { bytes: new Uint8Array(await (await fetch(clip.url)).arrayBuffer()), mime: "image/png" };
   } catch (err) {
     showToast("Could not read the clipboard", {
       description: err instanceof Error ? err.message : String(err),
@@ -70,5 +71,10 @@ export async function addClipboardImage(tabId: string): Promise<InsertableImage 
     });
     return null;
   }
-  return addImageData(tabId, bytes, "image/png");
+}
+
+/** Saves the image on the clipboard as an image of the tab's note. */
+export async function addClipboardImage(tabId: string): Promise<InsertableImage | null> {
+  const image = await readClipboardImage();
+  return image && addImageData(tabId, image);
 }

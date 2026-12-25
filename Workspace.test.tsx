@@ -28,7 +28,12 @@ async function openVault(dir: string, launched: string[], options: OpenOptions =
     ...DESKTOP,
     ...options,
     storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false", ...options.storage },
-    modules: { "commahash-native": { "SystemNative.launchFileArgs": launched.map((f) => path.join(dir, f)) } },
+    modules: {
+      "commahash-native": {
+        "SystemNative.launchFileArgs": launched.map((f) => path.join(dir, f)),
+        ...options.modules?.["commahash-native"],
+      },
+    },
   });
   await app.waitFor(`label:Close ${launched[0]}`, SLOW);
   return app;
@@ -127,6 +132,33 @@ test("closing the window with unsaved edits asks first", async () => {
   expect(tabsOf(app, "Note.md")).toBe(1);
 });
 
+test("what is typed while a closing tab is saved is saved too", async () => {
+  const dir = await makeVault("closing", { "Note.md": "text\n" });
+  const file = path.join(dir, "Note.md");
+  let finish: (() => void) | undefined;
+  const app = await openVault(dir, ["Note.md"], {
+    storage: { "commahash.autosave": "true" },
+    modules: {
+      "commahash-native": {
+        "TextNative.saveTextAsync": async (target: string, text: string) => {
+          if (!finish) await new Promise<void>((resolve) => (finish = resolve));
+          await fs.writeFile(target, text);
+          return text.length;
+        },
+      },
+    },
+  });
+  await app.press("id:mode-source");
+  await app.waitFor("label:Source editor for Note.md", SLOW);
+  await app.type("label:Source editor for Note.md", "one ");
+  await app.press("label:Close Note.md");
+  await app.waitUntil(() => finish !== undefined, SLOW);
+  await app.type("label:Source editor for Note.md", "two ");
+  finish?.();
+  await app.waitUntil(() => tabsOf(app, "Note.md") === 0, SLOW);
+  expect(await fs.readFile(file, "utf8")).toBe("one two text\n");
+});
+
 test("undo in Source mode stays in its own tab", async () => {
   const dir = await makeVault("undo", { "One.md": "one\n", "Two.md": "two\n" });
   const app = await openVault(dir, ["One.md", "Two.md"]);
@@ -181,6 +213,76 @@ test("a cell chosen while another is being typed stays chosen when the sorted ro
   await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nzulu,first\nbravo,new\ncharlie,third\n");
   await app.keyboard.press("delete");
   await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nzulu,first\nbravo,\ncharlie,third\n");
+});
+
+test("commands use the row a cell was typed in when that moves it in a sorted table", async () => {
+  const dir = await makeVault("moved", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\ncharlie,third\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:bravo", SLOW);
+  await app.rightClick("text:alpha");
+  await app.chooseMenuItem("Sort “Name” Ascending");
+  await app.press("text:alpha");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+
+  // Tab goes to the next cell of the row, wherever the row is now.
+  await app.keyboard.press("f2");
+  await app.waitFor("id:csv-cell-input", SLOW);
+  await app.clear("id:csv-cell-input");
+  await app.type("id:csv-cell-input", "bravo2");
+  await app.keyboard.press("tab");
+  await app.waitFor("R1 · Note", SLOW);
+
+  await app.wait(700); // Or the presses are a double press, which edits the cell.
+  await app.press("text:bravo2");
+  await app.clear("id:csv-cell-editor");
+  await app.type("id:csv-cell-editor", "zulu");
+  await app.press("label:Delete selected row");
+  await saves(app, file, "Name,Note\nbravo,second\ncharlie,third\n");
+});
+
+test("what is typed in a cell stays when the rows are filtered", async () => {
+  const dir = await makeVault("filtered", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\n" });
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:first", SLOW);
+  await app.press("text:first");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+  await app.type("id:csv-cell-editor", "1");
+  await app.type("id:csv-filter-input", "bravo");
+  await app.waitFor("R2 · Note", SLOW);
+  await app.type("id:csv-cell-editor", "2");
+  await saves(app, path.join(dir, "Sheet.csv"), "Name,Note\nalpha,first1\nbravo,second2\n");
+});
+
+test("the right-click menu of a table is for the cell under the pointer", async () => {
+  const dir = await makeVault("menu", { "Sheet.csv": "A,B,C\n1,2,3\n4,5,6\n" });
+  const app = await openVault(dir, ["Sheet.csv"]);
+  await app.waitFor("text:5", SLOW);
+  await app.press("text:3");
+  await app.waitFor("R1 · C", SLOW);
+  await app.rightClick("text:5");
+  await app.chooseMenuItem("Clear cells");
+  await saves(app, path.join(dir, "Sheet.csv"), "A,B,C\n1,2,3\n4,,6\n");
+});
+
+test("autosave leaves alone what is being typed in a cell", async () => {
+  const dir = await makeVault("autosave-cell", { "Sheet.csv": "Name,Note\nalpha,first\nbravo,second\n" });
+  const file = path.join(dir, "Sheet.csv");
+  const app = await openVault(dir, ["Sheet.csv"], { storage: { "commahash.autosave": "true" } });
+  const has = async (text: string) => {
+    for (let i = 0; i < 200 && (await fs.readFile(file, "utf8")) !== text; i++) await app.wait(50);
+    expect(await fs.readFile(file, "utf8")).toBe(text);
+  };
+  await app.waitFor("text:first", SLOW);
+  await app.press("text:first");
+  await app.waitFor("id:csv-cell-editor", SLOW);
+  await app.keyboard.press("delete");
+  await app.press("text:second");
+  await app.clear("id:csv-cell-editor");
+  await app.type("id:csv-cell-editor", "half");
+  await has("Name,Note\nalpha,\nbravo,second\n");
+  await app.type("id:csv-cell-editor", " done\n");
+  await has("Name,Note\nalpha,\nbravo,half done\n");
 });
 
 test("a pasted block fills cells and adds the rows it needs, as one undo step", async () => {
@@ -406,6 +508,26 @@ test("undo in Live mode takes property changes back in turn with the text's", as
   await saves(app, file, note.replace("state: draft\n", "").replace("Start", "xStart"));
 });
 
+test("a property is added to a note without any, and more tags join those there are", async () => {
+  const dir = await makeVault("add-property", { "Note.md": "Start\n" });
+  const file = path.join(dir, "Note.md");
+  const app = await openVault(dir, ["Note.md"]);
+  await app.waitFor("label:Rich editor for Note.md", SLOW);
+  const add = async (tag: string) => {
+    await app.waitFor("label:Property key", SLOW);
+    await app.type("label:Property key", "tags");
+    await app.type("label:Property value", `${tag}\n`);
+    await app.waitUntil(() => app.count("label:Property key") === 0, SLOW);
+  };
+  await app.press("id:live-insert-menu");
+  await app.press("Property…");
+  await add("one");
+  await app.press("label:Expand properties");
+  await app.press("Add property");
+  await add("two");
+  await saves(app, file, "---\ntags:\n  - one\n  - two\n---\n\nStart\n");
+});
+
 test("blank lines in a CSV file stay when the table is saved", async () => {
   const sheet = "A,B\nann,one\n\nbob,two\n\n\ncid,three\n";
   const dir = await makeVault("blank", { "Sheet.csv": sheet });
@@ -474,4 +596,97 @@ test("columns are inserted, renamed and deleted where the user asks", async () =
   await app.keyboard.press("mod+z");
   await app.keyboard.press("mod+z");
   await saves(app, file, "A,New,B\np,,q\nr,,s\n");
+});
+
+test("an export asks before it replaces a file", async () => {
+  const dir = await makeVault("export", { "Note.md": "# Note\n", "Note.pdf": "mine" });
+  const file = path.join(dir, "Note.pdf");
+  const app = await openVault(dir, ["Note.md"]);
+  let answer = "Cancel";
+  const asked: string[] = [];
+  app.onDialog((dialog) => {
+    asked.push(dialog.title ?? "");
+    return answer;
+  });
+  await app.press("id:doc-export-btn");
+  await app.waitFor("id:export-dialog", SLOW);
+  await app.press("id:confirm-export-btn");
+  await app.wait(300);
+  expect(asked).toEqual(["Replace “Note.pdf”?"]);
+  expect(await fs.readFile(file, "utf8")).toBe("mine");
+
+  answer = "Replace";
+  await app.press("id:confirm-export-btn");
+  await app.waitFor("id:reveal-export-btn", SLOW);
+  expect(new TextDecoder().decode((await fs.readFile(file)).subarray(0, 8))).toBe("%PDF-1.4");
+  // The next one asks again.
+  await app.press("id:confirm-export-btn");
+  await app.waitUntil(() => asked.length === 3, SLOW);
+});
+
+test("a checkbox pressed in Reading view is ticked in its own line", async () => {
+  const note = "> - [ ] quoted\n\n- [ ]\n\n%%\n- [ ] hidden\n%%\n\n~~~\n- [ ] code\n~~~\n\n1) [ ] numbered\n";
+  const dir = await makeVault("tasks", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:numbered", SLOW);
+  expect(app.count("role:checkbox")).toBe(2);
+  await app.press("role:checkbox >> nth=1");
+  await saves(app, path.join(dir, "Note.md"), note.replace("1) [ ]", "1) [x]"));
+});
+
+test("a checkbox after ones that the note only seems to have is ticked in its own line", async () => {
+  const note = "> [!todo] Box\n> - [ ] in a box\n\n<!--\n- [ ] in a comment\n-->\n\n- [ ] first\n- [ ] last\n";
+  const dir = await makeVault("seeming-tasks", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:last", SLOW);
+  await app.press(`role:checkbox >> nth=${app.count("role:checkbox") - 1}`);
+  await saves(app, path.join(dir, "Note.md"), note.replace("[ ] last", "[x] last"));
+});
+
+test("a note that the editor cannot read opens in Source and leaves the others alone", async () => {
+  // The Markdown parser of NSH 0.11 fails on a list in a list like this one.
+  const note = "Intro\n\n1. one\n    ```\n- two\n";
+  const dir = await makeVault("unreadable", { "Bad.md": note, "Good.md": "Fine\n" });
+  const app = await openVault(dir, ["Bad.md", "Good.md"]);
+  await app.press("label:Bad.md");
+  await app.waitFor("Live cannot show this document", SLOW);
+  await app.press("id:mode-reading");
+  await app.waitFor("1 min read", SLOW);
+  expect(app.count("Live cannot show this document")).toBe(0);
+  await app.press("id:mode-live");
+  await app.press("Open in Source");
+  await app.waitFor("label:Source editor for Bad.md", SLOW);
+  expect(await fs.readFile(path.join(dir, "Bad.md"), "utf8")).toBe(note);
+  await app.clear("label:Source editor for Bad.md");
+  await app.type("label:Source editor for Bad.md", "Good again");
+  await app.press("id:mode-live");
+  await app.waitFor("label:Rich editor for Bad.md", SLOW);
+  expect(app.count("Live cannot show this document")).toBe(0);
+});
+
+test("more tags join those of a note where they are", async () => {
+  const note = '---\ntags:\n  # work\n  - "007"\n---\n\nText\n';
+  const dir = await makeVault("more-tags", { "Note.md": note });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("label:Expand properties");
+  await app.press("Add property");
+  await app.type("label:Property key", "tags");
+  await app.type("label:Property value", "new, 007");
+  await app.press("Add");
+  await saves(app, path.join(dir, "Note.md"), note.replace('"007"\n', '"007"\n  - new\n'));
+});
+
+test("a note embedded in another shows its text, not its properties and marks", async () => {
+  const dir = await makeVault("embed", {
+    "Note.md": "Before\n\n![[Other]]\n",
+    "Other.md": "---\nsecret: yes\n---\n> [!tip] Callout title\n> Inside [[Third]] ![[Note]]\n",
+  });
+  const app = await openVault(dir, ["Note.md"]);
+  await app.press("id:mode-reading");
+  await app.waitFor("text:Callout title", SLOW);
+  await app.waitFor("text:Third");
+  expect(app.count("text:secret")).toBe(0);
+  expect(app.count("label:Open note")).toBeLessThanOrEqual(1);
 });

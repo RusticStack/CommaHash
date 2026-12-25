@@ -3,7 +3,7 @@ import {
   type NativeDefaultAppsStatus,
   type NativeFileFormatStatus,
 } from "commahash-native";
-import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, Image, Scroll, signal, Text, View } from "nsh";
 import { defaultAppsDialogOpen, setDefaultAppsDialogOpen } from "../../store";
 import {
   Badge,
@@ -97,12 +97,7 @@ export function DefaultAppsDialog() {
     }
   };
 
-  effect(() => {
-    if (defaultAppsDialogOpen()) {
-      feedback.set(null);
-      void loadStatus(false);
-    }
-  });
+  void loadStatus();
 
   const formatsOf = (group: FormatGroup): NativeFileFormatStatus[] =>
     (status()?.formats ?? []).filter((format) => format.group === group);

@@ -2,9 +2,9 @@
 //!
 //! Uses only safe Rust (`unsafe_code = "forbid"`):
 //! - **Windows:** Per-user `HKCU\Software\Classes` + `HKCU\Software\CommaHash\Capabilities` +
-//!   `HKCU\Software\RegisteredApplications` in-process via `winreg` (with distinct embedded
-//!   Markdown Blue and CSV Excel-Green `.ico` format icons written to `%LOCALAPPDATA%\CommaHash\icons`)
-//!   and official `ms-settings:defaultapps?registeredAppUser=CommaHash` deep link.
+//!   `HKCU\Software\RegisteredApplications` in-process via `winreg` (with an embedded `.ico` for each
+//!   kind of document written to `%LOCALAPPDATA%\CommaHash\icons`) and official
+//!   `ms-settings:defaultapps?registeredAppUser=CommaHash` deep link.
 //! - **Linux:** `~/.local/share/applications/dev.commahash.desktop.desktop` + `xdg-mime default`.
 //! - **macOS:** LaunchServices registration (`lsregister`) + LaunchServices preference inspection.
 
@@ -130,8 +130,6 @@ pub struct NativeFileFormatStatus {
 pub struct NativeDefaultAppsStatus {
     /// Current host platform (`"windows"`, `"macos"`, or `"linux"`).
     pub platform: String,
-    /// Resolved executable path that OS file associations will launch.
-    pub executable_path: String,
     /// True when running inside an NSH dev/test runner rather than a packaged CommaHash binary.
     pub is_dev_runtime: bool,
     /// Whether any extension is currently registered by CommaHash.
@@ -145,10 +143,6 @@ pub struct NativeDefaultAppsStatus {
 pub struct NativeRegisterResult {
     /// Whether registration completed without errors.
     pub ok: bool,
-    /// Extensions successfully registered with the OS.
-    pub registered_exts: Vec<String>,
-    /// Extensions where CommaHash is immediately active as the default app.
-    pub default_exts: Vec<String>,
     /// True if Windows 10/11 UserChoice or macOS LaunchServices requires confirming in OS Settings.
     pub needs_os_settings: bool,
     /// Human-readable summary message suitable for toast/inline status display.
@@ -156,7 +150,7 @@ pub struct NativeRegisterResult {
 }
 
 /// Resolves the stable CommaHash executable path (preferring `COMMAHASH_PORTABLE_EXE`
-/// when launched from the single-file Windows portable wrapper).
+/// when launched from the single-file Windows portable wrapper, and the AppImage on Linux).
 fn resolve_executable_path() -> PathBuf {
     if let Ok(portable) = std::env::var("COMMAHASH_PORTABLE_EXE") {
         let p = PathBuf::from(&portable);
@@ -164,7 +158,17 @@ fn resolve_executable_path() -> PathBuf {
             return p;
         }
     }
-    std::env::current_exe().unwrap_or_default()
+    let exe = std::env::current_exe().unwrap_or_default();
+    // An AppImage runs from `APPDIR`, a folder that is gone when it ends. Programs started from another
+    // app's AppImage have these variables too.
+    #[cfg(target_os = "linux")]
+    if let (Some(image), Some(folder)) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+        && exe.starts_with(folder)
+        && Path::new(&image).is_file()
+    {
+        return image.into();
+    }
+    exe
 }
 
 /// Detects whether the current process is an NSH dev/test host rather than packaged CommaHash.
@@ -354,19 +358,36 @@ fn print_file(title: &str) -> Result<PathBuf, String> {
     }
     let name: String = title
         .chars()
-        .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(80)
         .collect();
-    let name = if name.trim().is_empty() { "Document" } else { name.trim() };
+    let name = if name.trim().is_empty() {
+        "Document"
+    } else {
+        name.trim()
+    };
     // A program may still have the last print of the same document open.
     (1..1000)
-        .map(|n| folder.join(if n == 1 { format!("{name}.pdf") } else { format!("{name} ({n}).pdf") }))
+        .map(|n| {
+            folder.join(if n == 1 {
+                format!("{name}.pdf")
+            } else {
+                format!("{name} ({n}).pdf")
+            })
+        })
         .find(|path| !path.exists() || std::fs::remove_file(path).is_ok())
         .ok_or_else(|| "The folder for printing is full.".to_owned())
 }
 
-/// Moves the file to the Recycle Bin (the Trash), from where it can be restored.
-fn move_to_trash(path: &Path) -> Result<(), String> {
+/// Moves the file to the Recycle Bin (the Trash), from where it can be restored. False when its drive has
+/// none: then the file is still there.
+fn move_to_trash(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         return Err("The file no longer exists.".to_owned());
     }
@@ -374,20 +395,31 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const NO_RECYCLE_BIN: &str = "no Recycle Bin";
+        // Network and removable drives have no Recycle Bin: Windows would delete for good without a word.
         // The path goes through the environment, so no character in it is read as PowerShell.
-        run_quietly(
+        let moved = run_quietly(
             Command::new("powershell.exe")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; \
-                     [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:COMMAHASH_TRASH_PATH, \
+                    "$ErrorActionPreference = 'Stop'; $path = $env:COMMAHASH_TRASH_PATH; \
+                     $root = [IO.Path]::GetPathRoot($path); \
+                     if ($root.StartsWith('\\') -or ([IO.DriveInfo]$root).DriveType -ne 'Fixed') { \
+                     [Console]::Error.Write($env:COMMAHASH_NO_RECYCLE_BIN); exit 1 }; \
+                     Add-Type -AssemblyName Microsoft.VisualBasic; \
+                     [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, \
                      'OnlyErrorDialogs', 'SendToRecycleBin')",
                 ])
                 .env("COMMAHASH_TRASH_PATH", path)
+                .env("COMMAHASH_NO_RECYCLE_BIN", NO_RECYCLE_BIN)
                 .creation_flags(CREATE_NO_WINDOW),
-        )
+        );
+        match moved {
+            Err(reason) if reason == NO_RECYCLE_BIN => Ok(false),
+            moved => moved.map(|()| true),
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -400,10 +432,11 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
             "end run",
             &path.to_string_lossy(),
         ]))
+        .map(|()| true)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        run_quietly(Command::new("gio").args(["trash", "--"]).arg(path))
+        run_quietly(Command::new("gio").args(["trash", "--"]).arg(path)).map(|()| true)
     }
 }
 
@@ -482,15 +515,17 @@ mod os_impl {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_NONE};
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_NONE};
     use winreg::{RegKey, RegValue};
 
     use super::{
-        FORMAT_DEFS, NativeDefaultAppsStatus, NativeFileFormatStatus, NativeRegisterResult,
-        find_format_def, is_dev_or_test_exe, resolve_executable_path,
+        FORMAT_DEFS, FormatDef, NativeDefaultAppsStatus, NativeFileFormatStatus,
+        NativeRegisterResult, find_format_def, is_dev_or_test_exe, resolve_executable_path,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const APPLICATION_KEY: &str = r"Software\Classes\Applications\CommaHash.exe";
+    const CAPABILITIES_KEY: &str = r"Software\CommaHash\Capabilities";
 
     /// A file type of Explorer: formats that share a name and an icon.
     struct FileType {
@@ -585,8 +620,8 @@ mod os_impl {
             .map_or(FILE_TYPES[0].prog_id, |file_type| file_type.prog_id)
     }
 
-    fn hkcu_read_str(hkcu: &RegKey, subkey: &str, value_name: &str) -> Option<String> {
-        let key = hkcu.open_subkey_with_flags(subkey, KEY_READ).ok()?;
+    fn read_str(root: &RegKey, subkey: &str, value_name: &str) -> Option<String> {
+        let key = root.open_subkey_with_flags(subkey, KEY_READ).ok()?;
         key.get_value::<String, _>(value_name).ok()
     }
 
@@ -615,12 +650,50 @@ mod os_impl {
         key.set_raw_value(value_name, &empty).is_ok()
     }
 
+    fn hkcu_delete_value(hkcu: &RegKey, subkey: &str, value_name: &str) {
+        if let Ok(key) = hkcu.open_subkey_with_flags(subkey, KEY_SET_VALUE) {
+            let _ = key.delete_value(value_name);
+        }
+    }
+
+    /// Takes back what `set_defaults` writes for a format.
+    fn forget_format(hkcu: &RegKey, def: &FormatDef) {
+        let ext_sub = format!(r"Software\Classes\{}", def.ext);
+        if read_str(hkcu, &ext_sub, "").is_some_and(|prog_id| is_commahash_prog_id(&prog_id)) {
+            hkcu_delete_value(hkcu, &ext_sub, "");
+        }
+        hkcu_delete_value(
+            hkcu,
+            &format!(r"{ext_sub}\OpenWithProgids"),
+            win_prog_id(def.group),
+        );
+        hkcu_delete_value(hkcu, &format!(r"{APPLICATION_KEY}\SupportedTypes"), def.ext);
+        hkcu_delete_value(
+            hkcu,
+            &format!(r"{CAPABILITIES_KEY}\FileAssociations"),
+            def.ext,
+        );
+    }
+
     fn is_commahash_prog_id(prog_id: &str) -> bool {
         let lower = prog_id.to_ascii_lowercase();
         lower.starts_with("commahash.") || lower.contains("commahash.exe") || lower == "commahash"
     }
 
-    fn friendly_handler_name(prog_id: &str) -> String {
+    /// The name in the package of an app from the Store. Its ProgID is only a code.
+    fn store_app_name(prog_id: &str) -> Option<String> {
+        let classes = RegKey::predef(HKEY_CLASSES_ROOT);
+        // Such as `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`.
+        let id = read_str(
+            &classes,
+            &format!(r"{prog_id}\Application"),
+            "AppUserModelID",
+        )?;
+        let (package, _) = id.split_once('_')?;
+        package.rsplit('.').next().map(str::to_owned)
+    }
+
+    pub(super) fn friendly_handler_name(prog_id: &str) -> String {
         if prog_id.is_empty() {
             return String::new();
         }
@@ -628,6 +701,12 @@ mod os_impl {
             return "CommaHash".to_owned();
         }
         let lower = prog_id.to_ascii_lowercase();
+        if lower.starts_with("appx") {
+            return store_app_name(prog_id).map_or_else(
+                || "Another app".to_owned(),
+                |name| friendly_handler_name(&name),
+            );
+        }
         if lower.contains("vscode") || lower.contains("code.exe") {
             return "VS Code".to_owned();
         }
@@ -640,7 +719,7 @@ mod os_impl {
         if lower.contains("notepad++") {
             return "Notepad++".to_owned();
         }
-        if lower.contains("notepad") || lower == "txtfile" || lower.starts_with("appx") {
+        if lower.contains("notepad") || lower == "txtfile" {
             return "Windows Notepad".to_owned();
         }
         if lower.contains("cursor") {
@@ -683,10 +762,10 @@ mod os_impl {
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{}\UserChoice",
                 def.ext
             );
-            let user_choice = hkcu_read_str(&hkcu, &uc_sub, "ProgId").unwrap_or_default();
+            let user_choice = read_str(&hkcu, &uc_sub, "ProgId").unwrap_or_default();
 
             let ext_sub = format!(r"Software\Classes\{}", def.ext);
-            let hkcu_default = hkcu_read_str(&hkcu, &ext_sub, "").unwrap_or_default();
+            let hkcu_default = read_str(&hkcu, &ext_sub, "").unwrap_or_default();
 
             let owp_sub = format!(r"Software\Classes\{}\OpenWithProgids", def.ext);
             let in_cap = cap_key
@@ -724,7 +803,6 @@ mod os_impl {
 
         NativeDefaultAppsStatus {
             platform: "windows".to_owned(),
-            executable_path: exe.to_string_lossy().into_owned(),
             is_dev_runtime: is_dev,
             any_registered,
             formats,
@@ -744,8 +822,6 @@ mod os_impl {
         if is_dev_or_test_exe(&exe) {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "Default app registration is disabled in development/test hosts. Run the packaged CommaHash.exe to register file associations.".to_owned(),
             };
@@ -755,8 +831,6 @@ mod os_impl {
         if !Path::new(exe_str.as_ref()).is_file() {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: format!("Could not locate CommaHash executable at {exe_str}."),
             };
@@ -779,22 +853,25 @@ mod os_impl {
         }
 
         // 2. Register Applications\CommaHash.exe for Windows "Open with" (uses main app icon)
-        let app_sub = r"Software\Classes\Applications\CommaHash.exe";
-        hkcu_set_str(&hkcu, app_sub, "FriendlyAppName", "CommaHash");
-        hkcu_set_str(&hkcu, &format!(r"{app_sub}\DefaultIcon"), "", &app_icon);
+        hkcu_set_str(&hkcu, APPLICATION_KEY, "FriendlyAppName", "CommaHash");
         hkcu_set_str(
             &hkcu,
-            &format!(r"{app_sub}\shell\open\command"),
+            &format!(r"{APPLICATION_KEY}\DefaultIcon"),
+            "",
+            &app_icon,
+        );
+        hkcu_set_str(
+            &hkcu,
+            &format!(r"{APPLICATION_KEY}\shell\open\command"),
             "",
             &open_cmd,
         );
 
         // 3. Register Capabilities + RegisteredApplications for Windows 10/11 Settings -> Default apps
-        let cap_sub = r"Software\CommaHash\Capabilities";
-        hkcu_set_str(&hkcu, cap_sub, "ApplicationName", "CommaHash");
+        hkcu_set_str(&hkcu, CAPABILITIES_KEY, "ApplicationName", "CommaHash");
         hkcu_set_str(
             &hkcu,
-            cap_sub,
+            CAPABILITIES_KEY,
             "ApplicationDescription",
             "Calm native desktop studio for notes, Word documents, spreadsheets and CSV tables.",
         );
@@ -802,21 +879,26 @@ mod os_impl {
             &hkcu,
             r"Software\RegisteredApplications",
             "CommaHash",
-            r"Software\CommaHash\Capabilities",
+            CAPABILITIES_KEY,
         );
 
-        let mut registered_exts = Vec::new();
-        let mut default_exts = Vec::new();
+        let is_chosen = |def: &FormatDef| {
+            let mut chosen = extensions.iter().filter_map(|ext| find_format_def(ext));
+            chosen.any(|format| format.ext == def.ext)
+        };
+        let mut registered = 0;
+        let mut active = 0;
         let mut needs_os_settings = false;
 
-        for raw_ext in extensions {
-            let Some(def) = find_format_def(raw_ext) else {
+        for def in FORMAT_DEFS {
+            if !is_chosen(def) {
+                forget_format(&hkcu, def);
                 continue;
-            };
+            }
             let ext_sub = format!(r"Software\Classes\{}", def.ext);
             let owp_sub = format!(r"{ext_sub}\OpenWithProgids");
-            let st_sub = format!(r"{app_sub}\SupportedTypes");
-            let cap_assoc = format!(r"{cap_sub}\FileAssociations");
+            let st_sub = format!(r"{APPLICATION_KEY}\SupportedTypes");
+            let cap_assoc = format!(r"{CAPABILITIES_KEY}\FileAssociations");
             let prog_id = win_prog_id(def.group);
 
             let ok1 = hkcu_set_empty(&hkcu, &owp_sub, prog_id);
@@ -825,16 +907,16 @@ mod os_impl {
             let ok4 = hkcu_set_str(&hkcu, &ext_sub, "", prog_id);
 
             if ok1 || ok2 || ok3 || ok4 {
-                registered_exts.push(def.ext.to_owned());
+                registered += 1;
             }
 
             let uc_sub = format!(
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{}\UserChoice",
                 def.ext
             );
-            let uc = hkcu_read_str(&hkcu, &uc_sub, "ProgId").unwrap_or_default();
+            let uc = read_str(&hkcu, &uc_sub, "ProgId").unwrap_or_default();
             if uc.is_empty() || is_commahash_prog_id(&uc) {
-                default_exts.push(def.ext.to_owned());
+                active += 1;
             } else {
                 needs_os_settings = true;
             }
@@ -842,25 +924,18 @@ mod os_impl {
 
         notify_windows_shell();
 
-        let message = if registered_exts.is_empty() {
+        let message = if registered == 0 {
             "No supported file formats were selected.".to_owned()
         } else if needs_os_settings {
             format!(
-                "Registered {} format(s) ({} immediately active). Confirm the remaining locked format(s) in Windows Default Apps.",
-                registered_exts.len(),
-                default_exts.len()
+                "Registered {registered} format(s) ({active} immediately active). Confirm the remaining locked format(s) in Windows Default Apps."
             )
         } else {
-            format!(
-                "CommaHash is now the default app for {} format(s).",
-                default_exts.len()
-            )
+            format!("CommaHash is now the default app for {active} format(s).")
         };
 
         NativeRegisterResult {
-            ok: !registered_exts.is_empty(),
-            registered_exts,
-            default_exts,
+            ok: registered > 0,
             needs_os_settings,
             message,
         }
@@ -871,8 +946,6 @@ mod os_impl {
         if is_dev_or_test_exe(&exe) {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "Unregistration is skipped inside development/test hosts.".to_owned(),
             };
@@ -880,37 +953,21 @@ mod os_impl {
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         for def in FORMAT_DEFS {
-            let ext_sub = format!(r"Software\Classes\{}", def.ext);
-            if let Some(cur) = hkcu_read_str(&hkcu, &ext_sub, "")
-                && is_commahash_prog_id(&cur)
-                && let Ok(key) = hkcu.open_subkey_with_flags(&ext_sub, KEY_SET_VALUE)
-            {
-                let _ = key.delete_value("");
-            }
-            let owp_sub = format!(r"{ext_sub}\OpenWithProgids");
-            if let Ok(key) = hkcu.open_subkey_with_flags(&owp_sub, KEY_SET_VALUE) {
-                let _ = key.delete_value(win_prog_id(def.group));
-            }
+            forget_format(&hkcu, def);
         }
 
         for file_type in &FILE_TYPES {
             let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{}", file_type.prog_id));
         }
-        let _ = hkcu.delete_subkey_all(r"Software\Classes\Applications\CommaHash.exe");
+        let _ = hkcu.delete_subkey_all(APPLICATION_KEY);
         let _ = hkcu.delete_subkey_all(r"Software\CommaHash");
-        if let Ok(key) =
-            hkcu.open_subkey_with_flags(r"Software\RegisteredApplications", KEY_SET_VALUE)
-        {
-            let _ = key.delete_value("CommaHash");
-        }
+        hkcu_delete_value(&hkcu, r"Software\RegisteredApplications", "CommaHash");
 
         remove_format_icons();
         notify_windows_shell();
 
         NativeRegisterResult {
             ok: true,
-            registered_exts: Vec::new(),
-            default_exts: Vec::new(),
             needs_os_settings: false,
             message: "Removed CommaHash file-association registrations for the current user."
                 .to_owned(),
@@ -940,10 +997,11 @@ mod os_impl {
     use std::process::Command;
 
     use super::{
-        FORMAT_DEFS, NativeDefaultAppsStatus, NativeFileFormatStatus, NativeRegisterResult,
-        find_format_def, is_dev_or_test_exe, resolve_executable_path,
+        FORMAT_DEFS, FormatDef, NativeDefaultAppsStatus, NativeFileFormatStatus,
+        NativeRegisterResult, find_format_def, is_dev_or_test_exe, resolve_executable_path,
     };
 
+    const APP_ID: &str = "dev.commahash.desktop";
     const DESKTOP_ID: &str = "dev.commahash.desktop.desktop";
 
     fn mime_for_ext(ext: &str) -> &'static str {
@@ -958,6 +1016,18 @@ mod os_impl {
             ".xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
             _ => "text/markdown",
         }
+    }
+
+    /// The types of these formats, each once.
+    fn mimes_of(formats: impl Iterator<Item = &'static FormatDef>) -> Vec<&'static str> {
+        let mut mimes = Vec::new();
+        for def in formats {
+            let mime = mime_for_ext(def.ext);
+            if !mimes.contains(&mime) {
+                mimes.push(mime);
+            }
+        }
+        mimes
     }
 
     fn user_applications_dir() -> Option<PathBuf> {
@@ -1018,7 +1088,6 @@ mod os_impl {
 
         NativeDefaultAppsStatus {
             platform: "linux".to_owned(),
-            executable_path: exe.to_string_lossy().into_owned(),
             is_dev_runtime: is_dev,
             any_registered,
             formats,
@@ -1030,8 +1099,6 @@ mod os_impl {
         if is_dev_or_test_exe(&exe) {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "Default app registration is disabled in development/test hosts."
                     .to_owned(),
@@ -1041,38 +1108,24 @@ mod os_impl {
         let Some(apps_dir) = user_applications_dir() else {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "Could not resolve ~/.local/share/applications.".to_owned(),
             };
         };
 
-        let mut mimes: Vec<&'static str> = Vec::new();
-        let mut selected_exts: Vec<String> = Vec::new();
-        for raw in extensions {
-            if let Some(def) = find_format_def(raw) {
-                selected_exts.push(def.ext.to_owned());
-                let mime = mime_for_ext(def.ext);
-                if !mimes.contains(&mime) {
-                    mimes.push(mime);
-                }
-            }
-        }
-        if selected_exts.is_empty() {
+        let mimes = mimes_of(extensions.iter().filter_map(|ext| find_format_def(ext)));
+        if mimes.is_empty() {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "No supported file formats were selected.".to_owned(),
             };
         }
 
         let desktop_body = format!(
-            "[Desktop Entry]\nType=Application\nName=CommaHash\nComment=Markdown, Obsidian & CSV studio\nExec=\"{}\" %F\nTerminal=false\nCategories=Office;TextEditor;\nMimeType={};\n",
+            "[Desktop Entry]\nType=Application\nName=CommaHash\nComment=Markdown, Obsidian & CSV studio\nExec=\"{}\" %F\nTerminal=false\nCategories=Office;TextEditor;\nIcon={APP_ID}\nStartupWMClass={APP_ID}\nMimeType={};\n",
             exe.to_string_lossy(),
-            mimes.join(";")
+            mimes_of(FORMAT_DEFS.iter()).join(";")
         );
         if std::fs::create_dir_all(&apps_dir).is_ok() {
             let _ = std::fs::write(apps_dir.join(DESKTOP_ID), desktop_body);
@@ -1094,8 +1147,6 @@ mod os_impl {
 
         NativeRegisterResult {
             ok: ok_any,
-            registered_exts: selected_exts.clone(),
-            default_exts: if ok_any { selected_exts } else { Vec::new() },
             needs_os_settings: false,
             message: if ok_any {
                 format!(
@@ -1117,8 +1168,6 @@ mod os_impl {
         }
         NativeRegisterResult {
             ok: true,
-            registered_exts: Vec::new(),
-            default_exts: Vec::new(),
             needs_os_settings: false,
             message: "Removed CommaHash desktop association entry.".to_owned(),
         }
@@ -1218,7 +1267,6 @@ mod os_impl {
 
         NativeDefaultAppsStatus {
             platform: "macos".to_owned(),
-            executable_path: exe.to_string_lossy().into_owned(),
             is_dev_runtime: is_dev,
             any_registered: has_bundle,
             formats,
@@ -1226,15 +1274,9 @@ mod os_impl {
     }
 
     pub fn set_defaults(extensions: &[String]) -> NativeRegisterResult {
-        let selected: Vec<String> = extensions
-            .iter()
-            .filter_map(|e| find_format_def(e).map(|d| d.ext.to_owned()))
-            .collect();
         let Some(bundle) = find_app_bundle() else {
             return NativeRegisterResult {
                 ok: false,
-                registered_exts: Vec::new(),
-                default_exts: Vec::new(),
                 needs_os_settings: false,
                 message: "Default app registration requires running from CommaHash.app.".to_owned(),
             };
@@ -1245,9 +1287,7 @@ mod os_impl {
             .status();
 
         NativeRegisterResult {
-            ok: true,
-            registered_exts: selected,
-            default_exts: Vec::new(),
+            ok: extensions.iter().any(|ext| find_format_def(ext).is_some()),
             needs_os_settings: true,
             message: "Registered CommaHash.app with macOS LaunchServices. In Finder, right-click a file → Get Info → Open with → CommaHash → Change All.".to_owned(),
         }
@@ -1256,8 +1296,6 @@ mod os_impl {
     pub fn unregister_defaults() -> NativeRegisterResult {
         NativeRegisterResult {
             ok: true,
-            registered_exts: Vec::new(),
-            default_exts: Vec::new(),
             needs_os_settings: true,
             message: "To change defaults on macOS, use Finder → Get Info → Open with → Change All."
                 .to_owned(),
@@ -1282,7 +1320,7 @@ pub struct SystemNative;
 
 #[module]
 impl SystemNative {
-    /// Returns supported Markdown/MDX/CSV file paths passed via CLI arguments at cold launch.
+    /// Returns the paths of the documents passed via CLI arguments at cold launch.
     pub fn launch_file_args() -> Vec<String> {
         collect_launch_file_args()
     }
@@ -1349,7 +1387,12 @@ impl SystemNative {
         blocking(move || {
             let mut from = std::fs::File::open(&source)?;
             let mut to = std::fs::File::create_new(&target)?;
-            std::io::copy(&mut from, &mut to).map(|_| ())
+            let copied = std::io::copy(&mut from, &mut to);
+            drop(to);
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&target);
+            }
+            copied.map(|_| ())
         })
         .await
         .map_err(|err| format!("Failed to copy the file: {err}"))?
@@ -1364,8 +1407,9 @@ impl SystemNative {
             .map_err(|err: std::io::Error| format!("Failed to compare the files: {err}"))
     }
 
-    /// Moves a file to the Recycle Bin or Trash.
-    pub async fn trash_file(path: String) -> Result<(), String> {
+    /// Moves a file to the Recycle Bin or Trash. Resolves with `false`, and leaves the file, when its drive
+    /// has no Recycle Bin.
+    pub async fn trash_file(path: String) -> Result<bool, String> {
         blocking(move || move_to_trash(Path::new(&path)))
             .await
             .map_err(|err| format!("Failed to delete the file: {err}"))?
@@ -1429,6 +1473,36 @@ mod tests {
         assert!(!res.ok);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_store_app_is_not_taken_for_notepad() {
+        assert_eq!(
+            os_impl::friendly_handler_name("AppX0of1an2unknown3app"),
+            "Another app"
+        );
+        assert_eq!(
+            os_impl::friendly_handler_name("Applications\\Notepad.exe"),
+            "Windows Notepad"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_file_on_a_network_drive_is_not_deleted_for_good() {
+        let file = std::env::temp_dir().join(format!("commahash-trash-{}.md", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let on_share = format!(
+            r"\\localhost\{}",
+            file.to_string_lossy().replacen(':', "$", 1)
+        );
+        // Only administrators reach their own drives this way.
+        if Path::new(&on_share).exists() {
+            assert_eq!(move_to_trash(Path::new(&on_share)), Ok(false));
+            assert!(file.exists());
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn launch_arguments_name_each_document_once() {
         let dir = std::env::temp_dir().join(format!("commahash-launch-{}", std::process::id()));
@@ -1460,7 +1534,11 @@ mod tests {
     fn a_print_gets_a_file_of_its_own() {
         let title = format!("a/b: {}?", std::process::id());
         let first = print_file(&title).unwrap();
-        assert!(first.to_string_lossy().ends_with(&format!("a_b_ {}_.pdf", std::process::id())));
+        assert!(
+            first
+                .to_string_lossy()
+                .ends_with(&format!("a_b_ {}_.pdf", std::process::id()))
+        );
         std::fs::write(&first, "x").unwrap();
         assert_eq!(print_file(&title).unwrap(), first);
         assert!(!first.exists());

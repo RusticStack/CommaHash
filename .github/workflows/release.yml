@@ -1,46 +1,44 @@
 name: Release
 
+# A tag named after the version in nsh.json, such as v1.8.0, builds that version and publishes it.
+# The publish job signs latest.json, which installed copies read to update themselves.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  # Builds a tag again: gh workflow run release.yml --ref v1.8.0
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to build and publish (e.g. v1.0.0)"
-        required: true
-        default: "v1.0.0"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 env:
   NSH_VERSION: v0.11.0
+  TAG: ${{ github.ref_name }}
 
 jobs:
-  prepare:
-    name: Resolve release metadata
+  check-version:
+    name: Check the version
     runs-on: ubuntu-24.04
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: Determine tag and semver
-        id: meta
-        shell: bash
+      - uses: actions/checkout@v4
+      - name: The tag, nsh.json and CHANGELOG.md name the same version
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
+          version="$(jq -r .version nsh.json)"
+          if [ "$GITHUB_REF_TYPE" != tag ] || [ "$TAG" != "v$version" ]; then
+            echo "::error::nsh.json has version $version, so its tag is v$version. This run is for the $GITHUB_REF_TYPE $TAG."
+            exit 1
           fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if ! grep -qF "## [$TAG]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $TAG."
+            exit 1
+          fi
 
   build-windows:
     name: Build Windows (x64)
-    needs: prepare
+    needs: check-version
     timeout-minutes: 55
     runs-on: windows-latest
     steps:
@@ -79,35 +77,20 @@ jobs:
             cargo-runner-windows-${{ env.NSH_VERSION }}-
             cargo-runner-windows-
 
-      - name: Package Windows release artifacts
+      - name: Package the installer, the single-file executable and the update archive
         shell: pwsh
         run: |
-          $tag = "${{ needs.prepare.outputs.tag }}"
-          $ver = "${{ needs.prepare.outputs.version }}"
-          $build = "${{ github.run_number }}"
+          nsh package --target windows --build ${{ github.run_number }} --out dist/windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          nsh package --target windows --app-version $ver --build $build --out dist/windows
-
-          if (-not (Test-Path "dist/windows/CommaHash-setup.exe") -and (Test-Path "dist/windows/CommaHash.iss")) {
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $iscc) { & $iscc "dist/windows/CommaHash.iss" }
-          }
-
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-
-          # 1. Single-file standalone portable executable
+          New-Item -ItemType Directory -Force release-assets | Out-Null
           python tools/win-single-exe/pack.py `
             --app-dir dist/windows/CommaHash `
-            --out "release-assets/CommaHash-$tag-windows-x64.exe" `
-            --version $ver
-
-          # 2. Portable ZIP archive
-          Copy-Item "dist/windows/CommaHash.zip" "release-assets/CommaHash-$tag-windows-x64.zip"
-
-          # 3. Per-user Inno Setup installer
-          if (Test-Path "dist/windows/CommaHash-setup.exe") {
-            Copy-Item "dist/windows/CommaHash-setup.exe" "release-assets/CommaHash-$tag-windows-x64-setup.exe"
-          }
+            --out "release-assets/CommaHash-$env:TAG-windows-x64.exe" `
+            --version $env:TAG.TrimStart("v")
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item dist/windows/CommaHash-setup.exe "release-assets/CommaHash-$env:TAG-windows-x64-setup.exe" -ErrorAction Stop
+          Copy-Item dist/windows/CommaHash-*-windows-*.zip release-assets -ErrorAction Stop
 
           Get-ChildItem release-assets | Format-Table Name, Length -AutoSize
 
@@ -115,10 +98,11 @@ jobs:
         with:
           name: release-windows
           path: release-assets/*
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    needs: prepare
+    needs: check-version
     # Skipped unless the repository variable BUILD_MACOS is "true".
     if: ${{ vars.BUILD_MACOS == 'true' }}
     timeout-minutes: 55
@@ -180,28 +164,21 @@ jobs:
             cargo-runner-macos-${{ matrix.arch }}-${{ env.NSH_VERSION }}-
             cargo-runner-macos-${{ matrix.arch }}-
 
-      - name: Package macOS .app, .zip, and .dmg
+      - name: Package the disk image and the update archive
         shell: bash
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          VER="${{ needs.prepare.outputs.version }}"
-          ARCH="${{ matrix.arch }}"
-          NSH_ARCH="${{ matrix.nsh_arch }}"
-          BUILD="${{ github.run_number }}"
-
-          nsh package --target macos --sign - --arch "$NSH_ARCH" --app-version "$VER" --build "$BUILD" --out dist/macos
+          nsh package --target macos --sign - --arch "${{ matrix.nsh_arch }}" --build "${{ github.run_number }}" --out dist/macos
           codesign --verify --deep --strict dist/macos/CommaHash.app
 
           mkdir -p release-assets dist/dmg-stage
-          ditto -c -k --keepParent dist/macos/CommaHash.app "release-assets/CommaHash-${TAG}-macos-${ARCH}.zip"
-
+          cp dist/macos/CommaHash-*-macos-*.tar.gz release-assets/
           cp -R dist/macos/CommaHash.app dist/dmg-stage/
           ln -s /Applications dist/dmg-stage/Applications
           hdiutil create \
             -volname "CommaHash" \
             -srcfolder dist/dmg-stage \
             -ov -format UDZO \
-            "release-assets/CommaHash-${TAG}-macos-${ARCH}.dmg"
+            "release-assets/CommaHash-${TAG}-macos-${{ matrix.arch }}.dmg"
 
           ls -lh release-assets
 
@@ -209,10 +186,11 @@ jobs:
         with:
           name: release-macos-${{ matrix.arch }}
           path: release-assets/*
+          if-no-files-found: error
 
   build-linux:
     name: Build Linux (x64)
-    needs: prepare
+    needs: check-version
     timeout-minutes: 50
     runs-on: ubuntu-24.04
     steps:
@@ -266,28 +244,19 @@ jobs:
             cargo-runner-linux-${{ env.NSH_VERSION }}-
             cargo-runner-linux-
 
-      - name: Package Linux tar.gz, deb, rpm, and AppImage
+      - name: Package AppImage, deb, rpm and the update archive
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          VER="${{ needs.prepare.outputs.version }}"
-          BUILD="${{ github.run_number }}"
-
-          nsh package --target linux --format deb --app-version "$VER" --build "$BUILD" --out dist/linux
-          nsh package --target linux --format rpm --app-version "$VER" --build "$BUILD" --out dist/linux
-          nsh package --target linux --format appimage --app-version "$VER" --build "$BUILD" --out dist/linux
-
+          for format in deb rpm appimage; do
+            nsh package --target linux --format "$format" --build "${{ github.run_number }}" --out dist/linux
+          done
           desktop-file-validate dist/linux/CommaHash/dev.commahash.desktop.desktop
 
           mkdir -p release-assets
-          cp dist/linux/CommaHash.tar.gz "release-assets/CommaHash-${TAG}-linux-x64.tar.gz"
-          cp dist/linux/*.deb release-assets/
-          cp dist/linux/*.rpm release-assets/
-          if ls dist/linux/*.AppImage >/dev/null 2>&1; then
-            cp dist/linux/*.AppImage "release-assets/CommaHash-${TAG}-linux-x64.AppImage"
-          fi
+          cp dist/linux/CommaHash-*-linux-*.tar.gz dist/linux/*.deb dist/linux/*.rpm release-assets/
+          cp dist/linux/*.AppImage "release-assets/CommaHash-${TAG}-linux-x64.AppImage"
 
           ls -lh release-assets
 
@@ -295,134 +264,77 @@ jobs:
         with:
           name: release-linux
           path: release-assets/*
+          if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release (Windows first)
-    needs: [prepare, build-windows]
+    name: Sign and publish
+    needs: [build-windows, build-macos, build-linux]
+    # macOS is usually skipped, and a failed Linux build does not hold Windows back:
+    # "Re-run failed jobs" builds it and publishes again, with both in latest.json.
+    if: ${{ !cancelled() && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-24.04
+    # Holds UPDATE_SIGNING_KEY, for tags named v* only.
+    environment: release
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Download Windows release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: win-artifacts
-
-      - name: Generate initial SHA-256 checksums
-        shell: bash
-        run: |
-          cd win-artifacts
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Build release notes from CHANGELOG.md
-        shell: bash
-        env:
-          BUILD_MACOS: ${{ vars.BUILD_MACOS }}
-        run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          VER="${{ needs.prepare.outputs.version }}"
-          python3 - "$TAG" "$VER" <<'PY'
-          import os, re, sys
-          tag, ver = sys.argv[1], sys.argv[2]
-          has_macos = os.environ.get("BUILD_MACOS") == "true"
-          section = ""
-          if os.path.isfile("CHANGELOG.md"):
-              text = open("CHANGELOG.md", encoding="utf-8").read()
-              m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
-              if m:
-                  section = m.group(1).strip()
-
-          parts = [
-              f"## CommaHash {tag}",
-              "",
-              "A light, native desktop app for **Markdown** and **Obsidian notes**, **Word documents**, **Excel workbooks** and **CSV / TSV tables**.",
-          ]
-          if section:
-              parts.extend(["", section])
-          parts.extend([
-              "",
-              "### Downloads",
-              "",
-              "| Platform | Artifacts |",
-              "| --- | --- |",
-              f"| **Windows (x64)** | `CommaHash-{tag}-windows-x64.exe` (single-file portable executable), `CommaHash-{tag}-windows-x64-setup.exe` (installer), `CommaHash-{tag}-windows-x64.zip` |",
-              *([
-                  f"| **macOS (Apple Silicon)** | `CommaHash-{tag}-macos-arm64.dmg`, `CommaHash-{tag}-macos-arm64.zip` |",
-                  f"| **macOS (Intel)** | `CommaHash-{tag}-macos-x64.dmg`, `CommaHash-{tag}-macos-x64.zip` |",
-              ] if has_macos else []),
-              f"| **Linux (x64)** | `CommaHash-{tag}-linux-x64.AppImage`, `commahash_{ver}_amd64.deb`, `commahash-{ver}-1.x86_64.rpm`, `CommaHash-{tag}-linux-x64.tar.gz` |",
-              "",
-              "### Notes",
-              "- **Linux:** Requires GTK 4 (`libgtk-4-1` / `gtk4`) and WebKitGTK 6.0 (`libwebkitgtk-6.0-4` / `webkitgtk6.0`).",
-              "- **macOS:** Unsigned ad-hoc build; on first open, right-click → Open or run `xattr -dr com.apple.quarantine CommaHash.app`."
-              if has_macos
-              else "- **macOS:** There is no build of this version.",
-              "- Verify downloads against `SHA256SUMS.txt`.",
-          ])
-          open("release-body.md", "w", encoding="utf-8").write("\n".join(parts) + "\n")
-          PY
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: "CommaHash ${{ needs.prepare.outputs.tag }}"
-          draft: false
-          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
-          generate_release_notes: true
-          body_path: release-body.md
-          files: win-artifacts/*
-
-  attach-macos:
-    name: Attach macOS assets
-    needs: [prepare, publish, build-macos]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.build-macos.result == 'success' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-macos-*
-          path: assets
-          merge-multiple: true
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.prepare.outputs.tag }}" assets/* --clobber --repo "${{ github.repository }}"
-
-  attach-linux:
-    name: Attach Linux assets
-    needs: [prepare, publish, build-linux]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.build-linux.result == 'success' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-linux
-          path: assets
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.prepare.outputs.tag }}" assets/* --clobber --repo "${{ github.repository }}"
-
-  checksums:
-    name: Publish SHA256SUMS
-    needs: [prepare, publish, attach-macos, attach-linux]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
-    runs-on: ubuntu-24.04
-    steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: all-artifacts
+          path: assets
           merge-multiple: true
-      - name: Generate and upload checksums
+
+      - name: Install NSH
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Write and sign latest.json, which installed copies update from
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/update.secret"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$UPDATE_SIGNING_KEY" > "$key"
+          shopt -s nullglob
+          nsh update-manifest assets/CommaHash-"${TAG#v}"-*.zip assets/CommaHash-"${TAG#v}"-*.tar.gz \
+            --key "$key" \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            --out assets
+          test -s assets/latest.json.sig
+          cat assets/latest.json
+
+      - name: Write the release notes and checksums
+        run: |
+          (cd assets && sha256sum -- * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .)
+          has() { compgen -G "assets/$1" > /dev/null; }
+          {
+            awk -v heading="## [$TAG]" '/^## /{ on = index($0, heading) == 1; next } on && !/^---$/' CHANGELOG.md
+            echo
+            echo "### Downloads"
+            echo
+            echo "| System | File |"
+            echo "| --- | --- |"
+            echo "| **Windows** | \`CommaHash-$TAG-windows-x64-setup.exe\` installs it. \`CommaHash-$TAG-windows-x64.exe\` runs without installing. |"
+            if has '*.dmg'; then echo "| **macOS** | \`CommaHash-$TAG-macos-arm64.dmg\` (Apple silicon), \`CommaHash-$TAG-macos-x64.dmg\` (Intel) |"; fi
+            if has '*.AppImage'; then echo "| **Linux** | \`.AppImage\`, \`.deb\` or \`.rpm\`. They need GTK 4 and WebKitGTK 6.0. |"; fi
+            echo
+            echo "CommaHash 1.8.0 and later update themselves. The files named \`CommaHash-${TAG#v}-…\` and \`latest.json\` are for that."
+          } > release-body.md
+          cat release-body.md
+
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd all-artifacts
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          gh release upload "${{ needs.prepare.outputs.tag }}" SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            # Uploads to a draft and publishes it once every file is there.
+            flags=(--verify-tag --generate-notes)
+            if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" assets/* --title "CommaHash $TAG" --notes-file release-body.md "${flags[@]}"
+          fi

@@ -1,8 +1,15 @@
 import { computed, signal, Text, View } from "nsh";
-import { parseYamlProperties, type FrontmatterProperty } from "../../lib/obsidian";
+import { parseYamlProperties, type FrontmatterProperty, type PropertyChange } from "../../lib/obsidian";
+import { noteMaxWidth } from "../../settings";
 import { tabRawFrontmatterYaml } from "../../store";
-import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, Surface } from "../../ui";
+import { animateLayoutChange, Badge, Button, Icon, IconButton, Input, showToast, Surface } from "../../ui";
 import { motionClass } from "../../ui/motion";
+
+/** What was typed as a property's value: a number or a truth value if it reads as one, else a text. */
+function typedValue(text: string): string | number | boolean {
+  if (text === "true" || text === "false") return text === "true";
+  return text !== "" && String(Number(text)) === text ? Number(text) : text;
+}
 
 /**
  * Soft, collapsible Obsidian Properties (YAML Frontmatter) card above the live editor.
@@ -10,13 +17,16 @@ import { motionClass } from "../../ui/motion";
  */
 export function FrontmatterBar(props: {
   tabId: string;
-  /** Sets a property, or removes it with `null`. */
-  onEditProperty: (key: string, value: FrontmatterProperty["value"] | null) => void;
+  /** Whether a property is being added. It opens the card, also in a note without properties. */
+  adding: boolean;
+  onAddingChange: (adding: boolean) => void;
+  /** Changes a property. False if the note writes it in a way that this cannot change. */
+  onEditProperty: (key: string, change: PropertyChange) => boolean;
 }) {
   const expanded = signal(false);
-  const adding = signal(false);
   const newKey = signal("");
   const newVal = signal("");
+  const isOpen = () => expanded() || props.adding;
 
   const rawYaml = computed(() => tabRawFrontmatterYaml(props.tabId));
   const properties = computed<FrontmatterProperty[]>(() => {
@@ -25,34 +35,38 @@ export function FrontmatterBar(props: {
   });
 
   const addProperty = () => {
-    const k = newKey().trim().replace(/[^A-Za-z0-9_.-]/g, "-");
+    const k = newKey().trim();
     const v = newVal().trim();
     if (!k) return;
-    const value =
-      k === "tags" || k === "aliases"
-        ? v
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : v;
-    props.onEditProperty(k, value);
+    const existing = properties().find((p) => p.key === k)?.value;
+    const isList = k === "tags" || k === "aliases" || Array.isArray(existing);
+    const items = v.split(",").map((s) => s.trim());
+    // More items join those the note has.
+    if (!props.onEditProperty(k, isList ? { add: items.filter(Boolean) } : typedValue(v))) {
+      showToast(`“${k}” was not changed`, {
+        description: "The note writes it over several lines. Change it in Source.",
+        tone: "warning",
+      });
+      return;
+    }
     newKey.set("");
     newVal.set("");
-    adding.set(false);
+    props.onAddingChange(false);
   };
 
   return (
-    <If when={properties().length > 0 || adding()}>
-      <View class="mx-auto w-full max-w-[700px] px-8 mb-3">
+    <If when={properties().length > 0 || props.adding}>
+      <View class="mx-auto w-full px-8 mb-3" style={{ maxWidth: noteMaxWidth() }}>
         <Surface variant="page" class="overflow-hidden">
           <View class="flex-row items-center justify-between px-3 py-2">
             <Button
               variant="page"
               size="xs"
-              accessibilityLabel={expanded() ? "Collapse properties" : "Expand properties"}
+              accessibilityLabel={isOpen() ? "Collapse properties" : "Expand properties"}
               onPress={() => {
                 animateLayoutChange();
-                expanded.update((v) => !v);
+                expanded.set(!isOpen());
+                props.onAddingChange(false);
               }}
               class="gap-1.5"
             >
@@ -60,7 +74,7 @@ export function FrontmatterBar(props: {
                 name="chevronRight"
                 size="xs"
                 tone="page-muted-foreground"
-                class={`${motionClass.chevron} ${expanded() ? "rotate-90" : ""}`}
+                class={`${motionClass.chevron} ${isOpen() ? "rotate-90" : ""}`}
               />
               <Icon name="tags" size="xs" tone="page-muted-foreground" />
               <Text class="text-xs font-medium text-page-muted-foreground">
@@ -68,7 +82,7 @@ export function FrontmatterBar(props: {
               </Text>
             </Button>
 
-            <If when={!expanded()}>
+            <If when={!isOpen()}>
               <View class="flex-row flex-1 flex-wrap items-center justify-end gap-1.5 pl-3">
                 <Each of={properties().slice(0, 3)} key={(p) => p.key}>
                   {(prop) => (
@@ -86,18 +100,21 @@ export function FrontmatterBar(props: {
               </View>
             </If>
 
-            <If when={expanded()}>
+            <If when={isOpen()}>
               <Button
                 variant="page"
                 size="xs"
                 icon="plus"
                 label="Add property"
-                onPress={() => adding.update((v) => !v)}
+                onPress={() => {
+                  expanded.set(true);
+                  props.onAddingChange(!props.adding);
+                }}
               />
             </If>
           </View>
 
-          <If when={expanded()}>
+          <If when={isOpen()}>
             <View class="px-4 pb-3.5 pt-1 gap-2">
               <Each of={properties()} key={(p) => p.key}>
                 {(prop) => (
@@ -136,7 +153,7 @@ export function FrontmatterBar(props: {
                 )}
               </Each>
 
-              <If when={adding()}>
+              <If when={props.adding}>
                 <View class="flex-row items-center gap-2 pt-2">
                   <Input
                     variant="page"
@@ -145,6 +162,7 @@ export function FrontmatterBar(props: {
                     placeholder="key (e.g. tags)"
                     accessibilityLabel="Property key"
                     size="xs"
+                    autoFocus
                     mono
                     class="w-32"
                   />

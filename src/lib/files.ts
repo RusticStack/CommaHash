@@ -9,7 +9,7 @@ const DOCX_EXTS = new Set([".docx", ".docm"]);
 const XLSX_EXTS = new Set([".xlsx", ".xlsm"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"]);
 
-export function getExtension(filePath: string): string {
+function getExtension(filePath: string): string {
   return path.extname(filePath).toLowerCase();
 }
 
@@ -29,25 +29,6 @@ export function isSupportedDocument(filePath: string): boolean {
 
 export function isImageFile(filePath: string): boolean {
   return IMAGE_EXTS.has(getExtension(filePath));
-}
-
-export function imageMimeFromExt(extOrPath: string): string {
-  const ext = extOrPath.startsWith(".") ? extOrPath.toLowerCase() : getExtension(extOrPath);
-  switch (ext) {
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".gif":
-      return "image/gif";
-    case ".webp":
-      return "image/webp";
-    case ".svg":
-      return "image/svg+xml";
-    case ".bmp":
-      return "image/bmp";
-    default:
-      return "image/png";
-  }
 }
 
 export function extFromImageMime(mime: string): string {
@@ -130,7 +111,8 @@ export function encodeMarkdownPath(relativePath: string): string {
   return relativePath.replace(/[%\s()<>]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
 }
 
-function decodeMarkdownPath(source: string): string {
+/** Reads a Markdown link's destination, or the heading after its `#`. */
+export function decodeMarkdownPath(source: string): string {
   try {
     return decodeURIComponent(source);
   } catch {

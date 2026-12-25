@@ -12,6 +12,7 @@ import { TitleBarHeader, useApplicationMenu } from "./src/features/shell/TitleBa
 import { NewFileDialog, OpenFolderDialog, RenameFileDialog } from "./src/features/vault/VaultDialogs";
 import { VaultSidebar } from "./src/features/vault/VaultSidebar";
 import { isSupportedDocument } from "./src/lib/files";
+import { watchForUpdates } from "./src/updates";
 import {
   activeTabId,
   closeSplit,
@@ -20,7 +21,6 @@ import {
   defaultAppsDialogOpen,
   exportDialogOpen,
   fileDragOver,
-  galleryOpen,
   handleDroppedUris,
   initializeWorkspace,
   isSplit,
@@ -35,7 +35,6 @@ import {
   renameTargetPath,
   saveActiveTab,
   setFileDragOver,
-  setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setSettingsDialogOpen,
@@ -57,22 +56,31 @@ import {
 } from "./src/store";
 import {
   Button,
+  modalOpen,
   ResizablePanel,
   ResizablePanelGroup,
   ToastViewport,
-  UiGallery,
 } from "./src/ui";
 
 const SIDE_PANEL_WIDTH = 260;
 
 function CommaHashShell() {
   useApplicationMenu();
+  watchForUpdates();
 
-  // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it.
-  const bindShortcut = (keys: string, run: () => void) => keymap.bind(keys, run, { overFocused: true });
-  bindShortcut("mod+p", () => openCommandPalette("files"));
-  bindShortcut("mod+shift+p", () => openCommandPalette("all"));
-  bindShortcut("mod+k", () => openCommandPalette("all"));
+  // The Live editor binds every Ctrl and Cmd key while it has the focus: the app's shortcuts come before it. A dialog
+  // has the keyboard to itself, so that they do nothing to the documents under it.
+  const bindShortcut = (keys: string, run: () => void, inPalette = false) =>
+    keymap.bind(
+      keys,
+      () => {
+        if (!modalOpen() || (inPalette && commandPaletteOpen())) run();
+      },
+      { overFocused: true },
+    );
+  bindShortcut("mod+p", () => openCommandPalette("files"), true);
+  bindShortcut("mod+shift+p", () => openCommandPalette("all"), true);
+  bindShortcut("mod+k", () => openCommandPalette("all"), true);
   keymap.bind("mod+b", toggleSidebar); // Bold while writing in Live
   bindShortcut("mod+s", () => void saveActiveTab());
   bindShortcut("mod+n", () => setNewFileDialogOpen(true));
@@ -91,7 +99,7 @@ function CommaHashShell() {
     if (id) toggleTabViewMode(id, "a4");
   });
   bindShortcut("mod+shift+f", () => setSidebarView("search"));
-  bindShortcut("mod+shift+l", () => toggleSidePanel("outline"));
+  bindShortcut("mod+shift+l", () => toggleSidePanel(sidePanel() ?? "outline"));
   bindShortcut("mod+\\", () => (isSplit() ? closeSplit() : openBeside()));
   bindShortcut("mod+,", () => setSettingsDialogOpen(true));
   bindShortcut("mod+shift+e", () => {
@@ -118,12 +126,8 @@ function CommaHashShell() {
       {/* Single integrated title bar with tabs + minimal controls */}
       <TitleBarHeader />
 
-      {/* Keep workspace mounted via display:none while Gallery is open so closing Gallery never remounts editors */}
-      <View
-        style={{ display: galleryOpen() ? "none" : "flex" }}
-        class="flex-1 min-h-0 flex-col"
-      >
-        <ResizablePanelGroup axis="horizontal" class="flex-1 min-h-0">
+      <View class="flex-1 min-h-0">
+        <ResizablePanelGroup class="flex-1 min-h-0">
           <ResizablePanel
             size={sidebarWidth()}
             minSize={SIDEBAR_MIN_WIDTH}
@@ -161,14 +165,6 @@ function CommaHashShell() {
           </ResizablePanel>
         </ResizablePanelGroup>
       </View>
-
-      <If when={galleryOpen()}>
-        <View class="flex-1 min-h-0 px-2 pb-1">
-          <View class="flex-1 min-h-0 overflow-hidden rounded-(--radius-lg) border border-border/50 bg-background">
-            <UiGallery onClose={() => setGalleryOpen(false)} />
-          </View>
-        </View>
-      </If>
 
       <StatusBar />
 

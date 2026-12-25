@@ -1,3 +1,4 @@
+import fs from "fs/promises";
 import { effect, signal, Text, View } from "nsh";
 import path from "path";
 import { getBaseNameWithoutExt } from "../../lib/files";
@@ -30,6 +31,7 @@ import {
 import {
   Button,
   Checkbox,
+  confirmAction,
   Dialog,
   Field,
   SegmentedTab,
@@ -62,9 +64,12 @@ export function ExportDialog() {
   const exporting = signal(false);
   const lastExportedPath = signal<string | null>(null);
   const error = signal<string | null>(null);
+  /** The path from the system's save dialog, which asks before a file is replaced. */
+  let pickedPath: string | null = null;
 
   effect(() => {
     if (exportDialogOpen()) {
+      pickedPath = null;
       const fmt = exportDefaultFormat();
       format.set(fmt);
       destPath.set(computeDefaultPath(fmt));
@@ -90,6 +95,7 @@ export function ExportDialog() {
     const dir = destPath() ? path.dirname(destPath()) : vaultRoot() ?? safeHomeDir();
     const picked = await pickNativeSaveFile(`${base}.${format()}`, format(), dir);
     if (picked) {
+      pickedPath = picked;
       destPath.set(picked);
       error.set(null);
     }
@@ -104,6 +110,21 @@ export function ExportDialog() {
       return;
     }
 
+    if (
+      outPath !== pickedPath &&
+      (await fs.exists(outPath)) &&
+      !(await confirmAction({
+        title: `Replace “${path.basename(outPath)}”?`,
+        description: "There is already a file with this name. Exporting replaces it.",
+        confirmLabel: "Replace",
+        destructive: true,
+      }))
+    ) {
+      return;
+    }
+
+    // The answer was for this time only.
+    pickedPath = null;
     exporting.set(true);
     error.set(null);
     try {
@@ -232,18 +253,18 @@ export function ExportDialog() {
             <Checkbox
               checked={a4ShowHeader()}
               onChange={setA4ShowHeader}
-              label="Include running header (document title)"
+              label="Title at the top of each page"
             />
             <Checkbox
               checked={a4ShowFooter()}
               onChange={setA4ShowFooter}
-              label="Include footer with page numbers"
+              label="Page numbers"
             />
             <If when={activeTabId() ? tabKind(activeTabId()!) !== "csv" : true}>
               <Checkbox
                 checked={a4IncludeFrontmatter()}
                 onChange={setA4IncludeFrontmatter}
-                label="Include YAML frontmatter properties table"
+                label="Properties of the note"
               />
             </If>
           </View>

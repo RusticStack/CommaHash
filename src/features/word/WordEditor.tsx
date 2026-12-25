@@ -1,7 +1,17 @@
 import { cleanup, effect, keymap, openUrl, Picker, signal, Text, untracked, View, type JSX } from "nsh";
-import { chain, command, extendMarkRange, insertContent, redo, setLink, undo, type RichEditorRef } from "nsh/base";
-import { activeTabId, dialogOpen, onReveal, openDroppedFiles, setFileDragOver, tabTitle } from "../../store";
-import { Button, IconButton, Popover } from "../../ui";
+import {
+  chain,
+  command,
+  extendMarkRange,
+  insertContent,
+  redo,
+  setLink,
+  undo,
+  type RichEditorPastedFiles,
+  type RichEditorRef,
+} from "nsh/base";
+import { activeTabId, onReveal, openDroppedFiles, setFileDragOver, tabTitle } from "../../store";
+import { Button, IconButton, modalOpen, Popover } from "../../ui";
 import { bindFindKey, SessionFindBar } from "../editor/FindBar";
 import { InsertLinkDialog } from "../editor/ImageDialogs";
 import { createSessionFind } from "../editor/sessionFind";
@@ -27,7 +37,7 @@ export function WordEditor(props: {
   const { session, page, zoom, styles, styleList, notes } = open;
   const showing = () => activeTabId() === props.tabId;
   const revision = signal(session.revision);
-  const place = signal({ current: 1, total: 1 });
+  const place = signal<{ current: number; total: number } | null>({ current: 1, total: 1 });
   const words = signal(0);
   const isSettingUp = signal(false);
   const isLinking = signal(false);
@@ -59,7 +69,7 @@ export function WordEditor(props: {
   effect(() => {
     if (!showing()) return;
     const step = (made: typeof undo) => () => {
-      if (!untracked(dialogOpen)) session.run(made());
+      if (!untracked(modalOpen)) session.run(made());
     };
     const unbind = [
       keymap.bind("mod+z", step(undo), { when: "notEditing" }),
@@ -80,6 +90,16 @@ export function WordEditor(props: {
     );
   };
   const takeFiles = (uris: string[]) => openDroppedFiles(uris, (images) => putPictures(images.map(pictureOfFile)));
+  /** A copy from Word or Excel brings a picture of its text along: the text is what was meant. */
+  const takePaste = (paste: RichEditorPastedFiles) => {
+    const { uris, text, html } = paste;
+    if (uris.length === 0 && text.trim()) {
+      if (!session.pasteHTML(html)) session.pasteText(text);
+      return;
+    }
+    void putPictures(pastedPictures(paste));
+    if (uris.length > 0) void takeFiles(uris);
+  };
 
   const linkHere = () => (session.getAttributes("link") as { href?: string } | null)?.href;
   const applyLink = ({ href, label }: { href: string; label?: string }) => {
@@ -118,24 +138,26 @@ export function WordEditor(props: {
         onFind={(on) => (on ? find.open() : find.close())}
         trailing={props.trailing}
       />
-      <SessionFindBar find={find} placeholder="Find in document…" />
+      <SessionFindBar find={find} showing={showing} placeholder="Find in document…" />
       <WordPages
         ref={(ref) => (editor = ref)}
         session={session}
         styles={styles}
+        numbers={props.open.headingNumbers()}
         page={page()}
         zoom={zoom()}
         title={tabTitle(props.tabId)}
         onPageChange={place.set}
-        onPasteFiles={(paste) => {
-          void putPictures(pastedPictures(paste));
-          if (paste.uris.length > 0) void takeFiles(paste.uris);
-        }}
+        onPasteFiles={takePaste}
       />
       <View class="h-8 flex-row items-center gap-3 px-3">
-        <Text class="text-xs text-muted-foreground">
-          Page {place().current} of {place().total}
-        </Text>
+        <If when={place()}>
+          {(at) => (
+            <Text class="text-xs text-muted-foreground">
+              Page {at().current} of {at().total}
+            </Text>
+          )}
+        </If>
         <Text class="text-xs text-muted-foreground">
           {words()} {words() === 1 ? "word" : "words"}
         </Text>

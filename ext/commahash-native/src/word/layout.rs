@@ -621,17 +621,20 @@ impl Press {
         at
     }
 
+    /// Whether a letter is drawn in the shape it takes. A font that has only the plain letter keeps it; for one that
+    /// has neither, another font has to do.
+    fn takes_shape(&mut self, shape: char, letter: char, face: usize) -> bool {
+        let is_own = |found: Option<(usize, u16, f32)>| found.is_some_and(|(own, ..)| own == face);
+        let found = self.fonts.glyph(face, shape);
+        is_own(found) || found.is_some() && !is_own(self.fonts.glyph(face, letter))
+    }
+
     fn sign(&mut self, drawn: char, meant: char, ink: usize) -> Option<Atom> {
         let face = self.inks[ink].font.face;
-        let (face, code, width) = if drawn == meant {
-            self.fonts.glyph(face, drawn)?
-        } else {
-            let shape = self
-                .fonts
-                .glyph(face, drawn)
-                .filter(|(own, ..)| *own == face);
-            shape.or_else(|| self.fonts.glyph(face, meant))?
-        };
+        let has_shape = drawn == meant || self.takes_shape(drawn, meant, face);
+        let (face, code, width) = self
+            .fonts
+            .glyph(face, if has_shape { drawn } else { meant })?;
         let ink = self.ink_with(ink, face);
         Some(Atom {
             sort: Sort::Sign,
@@ -650,7 +653,9 @@ impl Press {
             ink,
             width: 0.0,
         };
-        for (drawn, meant) in shaped(text) {
+        let face = self.inks[ink].font.face;
+        let signs = shaped(text, |both| self.takes_shape(both, 'ل', face));
+        for (drawn, meant) in signs {
             match meant {
                 '\t' => out.push(plain(Sort::Tab, meant)),
                 '\n' => out.push(plain(Sort::Break, meant)),
@@ -675,7 +680,7 @@ impl Press {
                 | '\u{FEFF}' => {}
                 _ if meant.is_control() => {}
                 _ => match self.inks[ink].caps {
-                    Some(scale) => {
+                    Some(scale) if drawn == meant => {
                         let ink = if meant.is_lowercase() {
                             self.small_ink(ink, scale)
                         } else {
@@ -686,7 +691,7 @@ impl Press {
                             out.extend(atom);
                         }
                     }
-                    None => {
+                    _ => {
                         let atom = self
                             .sign(drawn, meant, ink)
                             .or_else(|| self.sign('?', meant, ink));

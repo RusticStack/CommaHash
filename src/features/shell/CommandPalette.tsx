@@ -1,4 +1,4 @@
-import { computed, effect, keymap, signal, Text, View } from "nsh";
+import { computed, keymap, signal, Text, View } from "nsh";
 import type { CommandItem } from "nsh/base";
 import { revealActionLabel } from "../../lib/vaultFs";
 import {
@@ -23,7 +23,6 @@ import {
   saveActiveTab,
   savedWorkspaces,
   setDefaultAppsDialogOpen,
-  setGalleryOpen,
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setRenameTargetPath,
@@ -43,6 +42,7 @@ import {
   toggleTabViewMode,
   vaultAllFiles,
 } from "../../store";
+import { showUpdates } from "../../updates";
 import { Command, Icon, ModalSurface, type IconName } from "../../ui";
 import { isOfficeKind } from "../../lib/office";
 import { printActiveTab } from "../export/exportTab";
@@ -54,24 +54,11 @@ interface PaletteEntryMeta {
   action: () => void;
 }
 
-const EMPTY_PALETTE: { items: CommandItem[]; meta: Map<string, PaletteEntryMeta> } = {
-  items: [],
-  meta: new Map(),
-};
-
 /** Global Command Palette (Ctrl+P for files, Ctrl+Shift+P / Ctrl+K for commands & files). */
 export function CommandPalette() {
   const query = signal("");
 
-  effect(() => {
-    if (commandPaletteOpen()) {
-      query.set("");
-    }
-  });
-
-  // Zero work while closed: only builds items & maps while the modal is open.
   const paletteData = computed(() => {
-    if (!commandPaletteOpen()) return EMPTY_PALETTE;
     const mode = commandPaletteMode();
     const id = activeTabId();
     const title = id ? tabTitle(id) : "";
@@ -191,11 +178,11 @@ export function CommandPalette() {
       addCmd("cmd:outline", "Show or hide the outline", "Appearance", "panelRight", () => toggleSidePanel(sidePanel() ?? "outline"), keymap.label("mod+shift+l"), ["headings", "backlinks", "links", "panel"]);
       addCmd("cmd:split", isSplit() ? "Show one document" : "Show two documents side by side", "Appearance", "columns", () => (isSplit() ? closeSplit() : openBeside()), keymap.label("mod+\\"), ["split", "pane", "beside"], tabIds().length < 2);
       addCmd("cmd:settings", "Settings…", "Appearance", "settings", () => setSettingsDialogOpen(true), keymap.label("mod+,"), ["preferences", "options", "white page", "text size"]);
-      addCmd("cmd:theme-system", "Theme: Follow system", "Appearance", "monitor", () => setThemePreference("system"), undefined, ["appearance", "auto"]);
-      addCmd("cmd:theme-light", "Theme: Light", "Appearance", "sun", () => setThemePreference("light"), undefined, ["appearance", "day"]);
-      addCmd("cmd:theme-dark", "Theme: Dark", "Appearance", "moon", () => setThemePreference("dark"), undefined, ["appearance", "night"]);
+      addCmd("cmd:theme-system", "Theme: Follow system", "Appearance", "monitor", () => setThemePreference("system"), undefined, ["appearance", "auto", "theme system", "system theme"]);
+      addCmd("cmd:theme-light", "Theme: Light", "Appearance", "sun", () => setThemePreference("light"), undefined, ["appearance", "day", "theme light", "light theme"]);
+      addCmd("cmd:theme-dark", "Theme: Dark", "Appearance", "moon", () => setThemePreference("dark"), undefined, ["appearance", "night", "theme dark", "dark theme"]);
       addCmd("cmd:default-apps", "Set CommaHash as Default App…", "Workspace", "checkCircle", () => setDefaultAppsDialogOpen(true), undefined, ["default", "associate", "extensions", "open with", "markdown", "csv", "mdx"]);
-      addCmd("cmd:ui-gallery", "Open UI Component Gallery", "Help", "palette", () => setGalleryOpen(true), undefined, ["design", "tokens", "components"]);
+      addCmd("cmd:updates", "Check for updates…", "Help", "download", showUpdates, undefined, ["version", "upgrade", "new", "about"]);
     }
 
     return { items, meta };
@@ -216,7 +203,6 @@ export function CommandPalette() {
       accessibilityLabel={
         commandPaletteMode() === "files" ? "Quick open file" : "Command palette"
       }
-      width="md"
       testID="command-palette-dialog"
     >
       <Command

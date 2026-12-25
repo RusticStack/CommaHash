@@ -1,15 +1,16 @@
 //! A sheet as PDF pages: values as they are shown, with widths, colors, lines and alignment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
 use ironcalc_base::types::Cell;
 
 use super::chart::{self, Sizes};
+use super::chart_pdf;
 use super::engine::{Engine, to_usize};
 use super::ops::rect_of;
-use super::refs::{Axis, Rect};
+use super::refs::{self, Axis, Rect};
 use super::view::{
     Look, NativeBorderLine, NativeBorderStyle, NativeCellAlign, NativeCellVerticalAlign, Shown,
     Viewer,
@@ -33,7 +34,6 @@ pub(super) struct Setup {
 
 pub(super) struct Printed {
     pub(super) bytes: Vec<u8>,
-    pub(super) pages: usize,
     /// Characters the fonts of the PDF do not have, printed as question marks.
     pub(super) missing: usize,
 }
@@ -59,56 +59,19 @@ pub(super) fn print(engine: &Engine, index: usize, setup: &Setup) -> Result<Prin
         left: margin,
         top: height - margin,
         scale: 1.0,
+        begun: HashSet::new(),
+        charts: Vec::new(),
         missing: 0,
     };
-    let area = printer.area();
-    let widths = Sizes::of(engine, index, Axis::Col);
-    let columns: Vec<Line> = (area.c1..=area.c2)
-        .map(|at| Line {
-            at,
-            start: 0.0,
-            size: widths.size(at) * PX,
-        })
-        .filter(|c| c.size > 0.0)
-        .collect();
-    let total: f64 = columns.iter().map(|c| c.size).sum();
-    if setup.fit_width && total > room.0 {
-        printer.scale = (room.0 / total).max(0.1);
-    }
-    let room = (room.0 / printer.scale, room.1 / printer.scale);
-    let bands = pages_of(&columns, room.0, 0.0);
-    let rows = printer.rows(area, &columns);
-    // Frozen rows are the titles of every page.
-    let frozen = engine.sheet(index).frozen_rows;
-    let titles: Vec<Line> = rows.iter().filter(|r| r.at <= frozen).cloned().collect();
-    let title_height: f64 = titles.iter().map(|r| r.size).sum();
-    let (titles, title_height) = if title_height > room.1 / 3.0 {
-        (Vec::new(), 0.0)
-    } else {
-        (titles, title_height)
-    };
-    let body: Vec<Line> = rows.into_iter().skip(titles.len()).collect();
-    let mut sheets = pages_of(&body, room.1 - title_height, title_height);
-    if sheets.is_empty() {
-        sheets.push(Vec::new());
-    }
-    if sheets.len() * bands.len().max(1) > MAX_PAGES {
-        return Err(format!("this would take more than {MAX_PAGES} pages"));
-    }
-    let titles = pages_of(&titles, f64::MAX, 0.0).pop().unwrap_or_default();
     let mut streams = Vec::new();
-    for band in &bands {
-        for body in &sheets {
-            let rows: Vec<Line> = titles.iter().chain(body).cloned().collect();
-            streams.push(printer.page(&rows, band));
-        }
+    for area in printer.areas() {
+        printer.print_area(area, room, setup.fit_width, &mut streams)?;
     }
     if streams.is_empty() {
         streams.push(String::new());
     }
     Ok(Printed {
         bytes: crate::export::pdf_from_streams(&streams, (width, height)),
-        pages: streams.len(),
         missing: printer.missing,
     })
 }
@@ -121,12 +84,14 @@ struct Line {
     size: f64,
 }
 
-/// Divides rows or columns into pages.
-fn pages_of(lines: &[Line], room: f64, offset: f64) -> Vec<Vec<Line>> {
+/// Divides rows or columns into pages. `kept` is what has to stay whole from a line on.
+fn pages_of(lines: &[Line], room: f64, offset: f64, kept: impl Fn(&Line) -> f64) -> Vec<Vec<Line>> {
     let mut pages: Vec<Vec<Line>> = Vec::new();
     let mut used = f64::MAX;
     for line in lines {
-        if used + line.size > room + 0.01 || pages.is_empty() {
+        let whole = Some(kept(line)).filter(|size| *size <= room);
+        let size = whole.unwrap_or(0.0).max(line.size);
+        if used + size > room + 0.01 && used > 0.0 || pages.is_empty() {
             pages.push(Vec::new());
             used = 0.0;
         }
@@ -141,6 +106,17 @@ fn pages_of(lines: &[Line], room: f64, offset: f64) -> Vec<Vec<Line>> {
     pages
 }
 
+/// A chart among the cells that are printed, from the first of them on.
+struct PlacedChart {
+    /// Its place among the charts of the workbook.
+    chart: usize,
+    x: f64,
+    y: f64,
+    /// The row it starts in, and how far below the start of that it ends.
+    row: i32,
+    reach: f64,
+}
+
 struct Printer<'a> {
     engine: &'a Engine,
     index: usize,
@@ -149,6 +125,10 @@ struct Printer<'a> {
     left: f64,
     top: f64,
     scale: f64,
+    /// The merged blocks whose text is on a page already.
+    begun: HashSet<Rect>,
+    /// The charts of the block of cells that is printed.
+    charts: Vec<PlacedChart>,
     missing: usize,
 }
 
@@ -162,24 +142,195 @@ struct Area {
 }
 
 impl Printer<'_> {
-    /// The cells to print: the print area somebody chose, or everything in use.
-    fn area(&self) -> Rect {
+    /// The cells to print: the print areas somebody chose, or everything in use.
+    fn areas(&self) -> Vec<Rect> {
         let id = self.engine.id(self.index);
         let mut names = self.engine.extras.names.iter();
         let chosen = names
             .find(|n| n.name.eq_ignore_ascii_case("_xlnm.Print_Area") && n.sheet == Some(id))
-            .and_then(|n| chart::block_of(&n.formula));
+            .map_or("", |n| n.formula.as_str());
+        let chosen = refs::find_refs(chosen);
+        let chosen = chosen.iter().filter_map(refs::RefToken::rect);
+        let chosen: Vec<Rect> = chosen
+            .filter_map(|rect| self.engine.clip(id, rect))
+            .collect();
+        if !chosen.is_empty() {
+            return chosen;
+        }
         let (rows, cols) = self.engine.used(id);
-        let used = Rect {
+        let mut all = Rect {
             r1: 1,
             c1: 1,
             r2: rows.max(1),
             c2: cols.max(1),
         };
-        match chosen {
-            Some((_, rect)) => self.engine.clip(id, rect).unwrap_or(used),
-            None => used,
+        // Charts often stand beside or below the cells in use.
+        let down = Sizes::of(self.engine, self.index, Axis::Row);
+        let across = Sizes::of(self.engine, self.index, Axis::Col);
+        for chart in self.engine.extras.charts.iter().filter(|c| c.sheet == id) {
+            let end = |sizes: &Sizes, at: i32, offset: f64, size: f64| {
+                sizes.locate(sizes.start(at) + offset + size).0
+            };
+            all.r2 = all
+                .r2
+                .max(end(&down, chart.at.0, chart.offset.1, chart.size.1));
+            all.c2 = all
+                .c2
+                .max(end(&across, chart.at.1, chart.offset.0, chart.size.0));
         }
+        vec![all]
+    }
+
+    /// Where the charts that start in a block of cells are on it.
+    fn place_charts(&mut self, rows: &[Line], columns: &[Line]) {
+        let id = self.engine.id(self.index);
+        let before = |lines: &[Line], at: i32| -> Option<f64> {
+            let start = lines.iter().take_while(|line| line.at < at);
+            lines.iter().find(|line| line.at >= at)?;
+            Some(start.map(|line| line.size).sum())
+        };
+        let charts = self.engine.extras.charts.iter().enumerate();
+        let charts = charts.filter(|(_, chart)| chart.sheet == id);
+        self.charts = charts
+            .filter_map(|(at, chart)| {
+                let (row, col) = chart.at;
+                if row < rows.first()?.at || col < columns.first()?.at {
+                    return None;
+                }
+                Some(PlacedChart {
+                    chart: at,
+                    x: before(columns, col)? + chart.offset.0 * PX,
+                    y: before(rows, row)? + chart.offset.1 * PX,
+                    row: rows.iter().find(|line| line.at >= row)?.at,
+                    reach: (chart.offset.1 + chart.size.1) * PX,
+                })
+            })
+            .collect();
+    }
+
+    /// Draws the charts that a page has a part of. `origin` is how far it is from the first cell of the block to the
+    /// page's, and `top` where the page's own rows start below the repeated ones.
+    /// `last` is the last row of the page, and `done` are the charts that are on a page whole already.
+    fn draw_charts(
+        &mut self,
+        origin: (f64, f64),
+        top: f64,
+        end: (f64, f64),
+        last: i32,
+        done: &mut HashSet<usize>,
+        out: &mut String,
+    ) {
+        for placed in std::mem::take(&mut self.charts) {
+            let chart = &self.engine.extras.charts[placed.chart];
+            let (x, y) = (placed.x - origin.0, placed.y - origin.1);
+            let (right, bottom) = (x + chart.size.0 * PX, y + chart.size.1 * PX);
+            let is_here = x < end.0 && right > 0.0 && placed.row <= last && bottom > top;
+            if is_here && !done.contains(&placed.chart) {
+                if y >= top && bottom <= end.1 {
+                    done.insert(placed.chart);
+                }
+                let _ = writeln!(
+                    out,
+                    "q {:.2} {:.2} {:.2} {:.2} re W n",
+                    self.x(-1.0),
+                    self.y(end.1 + 1.0),
+                    (end.0 + 2.0) * self.scale,
+                    (end.1 - top + 2.0) * self.scale
+                );
+                let spot = chart_pdf::Spot {
+                    x: self.x(x),
+                    y: self.y(y),
+                    scale: PX * self.scale,
+                };
+                let values = chart::values_of(self.engine, chart);
+                self.missing += chart_pdf::draw(chart, &values, spot, out);
+                out.push_str("Q\n");
+            }
+            self.charts.push(placed);
+        }
+    }
+
+    /// Prints a block of cells on pages of its own.
+    fn print_area(
+        &mut self,
+        area: Rect,
+        room: (f64, f64),
+        fit_width: bool,
+        pages: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let widths = Sizes::of(self.engine, self.index, Axis::Col);
+        let columns: Vec<Line> = (area.c1..=area.c2)
+            .map(|at| Line {
+                at,
+                start: 0.0,
+                size: widths.size(at) * PX,
+            })
+            .filter(|c| c.size > 0.0)
+            .collect();
+        let total: f64 = columns.iter().map(|c| c.size).sum();
+        self.scale = if fit_width && total > room.0 {
+            (room.0 / total).max(0.1)
+        } else {
+            1.0
+        };
+        let room = (room.0 / self.scale, room.1 / self.scale);
+        let bands = pages_of(&columns, room.0, 0.0, |_| 0.0);
+        let rows = self.rows(area, &columns);
+        self.place_charts(&rows, &columns);
+        // Frozen rows are the titles of every page.
+        let frozen = self.engine.sheet(self.index).frozen_rows;
+        let titles: Vec<Line> = rows.iter().filter(|r| r.at <= frozen).cloned().collect();
+        let title_height: f64 = titles.iter().map(|r| r.size).sum();
+        let (titles, title_height) = if title_height > room.1 / 3.0 {
+            (Vec::new(), 0.0)
+        } else {
+            (titles, title_height)
+        };
+        let starts = |lines: &[Line]| -> HashMap<i32, f64> {
+            let start = lines.iter().scan(0.0, |end, line| {
+                *end += line.size;
+                Some((line.at, *end - line.size))
+            });
+            start.collect()
+        };
+        let (row_starts, column_starts) = (starts(&rows), starts(&columns));
+        let body: Vec<Line> = rows.into_iter().skip(titles.len()).collect();
+        let charts = &self.charts;
+        let kept = |line: &Line| {
+            let here = charts.iter().filter(|chart| chart.row == line.at);
+            here.map(|chart| chart.reach).fold(0.0, f64::max)
+        };
+        let mut sheets = pages_of(&body, room.1 - title_height, title_height, kept);
+        if sheets.is_empty() {
+            sheets.push(Vec::new());
+        }
+        if pages.len() + sheets.len() * bands.len().max(1) > MAX_PAGES {
+            return Err(format!("this would take more than {MAX_PAGES} pages"));
+        }
+        let titles = pages_of(&titles, f64::MAX, 0.0, |_| 0.0);
+        let titles = titles.into_iter().next().unwrap_or_default();
+        for band in &bands {
+            let mut done = HashSet::new();
+            for (at, body) in sheets.iter().enumerate() {
+                let rows: Vec<Line> = titles.iter().chain(body).cloned().collect();
+                let mut page = self.page(&rows, band);
+                let origin = |line: Option<&Line>, starts: &HashMap<i32, f64>| {
+                    line.map_or(0.0, |line| starts[&line.at] - line.start)
+                };
+                let origin = (
+                    origin(band.first(), &column_starts),
+                    origin(body.first(), &row_starts),
+                );
+                let top = if at == 0 { 0.0 } else { title_height };
+                let end = |lines: &[Line]| lines.last().map_or(0.0, |line| line.start + line.size);
+                // A chart can end below the last row that fits.
+                let end = (end(band), room.1);
+                let last = rows.last().map_or(0, |row| row.at);
+                self.draw_charts(origin, top, end, last, &mut done, &mut page);
+                pages.push(page);
+            }
+        }
+        Ok(())
     }
 
     /// The rows with their heights. A row nobody gave a height grows with its text.
@@ -273,7 +424,7 @@ impl Printer<'_> {
                 if cell.is_none() && !empty && block.is_none() {
                     continue;
                 }
-                let shown = self.viewer.show(row.at, column.at, cell.map(|c| &**c));
+                let mut shown = self.viewer.show(row.at, column.at, cell.map(|c| &**c));
                 let mut area = Area {
                     x: column.start,
                     y: row.start,
@@ -289,11 +440,22 @@ impl Printer<'_> {
                             &mut lines,
                         );
                     }
-                    if (block.r1, block.c1) != (row.at, column.at) {
-                        continue;
-                    }
                     let inside =
                         |line: &&Line, first: i32, last: i32| (first..=last).contains(&line.at);
+                    let top = rows.iter().find(|r| inside(r, block.r1, block.r2));
+                    let left = columns.iter().find(|c| inside(c, block.c1, block.c2));
+                    if top.map(|r| r.at) != Some(row.at) || left.map(|c| c.at) != Some(column.at) {
+                        continue;
+                    }
+                    // The first cell, which has the content, can be hidden or on an earlier page.
+                    let is_first = (block.r1, block.c1) == (row.at, column.at);
+                    if !is_first {
+                        let first = sheet.sheet_data.cell(block.r1, block.c1);
+                        shown = self.viewer.show(block.r1, block.c1, first.as_deref());
+                    }
+                    if !self.begun.insert(**block) && !is_first {
+                        shown.text.clear();
+                    }
                     let across = columns.iter().filter(|c| inside(c, block.c1, block.c2));
                     area.width = across.map(|c| c.size).sum();
                     let down = rows.iter().filter(|r| inside(r, block.r1, block.r2));
@@ -532,7 +694,7 @@ impl Printer<'_> {
                 self.x(x),
                 self.y(base)
             );
-            self.push_text(&line, out);
+            self.missing += push_encoded(&line, out);
             out.push_str(") Tj ET");
             for (on, height) in [(look.underline, -0.12), (look.strike, 0.26)] {
                 if on {
@@ -550,25 +712,28 @@ impl Printer<'_> {
             y += step;
         }
     }
+}
 
-    fn push_text(&mut self, text: &str, out: &mut String) {
-        for c in text.chars() {
-            match code_of(c) {
-                Some(code @ (b'(' | b')' | b'\\')) => {
-                    out.push('\\');
-                    out.push(char::from(code));
-                }
-                Some(code @ b' '..=b'~') => out.push(char::from(code)),
-                Some(code) => {
-                    let _ = write!(out, "\\{code:03o}");
-                }
-                None => {
-                    self.missing += 1;
-                    out.push('?');
-                }
+/// Writes a text as the fonts of the PDF have it. Gives how many of its letters they do not have.
+pub(super) fn push_encoded(text: &str, out: &mut String) -> usize {
+    let mut missing = 0;
+    for c in text.chars() {
+        match code_of(c) {
+            Some(code @ (b'(' | b')' | b'\\')) => {
+                out.push('\\');
+                out.push(char::from(code));
+            }
+            Some(code @ b' '..=b'~') => out.push(char::from(code)),
+            Some(code) => {
+                let _ = write!(out, "\\{code:03o}");
+            }
+            None => {
+                missing += 1;
+                out.push('?');
             }
         }
     }
+    missing
 }
 
 pub(super) fn line_height(size: f64) -> f64 {
@@ -584,7 +749,7 @@ pub(super) fn count_lines(shown: &Shown, width: f64) -> u32 {
 }
 
 /// `#RRGGBB` as the three numbers of a PDF.
-fn rgb(color: &str) -> String {
+pub(super) fn rgb(color: &str) -> String {
     let part = |at: usize| {
         let digits = color.get(at..at + 2).unwrap_or("00");
         f64::from(u8::from_str_radix(digits, 16).unwrap_or(0)) / 255.0

@@ -279,7 +279,7 @@ export class LiveMarkdownBridge {
 
   /** Records that the editor shows `uri` for the image the document names `src`. */
   registerImage(uri: string, src: string): void {
-    this.imageSources.set(uri, markdownImageTarget(src));
+    this.imageSources.set(uri, markdownTarget(src));
   }
 
   /** The Markdown source of the document the editor serialized as `serialized`. */
@@ -620,7 +620,7 @@ function linkSafe(uri: string): string {
   return uri.replace(/[()\s]/g, (c) => (c === "(" ? "%28" : c === ")" ? "%29" : "%20"));
 }
 
-/** Wraps an image source for a Markdown link target. */
-export function markdownImageTarget(src: string): string {
-  return /[\s()]/.test(src) ? `<${src}>` : src;
+/** The address of a link or an image as Markdown has it. */
+export function markdownTarget(address: string): string {
+  return /[\s()]/.test(address) ? `<${address}>` : address;
 }

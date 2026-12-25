@@ -24,10 +24,10 @@ async function makeBook(name: string, rows: string[][]): Promise<{ dir: string; 
 }
 
 /** The app with the workbook double-clicked in the file manager. */
-async function openBook(dir: string): Promise<App> {
+async function openBook(dir: string, storage: Record<string, string> = {}): Promise<App> {
   const app = await open("./App.tsx", {
     ...DESKTOP,
-    storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false" },
+    storage: { "commahash.vaultRoot": dir, "commahash.autosave": "false", ...storage },
     modules: { "commahash-native": { "SystemNative.launchFileArgs": [path.join(dir, "Book.xlsx")] } },
   });
   await app.waitFor("label:Close Book.xlsx", SLOW);
@@ -81,6 +81,22 @@ test("typing goes into the cells, formulas count, and the workbook is saved", as
   await saves(app, file, 4, 2, "Item|Price\nPen|2\nBook|10\nTotal|12");
 });
 
+test("autosave leaves alone what is being typed in a cell", async () => {
+  const { dir, file } = await makeBook("sheet-autosave", [["1"], ["2"]]);
+  const app = await openBook(dir, { "commahash.autosave": "true" });
+  await goTo(app, "A2");
+  await app.type(FIELD, "5");
+  await app.keyboard.press("enter");
+  await app.type(FIELD, "=SUM(A1");
+  const now = () => textIn(file, 3, 1).catch(() => "");
+  for (let i = 0; i < 100 && (await now()) !== "1\n5\n"; i++) await app.wait(100);
+  expect(await now()).toBe("1\n5\n");
+  await app.type(FIELD, ":A2)");
+  await app.keyboard.press("enter");
+  for (let i = 0; i < 100 && (await now()) !== "1\n5\n6"; i++) await app.wait(100);
+  expect(await now()).toBe("1\n5\n6");
+});
+
 test("typing a formula shows functions to pick from, and what the one being typed takes", async () => {
   const { dir, file } = await makeBook("sheet-help", [["4"], ["6"]]);
   const app = await openBook(dir);
@@ -121,6 +137,18 @@ test("the toolbar formats, sums, sorts and merges the selected cells", async () 
   expect(book.cell(id, 4, 1).input).toBe("=SUM(B2:B4)");
   expect(book.cell(id, 4, 1).text).toContain("60");
   book.dispose();
+});
+
+test("an empty cell can be copied over another one", async () => {
+  const { dir, file } = await makeBook("sheet-paste", [["a", ""], ["b", ""]]);
+  const app = await openBook(dir);
+  await goTo(app, "B1");
+  await app.keyboard.press("mod+c");
+  await app.wait(100);
+  await goTo(app, "A1");
+  await app.keyboard.press("mod+v");
+  await app.wait(100);
+  await saves(app, file, 2, 2, "|\nb|");
 });
 
 test("sheets are added, renamed and deleted by their tabs", async () => {
@@ -167,9 +195,35 @@ test("a chart is made of the cells around the selected one, changed and deleted"
   expect(`${chart.kind} ${chart.title}`).toBe("line Sales");
   book.dispose();
 
+  // Keys typed in a field are not for the selected chart.
+  await app.touch([{ id: 1, actions: [{ type: "down", target: "id:chart-handle", position: { x: 20, y: 6 } }, { type: "up" }] }]);
+  await app.press("label:Chart options");
+  await app.press("text:Title…");
+  await app.waitFor("label:Title", SLOW);
+  await app.type("label:Title", "s");
+  await app.keyboard.press("backspace");
+  await app.press("text:Save");
+  await app.waitFor("label:Chart, Sales", SLOW);
+  await app.keyboard.press("delete");
+  await app.waitUntil(() => app.count("label:Chart options") === 0, SLOW);
+  await app.keyboard.press("mod+z");
+  await app.waitFor("label:Chart, Sales", SLOW);
+
   await app.press("label:Chart options");
   await app.press("text:Delete chart");
   await app.waitUntil(() => app.count("label:Chart options") === 0, SLOW);
+});
+
+test("the wheel scrolls the cells away from the selected one", async () => {
+  const { dir } = await makeBook("sheet-scroll", [["one"]]);
+  const app = await openBook(dir);
+  await goTo(app, "B9");
+  const before = app.layout(FIELD)!;
+  await app.wheel("id:sheet-cells", { y: 600 });
+  // The field waits at the edge of the view while its cell is out of sight.
+  expect(app.layout(FIELD)!.y).toBe(before.y - 160);
+  await app.wheel("id:sheet-cells", { y: -540 });
+  expect(app.layout(FIELD)!.y).toBe(before.y - 60);
 });
 
 test("find goes through the cells and replaces in them", async () => {

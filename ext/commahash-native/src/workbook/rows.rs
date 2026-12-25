@@ -5,17 +5,16 @@ use std::collections::HashMap;
 use ironcalc_base::types::Cell;
 
 use super::engine::{Engine, to_i32};
-use super::input::{self, Typed};
+use super::input::{self, Conventions, NumberKind, Typed};
 use super::refs::{LAST_COL, LAST_ROW};
 use super::value::{self, Value};
 
-/// Whether a text of digits is a name and not an amount: a postal code, a phone number, the number
-/// of a card. As a number it would lose digits.
+/// Whether a number is a name and not an amount: a postal code, a phone number. It would lose its
+/// first characters.
 fn is_code(text: &str) -> bool {
-    let digits = text.bytes().filter(u8::is_ascii_digit).count();
     let leading_zero = text.starts_with('0') && text[1..].starts_with(|c: char| c.is_ascii_digit());
     let numeric = !text.contains(|c: char| c.is_alphabetic());
-    numeric && (leading_zero || text.starts_with('+') || digits > 15)
+    numeric && (leading_zero || text.starts_with('+'))
 }
 
 /// A workbook with one sheet that holds these rows. Numbers and dates become values; everything
@@ -23,13 +22,12 @@ fn is_code(text: &str) -> bool {
 pub(super) fn from_rows<'a, R>(
     name: &str,
     rows: impl Iterator<Item = R>,
-    day_first: bool,
+    conventions: Conventions,
 ) -> Result<Engine, String>
 where
     R: Iterator<Item = &'a str>,
 {
     let mut engine = Engine::blank()?;
-    engine.day_first = day_first;
     let name = free_of_signs(name);
     if !name.is_empty() {
         engine.sheet_mut(0).name = name;
@@ -49,13 +47,18 @@ where
             if text.is_empty() {
                 continue;
             }
-            let typed = if is_code(text) || text.starts_with(['=', '\'']) {
+            let typed = if text.starts_with(['=', '\'']) {
                 Typed::Empty
             } else {
-                input::read(text, day_first)
+                input::read(text, conventions)
             };
             let cell = match typed {
-                Typed::Number { value, format, .. } => {
+                // Dates and times may start with a zero.
+                Typed::Number {
+                    value,
+                    format,
+                    kind,
+                } if kind == NumberKind::Moment || !is_code(text) => {
                     let look = match format {
                         Some(format) => match formats.get(&format) {
                             Some(&look) => look,
@@ -168,38 +171,9 @@ pub(super) fn to_text(engine: &Engine) -> String {
 pub(super) fn place_of_line(engine: &Engine, line: usize, text: &str) -> Option<(usize, i32, i32)> {
     let (index, row, cells) = all_lines(engine).nth(line.checked_sub(1)?)?;
     let wanted = text.to_lowercase();
-    let found = cells.iter().find(|(_, shown)| shown.to_lowercase().contains(&wanted));
+    let found = cells
+        .iter()
+        .find(|(_, shown)| shown.to_lowercase().contains(&wanted));
     let (col, _) = found.or_else(|| cells.first())?;
     Some((index, row, *col))
-}
-
-/// A sheet as lines of CSV.
-pub(super) fn to_csv(engine: &Engine, index: usize, delimiter: u8) -> String {
-    let lines = lines_of(engine, index);
-    let last_col = lines.iter().filter_map(|(_, line)| Some(line.last()?.0)).max().unwrap_or(0);
-    let mut out = String::new();
-    let mut next_row = 1;
-    let separator = char::from(delimiter);
-    for (row, line) in lines {
-        while next_row < row {
-            (1..last_col).for_each(|_| out.push(separator));
-            out.push('\n');
-            next_row += 1;
-        }
-        let mut next_col = 1;
-        for (col, text) in line {
-            while next_col < col {
-                out.push(separator);
-                next_col += 1;
-            }
-            crate::csv::push_escaped_csv_cell(&mut out, &text, delimiter);
-        }
-        while next_col < last_col {
-            out.push(separator);
-            next_col += 1;
-        }
-        out.push('\n');
-        next_row += 1;
-    }
-    out
 }

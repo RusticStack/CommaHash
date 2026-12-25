@@ -4,16 +4,18 @@ import { isOfficeKind } from "../../lib/office";
 import {
   activeTabId,
   autosaveEnabled,
+  isSaving,
   openCommandPalette,
   saveActiveTab,
-  saveStatus,
   setAutosaveEnabled,
   tabCsvSheet,
   tabDirty,
   tabDocStats,
   tabKind,
+  tabPath,
 } from "../../store";
 import { Button, StatusDot } from "../../ui";
+import { openDownloadPage, restartToUpdate, updateState } from "../../updates";
 
 /**
  * Minimal, whisper-quiet bottom status strip integrated into the outer recessed shell.
@@ -35,41 +37,62 @@ export function StatusBar() {
     return `${label} · ${stats.words.toLocaleString()} words · ${stats.readingMinutes} min read`;
   });
 
-  const dirty = () => {
+  /** The document has edits, or no file yet. */
+  const unsaved = () => {
     const id = activeTabId();
-    return id ? tabDirty(id) : false;
+    return id ? tabDirty(id) || tabPath(id) === null : false;
   };
 
   const stateLabel = () => {
     if (!activeTabId()) return null;
-    if (saveStatus() === "saving") return "Saving…";
-    if (dirty()) return "Unsaved";
+    if (isSaving()) return "Saving…";
+    if (unsaved()) return "Unsaved";
     return "Saved";
   };
 
   return (
     <View class="h-7 flex-row items-center justify-between bg-sidebar px-3.5">
-      <Text class="truncate text-xs tabular-nums text-muted-foreground/85">
+      <Text class="truncate text-xs tabular-nums text-muted-foreground">
         {summary()}
       </Text>
 
       <View class="flex-row items-center gap-2">
+        <If when={updateState().step === "ready"}>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="download"
+            label="Restart to update"
+            testID="status-update"
+            onPress={() => void restartToUpdate()}
+          />
+        </If>
+        <If when={updateState().step === "manual"}>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="download"
+            label="Update available"
+            testID="status-update"
+            onPress={openDownloadPage}
+          />
+        </If>
         <If when={stateLabel()}>
           {(lbl) => (
             <View class="flex-row items-center gap-1.5">
-              <If when={dirty()}>
-                <StatusDot tone="dirty" />
+              <If when={unsaved()}>
+                <StatusDot />
               </If>
               <Button
                 variant="ghost"
                 size="xs"
                 accessibilityLabel={lbl()}
                 onPress={() => {
-                  if (dirty()) void saveActiveTab();
+                  if (unsaved()) void saveActiveTab();
                 }}
                 class="px-1.5"
               >
-                <Text class={`text-xs ${dirty() ? "font-medium text-foreground" : "text-muted-foreground/80"}`}>
+                <Text class={`text-xs ${unsaved() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
                   {lbl()}
                 </Text>
               </Button>
@@ -84,7 +107,7 @@ export function StatusBar() {
           onPress={() => setAutosaveEnabled(!autosaveEnabled())}
           class="px-1.5"
         >
-          <Text class="text-xs text-muted-foreground/75">
+          <Text class="text-xs text-muted-foreground">
             {autosaveEnabled() ? "Autosave" : "Autosave off"}
           </Text>
         </Button>
@@ -96,7 +119,7 @@ export function StatusBar() {
           onPress={() => openCommandPalette("all")}
           class="px-1.5"
         >
-          <Text class="font-mono text-xs text-muted-foreground/70">
+          <Text class="font-mono text-xs text-muted-foreground">
             {keymap.label("mod+shift+p")}
           </Text>
         </Button>

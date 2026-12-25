@@ -1,7 +1,7 @@
 import type { NativeWordPage } from "commahash-native";
 import { effect, signal, untracked, View } from "nsh";
 import { Button, Dialog, Field, Select, Switch } from "../../ui";
-import { marginsFrom, orient, PAPERS, paperOf } from "./pageSetup";
+import { marginsFrom, orient, PAPERS, paperOf, typedMargins } from "./pageSetup";
 
 /** The paper, its margins, and what every page repeats. */
 export function WordPageSetup(props: {
@@ -12,17 +12,10 @@ export function WordPageSetup(props: {
 }) {
   const page = signal(untracked(() => props.page));
   const margins = signal({ top: "", bottom: "", left: "", right: "" });
-  const inCentimeters = (points: number) => String(Math.round((points / 72) * 254) / 100);
   effect(() => {
     if (!props.open) return;
-    const now = props.page;
-    page.set(now);
-    margins.set({
-      top: inCentimeters(now.marginTop),
-      bottom: inCentimeters(now.marginBottom),
-      left: inCentimeters(now.marginLeft),
-      right: inCentimeters(now.marginRight),
-    });
+    page.set(props.page);
+    margins.set(typedMargins(props.page));
   });
   const read = () => marginsFrom(margins(), page());
   const isLandscape = () => page().widthPt > page().heightPt;
@@ -82,8 +75,8 @@ export function WordPageSetup(props: {
           {margin("left", "Left (cm)")}
           {margin("right", "Right (cm)")}
         </View>
-        <Field label="Header" value={page().headerText} onChange={(headerText) => change({ headerText })} size="sm" error={null} />
-        <Field label="Footer" value={page().footerText} onChange={(footerText) => change({ footerText })} size="sm" error={read().error} />
+        <Field label="Header" value={page().headerText} onChange={(headerText) => change({ headerText })} size="sm" multiline />
+        <Field label="Footer" value={page().footerText} onChange={(footerText) => change({ footerText })} size="sm" multiline error={read().error} />
         <Switch checked={page().pageNumbers} label="Page numbers" onChange={(pageNumbers) => change({ pageNumbers })} />
       </View>
     </Dialog>

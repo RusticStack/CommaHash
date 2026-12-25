@@ -1,13 +1,5 @@
 import { LayoutAnimation, reduceMotion } from "nsh";
 
-/** Semantic motion duration tokens (milliseconds). */
-export const motionDuration = {
-  instant: 120,
-  fast: 160,
-  base: 220,
-  slow: 280,
-} as const;
-
 /** Shared Tailwind transition classes for controls and popups. */
 export const motionClass = {
   control:
@@ -21,14 +13,13 @@ export const motionClass = {
   popupEnding: "opacity-0 scale-[0.97] motion-reduce:opacity-100 motion-reduce:scale-100",
   tooltipStarting: "opacity-0 scale-95 motion-reduce:opacity-100 motion-reduce:scale-100",
   tooltipEnding: "opacity-0 motion-reduce:opacity-100",
-  fade: "transition-opacity duration-150 motion-reduce:transition-none",
 } as const;
 
 /** Runs a native layout animation for a user-initiated structural change (e.g. sidebar collapse). */
 export function animateLayoutChange(): void {
   if (reduceMotion()) return;
   LayoutAnimation.configureNext({
-    duration: motionDuration.base,
+    duration: 220,
     update: { type: "easeInEaseOut" },
     create: { type: "easeOut", property: "opacity" },
     delete: { type: "easeIn", property: "opacity" },

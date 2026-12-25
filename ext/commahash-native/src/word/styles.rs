@@ -430,16 +430,15 @@ impl Theme {
     fn font(&self, item: &El<'_>) -> Option<String> {
         let theme = item.attr("asciiTheme").or_else(|| item.attr("hAnsiTheme"));
         let named = match theme {
-            Some(name) if name.starts_with("major") => self.major.clone(),
-            Some(_) => self.minor.clone(),
+            Some(name) if name.starts_with("major") => self.major.as_deref(),
+            Some(_) => self.minor.as_deref(),
             None => None,
         };
-        named.or_else(|| {
-            item.attr("ascii")
-                .or_else(|| item.attr("hAnsi"))
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-        })
+        let name = named
+            .or_else(|| item.attr("ascii"))
+            .or_else(|| item.attr("hAnsi"))?;
+        // The same as the editor gives back, or untouched text would seem to have a new font.
+        super::model::font_family(name)
     }
 }
 
@@ -1027,7 +1026,7 @@ impl Numbering {
             .definitions
             .iter()
             .filter_map(|(id, definition)| {
-                let num = styles.para_of(definition.linked.as_deref()).num?;
+                let num = styles.para_of(Some(definition.linked.as_deref()?)).num?;
                 Some((*id, out.instances.get(&num)?.definition))
             })
             .filter(|(id, target)| id != target)

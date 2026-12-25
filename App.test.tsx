@@ -96,11 +96,8 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   // Open Command Palette via keyboard shortcut (no permanent search bar in title bar)
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette-dialog");
-  await app.type("id:command-palette-dialog", "Gallery");
-  await app.waitFor("Open UI Component Gallery");
-  await app.press("Open UI Component Gallery");
-  await app.waitFor("CommaHash UI Component Gallery");
-  await app.press("Close gallery");
+  await app.type("id:command-palette-dialog", "Theme: Light");
+  await app.press("Theme: Light");
   await app.waitFor("id:mode-reading");
 
   // Open Theme menu and switch to Dark then Light
@@ -115,6 +112,9 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   const outDir = path.resolve(".nsh", "test-exports");
   const pdfOut = path.join(outDir, "Welcome-test.pdf");
   const docxOut = path.join(outDir, "Welcome-test.docx");
+  // The dialog asks before it replaces a file.
+  await fs.unlink(pdfOut).catch(() => {});
+  await fs.unlink(docxOut).catch(() => {});
 
   await app.press("id:doc-export-btn");
   await app.waitFor("id:export-dialog");

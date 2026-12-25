@@ -31,14 +31,9 @@ import {
 } from "nsh/base";
 import { resolveImageSource } from "../../lib/files";
 import { LiveMarkdownBridge } from "../../lib/liveMarkdown";
-import {
-  extractFrontmatter,
-  withProperty,
-  type FrontmatterProperty,
-} from "../../lib/obsidian";
+import { extractFrontmatter, withProperty, type PropertyChange } from "../../lib/obsidian";
 import {
   activeTabId,
-  dialogOpen,
   markTabDirty,
   findNote,
   onReveal,
@@ -57,7 +52,7 @@ import {
   vaultAssetIndex,
   vaultRoot,
 } from "../../store";
-import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
+import { noteMaxWidth, noteTextStyle, settings } from "../../settings";
 import {
   animateLayoutChange,
   Button,
@@ -65,6 +60,7 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
+  modalOpen,
   showToast,
   Submenu,
   Toggle,
@@ -109,9 +105,15 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   // A second document, never shown: it tells how the editor writes a piece of Markdown.
   let scratch: RichEditorSession | null = null;
   const canonicalize = (text: string) => {
-    scratch ??= createRichEditor({ extensions, content: "", format: "markdown", editable: true });
-    scratch.setContent(text, "markdown");
-    return scratch.getMarkdown();
+    try {
+      scratch ??= createRichEditor({ extensions, content: "", format: "markdown", editable: true });
+      scratch.setContent(text, "markdown");
+      return scratch.getMarkdown();
+    } catch {
+      // The parser fails on a few texts. As they are, they count as changed, and what the editor has is written.
+      scratch = null;
+      return text;
+    }
   };
 
   const resolveImage = (src: string) => {
@@ -159,6 +161,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   const formatBarOpen = signal(false);
   const imageDialogOpen = signal(false);
   const linkDialogOpen = signal(false);
+  const addingProperty = signal(false);
   const dropActive = signal(false);
 
   const flushMarkdownToStore = () => {
@@ -173,7 +176,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       head = (session.doc.attrs?.properties as string | null) ?? opened.head;
     }
     lastAppliedBody = bridge.merge(session.getMarkdown());
-    updateTabContent(props.tabId, head + lastAppliedBody, { external: false, recordUndo: false });
+    updateTabContent(props.tabId, head + lastAppliedBody);
   };
 
   registerTabFlush(props.tabId, flushMarkdownToStore);
@@ -231,6 +234,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     untracked(() => drawSyntax(false));
   });
 
+  const linkHere = () => (session.getAttributes("link") as { href?: string }).href;
   /** The link at the caret: a wikilink's note or a link's address. */
   const linkAtCaret = (): { label: string; open: () => void } | null => {
     rev();
@@ -242,13 +246,13 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       return { label: target, open: () => void openWikilink(target, tabPath(props.tabId)) };
     }
     if (!isMarkOrNodeActive("link")) return null;
-    const { href } = session.getAttributes("link") as { href?: string };
+    const href = linkHere();
     return href ? { label: href, open: () => void openHref(href) } : null;
   };
 
   const openHref = async (href: string) => {
     if (/^https?:|^mailto:/i.test(href)) await openUrl(href).catch(() => {});
-    else if (!href.startsWith("#")) await openNoteLink(tabPath(props.tabId), href);
+    else await openNoteLink(tabPath(props.tabId), href);
   };
 
   const stopHistory = session.on("transaction", (tr) => {
@@ -376,7 +380,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     }
     for (const pasted of paste.files) {
       if (!pasted.mime.startsWith("image/")) continue;
-      const image = await addImageData(props.tabId, pasted.data, pasted.mime, pasted.name);
+      const image = await addImageData(props.tabId, { bytes: pasted.data, mime: pasted.mime, name: pasted.name });
       if (image) insertImages([image]);
     }
     for (const file of paste.tooLarge) {
@@ -431,11 +435,14 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     session.focus();
   };
 
-  const editProperty = (key: string, value: FrontmatterProperty["value"] | null) => {
+  const editProperty = (key: string, change: PropertyChange): boolean => {
     flushMarkdownToStore();
-    setHead(splitSource(withProperty(tabContent(props.tabId), key, value)).head);
+    const next = withProperty(tabContent(props.tabId), key, change);
+    if (next === null) return false;
+    setHead(splitSource(next).head);
     pendingSync = true;
     flushMarkdownToStore();
+    return true;
   };
 
   /* ── Find ── */
@@ -451,7 +458,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
   effect(() => {
     if (!showing()) return;
     const step = (command: typeof undo) => () => {
-      if (!untracked(dialogOpen)) session.run(command());
+      if (!untracked(modalOpen)) session.run(command());
     };
     const unbind = [
       keymap.bind("mod+z", step(undo), { when: "notEditing" }),
@@ -461,14 +468,13 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
     return () => unbind.forEach((stop) => stop());
   });
 
-  const applyLink = (link: { href: string; label?: string }) => {
-    if (link.label) {
-      session.run(insertContent(`[${link.label}](${link.href})`, "markdown"));
-    } else if (isMarkOrNodeActive("link")) {
-      session.run(chain([extendMarkRange("link"), command("setLink", { href: link.href })]));
-    } else {
-      session.run(command("setLink", { href: link.href }));
-    }
+  const applyLink = ({ href, label }: { href: string; label?: string }) => {
+    const isLink = isMarkOrNodeActive("link");
+    const text = label ?? (isLink || hasSelectedText() ? null : href);
+    const change = text
+      ? insertContent({ type: "text", text, marks: [{ type: "link", attrs: { href } }] })
+      : command("setLink", { href });
+    session.run(isLink ? chain([extendMarkRange("link"), change]) : change);
     session.focus();
   };
 
@@ -534,6 +540,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
               icon="link"
               onSelect={() => linkDialogOpen.set(true)}
             />
+            <MenuItem label="Property…" icon="tags" onSelect={() => addingProperty.set(true)} />
             <MenuSeparator />
             <MenuItem
               label="3×3 Table"
@@ -579,7 +586,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                 icon="undo"
                 size="xs"
                 accessibilityLabel="Undo"
-                tooltip="Undo (Ctrl+Z)"
+                tooltip={`Undo (${keymap.label("mod+z")})`}
                 disabled={!canUndo()}
                 onPress={() => session.run(undo())}
               />
@@ -587,7 +594,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
                 icon="redo"
                 size="xs"
                 accessibilityLabel="Redo"
-                tooltip="Redo (Ctrl+Y)"
+                tooltip={`Redo (${keymap.label("mod+y")})`}
                 disabled={!canRedo()}
                 onPress={() => session.run(redo())}
               />
@@ -598,7 +605,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
         <DocumentModeControls tabId={props.tabId} />
       </View>
 
-      <SessionFindBar find={find} placeholder="Find in note…" />
+      <SessionFindBar find={find} showing={showing} placeholder="Find in note…" />
 
       {/* Collapsible Contextual Formatting Drawer (hidden by default to maximize calm writing space) */}
       <If when={formatBarOpen()}>
@@ -736,6 +743,8 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       >
         <FrontmatterBar
           tabId={props.tabId}
+          adding={addingProperty()}
+          onAddingChange={addingProperty.set}
           onEditProperty={editProperty}
         />
 
@@ -812,7 +821,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
             ) : undefined
           }
           styles={{
-            content: { maxWidth: TEXT_WIDTH_PT[settings().textWidth] ?? undefined, ...noteTextStyle() },
+            content: { maxWidth: noteMaxWidth(), ...noteTextStyle() },
             nodes: {
               paragraph: noteTextStyle(),
               "heading[level=1]": noteTextStyle(1),
@@ -893,6 +902,7 @@ export function MarkdownLiveEditor(props: { tabId: string }) {
       <If when={linkDialogOpen()}>
         <InsertLinkDialog
           open={linkDialogOpen()}
+          initialHref={linkHere()}
           onOpenChange={linkDialogOpen.set}
           onInsert={applyLink}
         />

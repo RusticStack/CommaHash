@@ -17,6 +17,8 @@ use super::value::{self, Value};
 
 /// The most cells one change may touch one by one.
 const MAX_TOUCHED: i64 = 2_000_000;
+/// The most whole rows one change may give a look or a height, unless it is all of them.
+pub(super) const MAX_ROWS: i32 = 100_000;
 
 /// The size of a column or row nobody changed, in the units of the file format.
 pub(super) const DEFAULT_WIDTH: f64 = 9.140_625;
@@ -70,7 +72,36 @@ impl Engine {
             .try_for_each(|&(row, col, typed)| self.enter_one(index, (row, col), typed, &inherited))
     }
 
-    /// Enters typed text in a cell, or changes nothing if it cannot be entered.
+    /// Enters text typed for the cell `from` in every cell of a block. A formula reads in each as if
+    /// it was copied there.
+    pub(super) fn enter_all(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        from: Spot,
+        typed: &str,
+    ) -> Result<(), String> {
+        if rect.count() > MAX_TOUCHED {
+            return Err("select fewer cells to fill".to_owned());
+        }
+        let inherited = Inherited::of(self.sheet(index));
+        for row in rect.r1..=rect.r2 {
+            for col in rect.c1..=rect.c2 {
+                if self.covered_by(index, row, col).is_some() {
+                    continue;
+                }
+                if typed.starts_with('=') {
+                    let formula = refs::translate(typed, row - from.0, col - from.1);
+                    self.enter_one(index, (row, col), &formula, &inherited)?;
+                } else {
+                    self.enter_one(index, (row, col), typed, &inherited)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enters typed text in a cell. If that fails, the cell may have lost what it had.
     fn enter_one(
         &mut self,
         index: usize,
@@ -86,24 +117,16 @@ impl Engine {
             return Err("this cell is hidden in a merged cell".to_owned());
         }
         let look = self.look_from(index, row, col, inherited);
-        let has_lines = typed.contains('\n') && !typed.starts_with('=');
-        let style = self.style(look);
-        let shows_lines = style.alignment.is_some_and(|a| a.wrap_text);
-        let as_text = style.num_fmt == "@";
+        let as_text = self.style(look).num_fmt == "@";
         let typed = match typed {
             "" => Typed::Empty,
             text if as_text => Typed::Text {
                 text: text.strip_prefix('\'').unwrap_or(text).to_owned(),
                 quoted: false,
             },
-            text => input::read(text, self.day_first),
+            text => input::read(text, self.conventions),
         };
-        self.put_typed(index, (row, col), typed, look, inherited)?;
-        if has_lines && !shows_lines {
-            let wrap = StyleChange::parse("alignment.wrapText", "true")?;
-            self.set_style(index, Rect::cell(row, col), &wrap)?;
-        }
-        Ok(())
+        self.put_typed(index, (row, col), typed, look, inherited)
     }
 
     pub(super) fn look_from(&self, index: usize, row: i32, col: i32, from: &Inherited) -> i32 {
@@ -114,7 +137,7 @@ impl Engine {
     }
 
     /// An empty cell with a look, or nothing if the row or column gives it that look already.
-    fn empty_cell(look: i32, row: i32, col: i32, from: &Inherited) -> Option<Cell> {
+    pub(super) fn empty_cell(look: i32, row: i32, col: i32, from: &Inherited) -> Option<Cell> {
         (look != from.look(row, col)).then_some(Cell::EmptyCell { s: look })
     }
 
@@ -215,7 +238,7 @@ impl Engine {
         };
         let style = self.style(cell.get_style());
         let value = value::value_of(&cell, &self.model.workbook.shared_strings);
-        value::typed_text(&value, &style.num_fmt, style.quote_prefix, self.day_first)
+        value::typed_text(&value, &style.num_fmt, style.quote_prefix, self.conventions)
     }
 
     /// Puts a link on a cell, or takes it away.
@@ -253,12 +276,16 @@ impl Engine {
                 self.put(index, row, col, cell);
             }
         }
-        let gone = |spot: &Spot| rect.contains(spot.0, spot.1);
-        if self.sheet(index).links.keys().any(gone) {
+        self.drop_links(index, |spot| rect.contains(spot.0, spot.1));
+        Ok(())
+    }
+
+    /// Takes the links of these cells away.
+    pub(super) fn drop_links(&mut self, index: usize, gone: impl Fn(&Spot) -> bool) {
+        if self.sheet(index).links.keys().any(&gone) {
             self.keep_shell(index, false);
             self.sheet_mut(index).links.retain(|spot, _| !gone(spot));
         }
-        Ok(())
     }
 
     /// The cells that exist in a block, with their looks.
@@ -406,12 +433,9 @@ impl Engine {
                     }
                 }
             } else {
-                for row in rect.r1..=rect.r2 {
-                    let made = change(self, (inherited.look(row, 2), place(row, 2)));
-                    let entry = self.row_entry(index, row);
-                    entry.s = made;
-                    entry.custom_format = made != 0;
-                }
+                return self.format_rows(index, rect, &inherited, |engine, look, (row, col)| {
+                    change(engine, (look, place(row, col)))
+                });
             }
             return Ok(());
         }
@@ -430,7 +454,55 @@ impl Engine {
         Ok(())
     }
 
-    fn format_cols(
+    /// Gives whole rows a look. Where a column has a look of its own, the cell keeps what it has of
+    /// that.
+    fn format_rows(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        inherited: &Inherited,
+        mut change: impl FnMut(&mut Self, i32, Spot) -> i32,
+    ) -> Result<(), String> {
+        // Most columns look like the last one, also where somebody gave all of them a look.
+        let usual = inherited.col(LAST_COL);
+        let special = (1..LAST_COL).map(|col| (col, inherited.col(col)));
+        let special: Vec<(i32, i32)> = special.filter(|(_, look)| *look != usual).collect();
+        let crossings = i64::from(rect.rows()) * i64::from(to_i32(special.len()));
+        if rect.rows() > MAX_ROWS || crossings > MAX_TOUCHED {
+            return Err("select fewer rows".to_owned());
+        }
+        let mut looks = Vec::new();
+        for row in rect.r1..=rect.r2 {
+            let own = inherited.row(row);
+            let made = change(self, own.unwrap_or(usual), (row, 2));
+            looks.push((row, made));
+            if own.is_some() {
+                continue;
+            }
+            for &(col, look) in &special {
+                if self.sheet(index).sheet_data.cell(row, col).is_some() {
+                    continue;
+                }
+                let s = change(self, look, (row, col));
+                let taken_over = if made == 0 { look } else { made };
+                if s != taken_over {
+                    self.put(index, row, col, Some(Cell::EmptyCell { s }));
+                }
+            }
+        }
+        self.set_row_looks(index, looks);
+        Ok(())
+    }
+
+    /// Gives rows a look of their own, or with 0 none.
+    pub(super) fn set_row_looks(&mut self, index: usize, looks: Vec<(i32, i32)>) {
+        self.change_rows(index, looks, |row, look| {
+            row.s = look;
+            row.custom_format = look != 0;
+        });
+    }
+
+    pub(super) fn format_cols(
         &mut self,
         index: usize,
         rect: Rect,
@@ -485,15 +557,21 @@ impl Engine {
             .unwrap_or(DEFAULT_HEIGHT)
     }
 
-    /// The entry of a row in the list of rows that differ, added if it is new.
-    fn row_entry(&mut self, index: usize, row: i32) -> &mut Row {
+    /// Changes the entries of rows in the list of rows that differ, added if they are new.
+    fn change_rows<T>(
+        &mut self,
+        index: usize,
+        changes: impl IntoIterator<Item = (i32, T)>,
+        change: impl Fn(&mut Row, T),
+    ) {
         let height = self.default_height(index);
         let rows = &mut self.sheet_mut(index).rows;
-        let at = match rows.iter().position(|r| r.r == row) {
-            Some(at) => at,
-            None => {
+        let have = rows.iter().enumerate().map(|(at, r)| (r.r, at));
+        let have: HashMap<i32, usize> = have.collect();
+        for (number, to) in changes {
+            let at = have.get(&number).copied().unwrap_or_else(|| {
                 rows.push(Row {
-                    r: row,
+                    r: number,
                     height,
                     custom_format: false,
                     custom_height: false,
@@ -501,9 +579,9 @@ impl Engine {
                     hidden: false,
                 });
                 rows.len() - 1
-            }
-        };
-        &mut rows[at]
+            });
+            change(&mut rows[at], to);
+        }
     }
 
     /// Sets the width of columns, or with `None` the usual one. Zero hides them.
@@ -539,24 +617,7 @@ impl Engine {
     ) {
         self.keep_shell(index, false);
         let default = self.default_height(index);
-        let have: HashMap<i32, usize> = {
-            let rows = self.sheet(index).rows.iter().enumerate();
-            rows.map(|(at, r)| (r.r, at)).collect()
-        };
-        for (number, px) in heights {
-            let rows = &mut self.sheet_mut(index).rows;
-            let at = have.get(&number).copied().unwrap_or_else(|| {
-                rows.push(Row {
-                    r: number,
-                    height: default,
-                    custom_format: false,
-                    custom_height: false,
-                    s: 0,
-                    hidden: false,
-                });
-                rows.len() - 1
-            });
-            let row = &mut rows[at];
+        self.change_rows(index, heights, |row, px| {
             row.hidden = px == Some(0.0);
             match px {
                 Some(px) if px > 0.0 => {
@@ -569,7 +630,7 @@ impl Engine {
                     row.custom_height = false;
                 }
             }
-        }
+        });
     }
 
     pub(super) fn freeze(&mut self, index: usize, rows: i32, cols: i32) {
@@ -726,8 +787,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Rewrites the formulas in the cells of a sheet whose own cells stay where they are.
+    /// Rewrites the formulas in the cells and conditional formats of a sheet whose own cells stay
+    /// where they are.
     pub(super) fn follow_in_cells(&mut self, index: usize, edit: &Edit) {
+        if let Some(formats) = follow_formats(self.sheet(index), edit) {
+            self.keep_shell(index, false);
+            self.sheet_mut(index).conditional_formatting = formats;
+        }
         let sheet = self.sheet(index);
         if sheet.shared_formulas.is_empty() {
             return;
@@ -1026,12 +1092,24 @@ impl Engine {
 
     // --- Sorting and searching --------------------------------------------------------------
 
-    /// Sorts the rows of a block by one of its columns.
+    /// The cells of a column in the rows of a block, to sort them by. Those that a formula in another
+    /// cell filled are left out: they do not belong to their row.
+    pub(super) fn sort_keys(&self, index: usize, rect: Rect, by: i32) -> HashMap<i32, Cell> {
+        let rows = self.clip(self.id(index), rect).into_iter();
+        let rows = rows.flat_map(|rect| rect.r1..=rect.r2);
+        let cells = rows.filter_map(|row| Some((row, self.cell(index, row, by)?)));
+        cells
+            .filter(|(_, cell)| !matches!(cell, Cell::SpillCell { .. }))
+            .collect()
+    }
+
+    /// Sorts the rows of a block by the cells `keys` has for them. They are read before the change
+    /// starts, as formulas that can fill other cells have no value while it runs.
     pub(super) fn sort(
         &mut self,
         index: usize,
         rect: Rect,
-        by: i32,
+        keys: &HashMap<i32, Cell>,
         ascending: bool,
         has_header: bool,
     ) -> Result<(), String> {
@@ -1051,13 +1129,9 @@ impl Engine {
 
         let sheet = self.sheet(index);
         let strings = &self.model.workbook.shared_strings;
-        let keys: Vec<Option<Cell>> = (rect.r1..=rect.r2)
-            .map(|row| self.cell(index, row, by))
-            .collect();
-        let values: Vec<Value<'_>> = keys
-            .iter()
-            .map(|cell| {
-                cell.as_ref()
+        let values: Vec<Value<'_>> = (rect.r1..=rect.r2)
+            .map(|row| {
+                keys.get(&row)
                     .map_or(Value::Empty, |c| value::value_of(c, strings))
             })
             .collect();
@@ -1125,19 +1199,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Replaces text in cells, in formulas too. Returns how many cells changed, and how many stayed as
-    /// they were because their formula would not work any more.
-    pub(super) fn replace_all(
-        &mut self,
-        only: Option<usize>,
-        query: &Query,
-        replacement: &str,
-    ) -> (u32, u32) {
+    /// Replaces text in the cells of the sheets that show, in formulas too. Returns how many cells
+    /// changed, and how many stayed as they were because their formula would not work any more.
+    pub(super) fn replace_all(&mut self, query: &Query, replacement: &str) -> (u32, u32) {
         let (mut changed, mut skipped) = (0, 0);
         for index in 0..self.sheets().len() {
-            if only.is_some_and(|only| only != index) {
+            if !Self::is_visible(self.sheet(index)) {
                 continue;
             }
+            let id = self.id(index);
             let spots: Vec<Spot> = {
                 let cells = self.sheet(index).sheet_data.cells();
                 let filled = cells.filter(|(_, _, cell)| {
@@ -1151,9 +1221,17 @@ impl Engine {
                 let Some(new) = query.replace(&input, replacement) else {
                     continue;
                 };
-                match self.enter_one(index, (row, col), &new, &inherited) {
-                    Ok(()) => changed += 1,
-                    Err(_) => skipped += 1,
+                let old = self.cell(index, row, col);
+                let idle = self.extras.sheet(id).and_then(|e| e.idle.get(&(row, col)));
+                let idle = idle.map(Arc::clone);
+                if self.enter_one(index, (row, col), &new, &inherited).is_ok() {
+                    changed += 1;
+                    continue;
+                }
+                skipped += 1;
+                self.put(index, row, col, old);
+                if let Some(text) = idle {
+                    self.extras.sheet_mut(id).idle.insert((row, col), text);
                 }
             }
         }
@@ -1181,24 +1259,17 @@ impl Engine {
 #[derive(Debug, Clone)]
 pub(super) struct Query {
     chars: Vec<char>,
-    match_case: bool,
-    whole: bool,
 }
 
-fn fold(c: char, match_case: bool) -> char {
-    if match_case {
-        c
-    } else {
-        c.to_lowercase().next().unwrap_or(c)
-    }
+/// A letter without the difference between capital and small ones.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 impl Query {
-    pub(super) fn new(text: &str, match_case: bool, whole: bool) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         Self {
-            chars: text.chars().map(|c| fold(c, match_case)).collect(),
-            match_case,
-            whole,
+            chars: text.chars().map(fold).collect(),
         }
     }
 
@@ -1207,7 +1278,7 @@ impl Query {
         let mut chars = text.char_indices();
         for &wanted in &self.chars {
             let (_, c) = chars.next()?;
-            if fold(c, self.match_case) != wanted {
+            if fold(c) != wanted {
                 return None;
             }
         }
@@ -1218,9 +1289,6 @@ impl Query {
         if self.chars.is_empty() {
             return false;
         }
-        if self.whole {
-            return self.at_start(text) == Some(text.len());
-        }
         text.char_indices()
             .any(|(at, _)| self.at_start(&text[at..]).is_some())
     }
@@ -1228,9 +1296,6 @@ impl Query {
     fn replace(&self, text: &str, with: &str) -> Option<String> {
         if !self.is_in(text) {
             return None;
-        }
-        if self.whole {
-            return (with != text).then(|| with.to_owned());
         }
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
@@ -1435,8 +1500,8 @@ fn shift_layout(sheet: &mut Worksheet, edit: &Edit, shift: Shift) {
         }
         Axis::Col => {
             sheet.cols.retain_mut(|col| {
-                // New columns look like the one before them.
-                let grows = shift.insert && col.max + 1 == shift.at;
+                // New columns look like the one before them, unless that is hidden.
+                let grows = shift.insert && !col.hidden && col.max + 1 == shift.at;
                 let max = if grows { col.max + 1 } else { col.max };
                 let span = if grows {
                     Some((col.min, (max + shift.count - 1).min(LAST_COL)))

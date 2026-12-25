@@ -155,7 +155,11 @@ fn cut_line(line: &str, line_number: usize, (start, end): Span) -> NativeSearchL
     let lead = before[from..].trim_start();
     NativeSearchLine {
         line: line_number as u32,
-        before: if from > 0 { format!("…{lead}") } else { lead.to_owned() },
+        before: if from > 0 {
+            format!("…{lead}")
+        } else {
+            lead.to_owned()
+        },
         matched: line[start..end].to_owned(),
         after: after[..to].trim_end().to_owned(),
     }
@@ -227,7 +231,12 @@ fn files_of(roots: Vec<String>) -> Vec<NativeVaultFile> {
         .collect()
 }
 
-fn search_files(roots: Vec<String>, query: &str, match_case: bool, limit: usize) -> NativeSearchResult {
+fn search_files(
+    roots: Vec<String>,
+    query: &str,
+    match_case: bool,
+    limit: usize,
+) -> NativeSearchResult {
     let needle = Needle::new(query, match_case);
     let files = files_of(roots);
     let mut found = over_files(&files, |file| {
@@ -268,7 +277,11 @@ fn path_key(path: &Path) -> String {
         }
     }
     let text = clean.to_string_lossy().replace('\\', "/");
-    if cfg!(target_os = "linux") { text } else { text.to_lowercase() }
+    if cfg!(target_os = "linux") {
+        text
+    } else {
+        text.to_lowercase()
+    }
 }
 
 fn percent_decoded(href: &str) -> String {
@@ -291,6 +304,28 @@ fn percent_decoded(href: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| href.to_owned())
 }
 
+/// The target of a Markdown link and the place of its `)`. `text` starts behind the `(`.
+fn link_target(text: &str) -> Option<(&str, usize)> {
+    let start = text.len() - text.trim_start().len();
+    let (target, end) = match text[start..].strip_prefix('<') {
+        Some(inner) => {
+            let target = inner.split('>').next().unwrap_or_default();
+            (target, start + 1 + target.len())
+        }
+        None => {
+            // Brackets that come in pairs are part of the target.
+            let mut open = 0;
+            let end = text[start..].find(|c: char| {
+                open += i32::from(c == '(') - i32::from(c == ')');
+                open < 0 || c.is_whitespace()
+            });
+            let end = end.map_or(text.len(), |len| start + len);
+            (&text[start..end], end)
+        }
+    };
+    Some((target, end + text[end..].find(')')?))
+}
+
 /// The links of a line: where each is, and the target it names. Wikilinks say so.
 fn links_in(line: &str) -> Vec<(Span, String, bool)> {
     let mut links = Vec::new();
@@ -302,22 +337,19 @@ fn links_in(line: &str) -> Vec<(Span, String, bool)> {
         };
         let end = start + close + 2;
         let inner = &line[start + 2..end - 2];
-        let target = inner.split(['|', '#']).next().unwrap_or_default().trim();
+        let target = inner.split(['|', '#']).next().unwrap_or_default();
+        // In a table the line before an alias is written `\|`.
+        let target = target.trim_end_matches('\\').trim();
         links.push(((start, end), target.to_owned(), true));
         at = end;
     }
     at = 0;
     while let Some(open) = line[at..].find("](") {
         let start = at + open + 2;
-        let Some(close) = line[start..].find(')') else {
+        let Some((target, close)) = link_target(&line[start..]) else {
             break;
         };
         let end = start + close;
-        let raw = line[start..end].trim();
-        let target = match raw.strip_prefix('<') {
-            Some(rest) => rest.split('>').next().unwrap_or_default(),
-            None => raw.split_whitespace().next().unwrap_or_default(),
-        };
         let target = target.split('#').next().unwrap_or_default();
         if !target.is_empty() && !target.contains("://") {
             let label = line[..start - 2].rfind('[').unwrap_or(start - 2);
@@ -425,7 +457,8 @@ mod tests {
     use super::*;
 
     fn folder(name: &str, files: &[(&str, &str)]) -> String {
-        let root = std::env::temp_dir().join(format!("commahash-search-{name}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("commahash-search-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for (path, text) in files {
             let file = root.join(path);
@@ -437,7 +470,13 @@ mod tests {
 
     #[test]
     fn finds_text_in_every_folder_and_script() {
-        let one = folder("one", &[("a.md", "first\nBudget and budget\n"), ("sub/b.csv", "x,BUDGET\n")]);
+        let one = folder(
+            "one",
+            &[
+                ("a.md", "first\nBudget and budget\n"),
+                ("sub/b.csv", "x,BUDGET\n"),
+            ],
+        );
         let two = folder("two", &[("c.md", "ação ÉPICA\n"), ("d.md", "nothing\n")]);
         let roots = vec![one.clone(), two.clone()];
 
@@ -466,16 +505,41 @@ mod tests {
             &[
                 ("Plan.md", "# Plan\n[[Plan]]\n"),
                 ("wiki.md", "see [[plan|the plan]] and [[Plan#Goals]]\n"),
-                ("sub/rel.md", "go [there](../Plan.md) or [web](https://x.y/Plan.md)\n"),
+                (
+                    "sub/rel.md",
+                    "go [there](../Plan.md) or [web](https://x.y/Plan.md)\n",
+                ),
                 ("sub/encoded.md", "[x](<../Plan.md>)\n"),
                 ("other.md", "[[Planner]] plan\n"),
+                (
+                    "table.md",
+                    "| [[Plan\\|the plan]] | [x](Plan.md \"see (it)\") |\n",
+                ),
+                ("Copy (1).md", "[it](Copy%20(1).md)\n"),
+                (
+                    "copies.md",
+                    "([a](Copy%20(1).md), [b](<Copy (1).md>)) and [[Copy (1)]]\n",
+                ),
             ],
         );
         let target = Path::new(&root).join("Plan.md");
         let found = find_backlinks(vec![root.clone()], &target.to_string_lossy());
         let mut names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.count)).collect();
         names.sort_unstable();
-        assert_eq!(names, [("encoded.md", 1), ("rel.md", 1), ("wiki.md", 2)]);
+        assert_eq!(
+            names,
+            [
+                ("encoded.md", 1),
+                ("rel.md", 1),
+                ("table.md", 2),
+                ("wiki.md", 2)
+            ]
+        );
+
+        let target = Path::new(&root).join("Copy (1).md");
+        let found = find_backlinks(vec![root.clone()], &target.to_string_lossy());
+        let names: Vec<_> = found.iter().map(|f| (f.name.as_str(), f.count)).collect();
+        assert_eq!(names, [("copies.md", 3)]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

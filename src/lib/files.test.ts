@@ -8,7 +8,7 @@ import {
   resolveImageSource,
   sanitizeFileName,
 } from "./files";
-import { editYamlProperty, withProperty } from "./obsidian";
+import { editYamlProperty, parseYamlProperties, withProperty, type FrontmatterProperty } from "./obsidian";
 
 const WINDOWS = path.sep === "\\";
 const root = WINDOWS ? "C:\\Vault" : "/vault";
@@ -55,6 +55,43 @@ test("changing a property leaves the other lines of the YAML alone", () => {
   );
   expect(editYamlProperty(yaml, "tags", null)).toBe("title: A # the title\nnested:\n  deep: 1 # kept\ntags2: x");
   expect(editYamlProperty(yaml, "new", true)).toBe(`${yaml}\nnew: true`);
+  // More items join a list where it is, however it is written.
+  const list = 'tags:\n  # work\n  - "007"\n  - b\nx: 1';
+  expect(editYamlProperty(list, "tags", { add: ["b", "08", "c: d"] })).toBe(
+    'tags:\n  # work\n  - "007"\n  - b\n  - "08"\n  - "c: d"\nx: 1',
+  );
+  expect(editYamlProperty(list, "tags", { add: ["b"] })).toBe(list);
+  expect(editYamlProperty("tags: [a]", "tags", { add: ["b", "c"] })).toBe("tags: [a, b, c]");
+  expect(editYamlProperty("tags: a", "tags", { add: ["b"] })).toBe("tags:\n  - a\n  - b");
+  expect(editYamlProperty("a: 1", "tags", { add: ["b"] })).toBe("a: 1\ntags:\n  - b");
+  // What it cannot write again stays.
+  expect(editYamlProperty("tags: [\n  a\n]", "tags", { add: ["b"] })).toBeNull();
+  expect(editYamlProperty("text: |\n  one\n  two", "text", "three")).toBeNull();
+  expect(editYamlProperty("tags: [\n  a\n]\nx: 1", "tags", null)).toBe("x: 1");
+  expect(editYamlProperty("tags:\n- a\n# more\n- b\n# x\nx: 1", "tags", null)).toBe("# x\nx: 1");
+  expect(withProperty("---\n-\na: 1\n---\nBody", "a", 2)).toBe("---\n-\na: 2\n---\nBody");
+  expect(withProperty("---\nBody\n---\n", "a", 2)).toBe("---\na: 2\n---\n\n---\nBody\n---\n");
   expect(withProperty("---\na: 1\n---\n\nBody\n", "a", 2)).toBe("---\na: 2\n---\n\nBody\n");
   expect(withProperty("Body\n", "a", 2)).toBe("---\na: 2\n---\n\nBody\n");
+});
+
+test("a property is read as it was written, whatever its text and name look like", () => {
+  const edited = (from: string, key: string, value: FrontmatterProperty["value"] | null) =>
+    editYamlProperty(from, key, value) ?? "";
+  const values = [
+    "* star", "& and", "@home", "!now", "| pipe", "> more", "% off", "`code`", '"quoted"', "'single'", "- dash", "-",
+    "? what", " spaces ", "two\nlines", "a # b", "a: b", "C:\\Notes", "[x]", "-5 degrees", "plain, text",
+    "007", "1.10", "null", "true", "5",
+  ];
+  for (const value of values) {
+    expect(parseYamlProperties(edited("", "key", value))).toEqual([{ key: "key", value }]);
+  }
+  expect(parseYamlProperties(edited("", "list", values))).toEqual([{ key: "list", value: values }]);
+
+  const yaml = edited(edited("", "due date", "soon"), "größe: netto", 5);
+  expect(parseYamlProperties(yaml)).toEqual([
+    { key: "due date", value: "soon" },
+    { key: "größe: netto", value: 5 },
+  ]);
+  expect(editYamlProperty(yaml, "größe: netto", null)).toBe("due date: soon");
 });

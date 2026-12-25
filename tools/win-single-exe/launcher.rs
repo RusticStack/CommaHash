@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::time::Duration;
 
 const FOOTER_MAGIC: &[u8; 8] = b"CHPKEND1";
 const PAYLOAD_MAGIC: &[u8; 5] = b"CHPK\x01";
@@ -133,8 +134,10 @@ fn is_running(runtime_dir: &Path) -> bool {
     exe.exists() && OpenOptions::new().write(true).open(&exe).is_err()
 }
 
+/// Whether the app is there to start. It may be newer than the one in this file: an update replaces the files of
+/// `runtime_dir` and keeps its name, so nothing here may depend on a file that only this launcher writes.
 fn is_ready(runtime_dir: &Path) -> bool {
-    runtime_dir.join(".ready").exists() && runtime_dir.join("CommaHash.exe").exists()
+    ["CommaHash.exe", "nsh/app.json", "nsh/bundle.nshc"].iter().all(|file| runtime_dir.join(file).exists())
 }
 
 /// Puts the extracted runtime in place: of an incomplete one that is there, or beside a launcher that was faster.
@@ -156,13 +159,20 @@ fn install_runtime(extracted: &Path, app_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether another launcher may still be extracting into `dir`. An older one was stopped halfway.
+fn is_being_extracted(dir: &fs::DirEntry) -> bool {
+    dir.file_name().to_string_lossy().contains(".tmp.")
+        && dir
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().map_or(true, |age| age < Duration::from_secs(3600)))
+}
+
 fn cleanup_old_runtimes(root: &Path, keep_name: &str) {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
             let path = entry.path();
-            if name_str != keep_name && !name_str.contains(".tmp.") && !is_running(&path) {
+            if entry.file_name() != keep_name && !is_being_extracted(&entry) && !is_running(&path) {
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -207,8 +217,6 @@ fn extract_bundle(raw_bundle: &[u8], target_dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not flush {}: {e}", dest.display()))?;
     }
 
-    let marker = target_dir.join(".ready");
-    fs::write(&marker, b"ok").map_err(|e| format!("Could not write ready marker: {e}"))?;
     Ok(())
 }
 
@@ -287,7 +295,10 @@ fn run() -> Result<(), String> {
 
         let tmp_dir = root.join(format!("{fingerprint}.tmp.{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
-        extract_bundle(&raw_bundle, &tmp_dir)?;
+        if let Err(err) = extract_bundle(&raw_bundle, &tmp_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
 
         install_runtime(&tmp_dir, &app_dir)?;
         cleanup_old_runtimes(&root, &fingerprint);

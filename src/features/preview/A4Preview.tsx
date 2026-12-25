@@ -1,4 +1,5 @@
-import { computed, List, Text, View } from "nsh";
+import { ExportNative } from "commahash-native";
+import { computed, List, signal, Text, View, type JSX } from "nsh";
 import {
   A4_MARGIN_MM,
   a4IncludeFrontmatter,
@@ -26,6 +27,7 @@ import {
   Select,
   Toggle,
 } from "../../ui";
+import { a4Options } from "../export/exportTab";
 import { DocumentModeControls } from "../shell/DocumentWorkspace";
 import { MarkdownContent } from "./MarkdownDocumentView";
 
@@ -45,6 +47,29 @@ interface CsvA4PageItem {
   pageIndex: number;
 }
 
+/** A sheet of paper, shown as large as the zoom says: all that is on it grows and shrinks as one picture. */
+function Sheet(props: { margin: number; marginTop: number; children: JSX.Element }) {
+  const height = signal(A4_BASE_HEIGHT_PT);
+  return (
+    <View style={{ width: A4_BASE_WIDTH_PT * a4Zoom(), height: height() * a4Zoom() }} class="shrink-0">
+      <View
+        onLayout={({ bounds }) => height.set(bounds.size.height)}
+        style={{
+          width: A4_BASE_WIDTH_PT,
+          minHeight: A4_BASE_HEIGHT_PT,
+          paddingHorizontal: props.margin,
+          paddingVertical: props.marginTop,
+          transform: [{ scale: a4Zoom() }],
+          transformOrigin: "top left",
+        }}
+        class="absolute left-0 top-0 justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
+      >
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
 /**
  * Virtualized A4 Page Preview mode (210 × 297 mm) for both Markdown/MDX and CSV documents.
  * Uses `<List>` virtualization so multi-hundred-page documents and large CSVs mount only visible sheets.
@@ -55,41 +80,47 @@ export function A4Preview(props: { tabId: string }) {
   const docPath = () => tabPath(props.tabId);
 
   const marginMm = () => A4_MARGIN_MM[a4MarginPreset()];
-  const marginPt = () => Math.round((marginMm() / 25.4) * 72 * a4Zoom());
-  const sheetWidth = () => Math.round(A4_BASE_WIDTH_PT * a4Zoom());
-  const sheetMinHeight = () => Math.round(A4_BASE_HEIGHT_PT * a4Zoom());
+  const marginPt = () => Math.round((marginMm() / 25.4) * 72);
 
   const mdPages = computed<MdA4PageItem[]>(() => {
     if (kind() === "csv") return [];
-    const count = tabMarkdownDoc(props.tabId).a4PageCount(marginMm(), a4IncludeFrontmatter());
-    // Store only lightweight page index stubs (zero eager 800-page Markdown string marshaling!)
-    const stubs = new Array<MdA4PageItem>(count);
-    for (let pageIndex = 0; pageIndex < count; pageIndex++) {
-      stubs[pageIndex] = { key: `md-page-${pageIndex}`, pageIndex };
-    }
-    return stubs;
+    const count = tabMarkdownDoc(props.tabId).layOutA4(a4Options(props.tabId));
+    return Array.from({ length: count }, (_, pageIndex) => ({ key: `md-page-${pageIndex}`, pageIndex }));
   });
+  /** The text of a page, which only a note that is laid out has. */
+  const mdPageSource = (pageIndex: number) =>
+    pageIndex < mdPages().length ? tabMarkdownDoc(props.tabId).a4PageAt(pageIndex) ?? "" : "";
 
   const csvPages = computed<CsvA4PageItem[]>(() => {
     if (kind() !== "csv") return [];
+    const { rowCount } = tabCsvSheet(props.tabId);
+    const rows = ExportNative.csvPageRows(marginMm(), a4ShowHeader(), a4ShowFooter());
+    const pages: CsvA4PageItem[] = [];
+    let startIdx = 0;
+    do {
+      const endIdx = Math.min(rowCount, startIdx + (startIdx === 0 ? rows.first : rows.others));
+      pages.push({ key: `csv-page-${startIdx + 1}`, startIdx, endIdx, startRow: startIdx + 1, pageIndex: pages.length });
+      startIdx = endIdx;
+    } while (startIdx < rowCount);
+    return pages;
+  });
+
+  /** The sizes and columns of the table's PDF. */
+  const table = computed(() => {
+    if (kind() !== "csv") return null;
     const sheet = tabCsvSheet(props.tabId);
-    const rowsPerPage = a4MarginPreset() === "narrow" ? 28 : a4MarginPreset() === "wide" ? 18 : 22;
-    const rowLen = sheet.rowCount;
-    const total = Math.max(1, rowLen);
-    const pageCount = Math.ceil(total / rowsPerPage);
-    // Store only lightweight page bounds (zero eager row materialization across 2,000+ pages!)
-    const chunks = new Array<CsvA4PageItem>(pageCount);
-    for (let p = 0; p < pageCount; p++) {
-      const startIdx = p * rowsPerPage;
-      chunks[p] = {
-        key: `csv-page-${startIdx + 1}`,
-        startIdx,
-        endIdx: Math.min(rowLen, startIdx + rowsPerPage),
-        startRow: startIdx + 1,
-        pageIndex: p,
-      };
-    }
-    return chunks;
+    const layout = sheet.printLayout(marginMm());
+    const columns = sheet.columns();
+    return {
+      titleHeight: layout.titleHeight,
+      headHeight: layout.headHeight,
+      rowHeight: layout.rowHeight,
+      cells: layout.columns.map((width) => ({ width, paddingHorizontal: 5 })),
+      texts: columns.map(({ isNumeric }) => ({
+        fontSize: layout.textSize,
+        textAlign: isNumeric ? ("right" as const) : ("left" as const),
+      })),
+    };
   });
 
   const totalPages = () =>
@@ -98,7 +129,7 @@ export function A4Preview(props: { tabId: string }) {
   return (
     <View class="flex-1 min-h-0 bg-page-desk">
       {/* Single Unified Top Context Bar */}
-      <View class="flex-row flex-wrap items-center justify-between gap-2 bg-background px-4 py-2">
+      <View class="flex-row flex-wrap items-center justify-between gap-2 bg-background px-4 py-1.5">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <Select
             accessibilityLabel="Page margins"
@@ -191,20 +222,12 @@ export function A4Preview(props: { tabId: string }) {
         <List
           each={mdPages()}
           keyExtractor={(p: MdA4PageItem) => p.key}
-          estimatedItemSize={A4_BASE_HEIGHT_PT + 32}
+          estimatedItemSize={A4_BASE_HEIGHT_PT * a4Zoom() + 32}
           class="flex-1 min-h-0"
           contentClass="items-center gap-7 px-6 py-8 pb-16"
         >
           {(item) => (
-            <View
-              style={{
-                width: sheetWidth(),
-                minHeight: sheetMinHeight(),
-                paddingHorizontal: marginPt(),
-                paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
-              }}
-              class="justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
-            >
+            <Sheet margin={marginPt()} marginTop={Math.max(24, Math.round(marginPt() * 0.85))}>
               <View class="gap-3">
                 <If when={a4ShowHeader()}>
                   <View class="flex-row items-center justify-between border-b border-page-border/45 pb-2 mb-1">
@@ -214,17 +237,12 @@ export function A4Preview(props: { tabId: string }) {
                 </If>
 
                 <MarkdownContent
-                  source={
-                    tabMarkdownDoc(props.tabId).a4PageAt(
-                      marginMm(),
-                      a4IncludeFrontmatter(),
-                      item().pageIndex,
-                    ) ?? ""
-                  }
+                  source={mdPageSource(item().pageIndex)}
                   docPath={docPath()}
                   isMdx={kind() === "mdx"}
+                  includeFrontmatter={item().pageIndex === 0}
+                  textWidth={A4_BASE_WIDTH_PT - 2 * marginPt() - 2}
                   compact
-                  includeFrontmatter={item().pageIndex === 0 && a4IncludeFrontmatter()}
                 />
               </View>
 
@@ -236,7 +254,7 @@ export function A4Preview(props: { tabId: string }) {
                   </Text>
                 </View>
               </If>
-            </View>
+            </Sheet>
           )}
         </List>
       </If>
@@ -245,7 +263,7 @@ export function A4Preview(props: { tabId: string }) {
         <List
           each={csvPages()}
           keyExtractor={(p: CsvA4PageItem) => p.key}
-          estimatedItemSize={A4_BASE_HEIGHT_PT + 32}
+          estimatedItemSize={A4_BASE_HEIGHT_PT * a4Zoom() + 32}
           class="flex-1 min-h-0"
           contentClass="items-center gap-7 px-6 py-8 pb-16"
         >
@@ -256,18 +274,10 @@ export function A4Preview(props: { tabId: string }) {
               return tabCsvSheet(props.tabId).rawRowsRange(p.startIdx, p.endIdx);
             };
             return (
-            <View
-              style={{
-                width: sheetWidth(),
-                minHeight: sheetMinHeight(),
-                paddingHorizontal: Math.max(20, Math.round(marginPt() * 0.75)),
-                paddingVertical: Math.max(24, Math.round(marginPt() * 0.85)),
-              }}
-              class="justify-between rounded-(--radius-lg) border border-page-border/70 bg-page shadow-md"
-            >
-              <View class="gap-3">
+            <Sheet margin={marginPt()} marginTop={marginPt()}>
+              <View>
                 <If when={a4ShowHeader()}>
-                  <View class="flex-row items-center justify-between border-b border-page-border/45 pb-2">
+                  <View class="mb-1.5 flex-row items-center justify-between border-b border-page-border/45 pb-1">
                     <Text class="truncate text-xs font-medium text-page-foreground">
                       {title()}
                     </Text>
@@ -277,25 +287,43 @@ export function A4Preview(props: { tabId: string }) {
                   </View>
                 </If>
 
-                <View class="rounded-(--radius) bg-page-card/45 overflow-hidden">
-                  <View class="flex-row bg-page-card/85 border-b border-page-border/50">
+                <If when={page().pageIndex === 0}>
+                  <View style={{ height: table()?.titleHeight }} class="justify-center">
+                    <Text style={{ fontSize: 20 }} class="truncate font-bold text-page-foreground">
+                      {title()}
+                    </Text>
+                  </View>
+                </If>
+
+                <View class="border border-page-border/60">
+                  <View
+                    style={{ height: table()?.headHeight }}
+                    class="flex-row items-center border-b border-page-border/60 bg-page-card/85"
+                  >
                     <Each of={pageHeaders()} key={(_, c) => `h-${c}`}>
-                      {(hdr) => (
-                        <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs font-medium text-page-muted-foreground">
-                          {hdr()}
-                        </Text>
+                      {(hdr, c) => (
+                        <View style={table()?.cells[c()]}>
+                          <Text style={table()?.texts[c()]} class="truncate font-semibold text-page-foreground">
+                            {hdr()}
+                          </Text>
+                        </View>
                       )}
                     </Each>
                   </View>
 
                   <Each of={pageRows()} key={(_, r) => `r-${r}`}>
                     {(row) => (
-                      <View class="flex-row border-b border-page-border/35 last:border-b-0 bg-page">
+                      <View
+                        style={{ height: table()?.rowHeight }}
+                        class="flex-row items-center border-b border-page-border/35 last:border-b-0"
+                      >
                         <Each of={row()} key={(_, c) => `c-${c}`}>
-                          {(cell) => (
-                            <Text class="flex-1 min-w-0 truncate px-2.5 py-2 text-xs tabular-nums text-page-foreground">
-                              {cell()}
-                            </Text>
+                          {(cell, c) => (
+                            <View style={table()?.cells[c()]}>
+                              <Text style={table()?.texts[c()]} class="truncate tabular-nums text-page-foreground">
+                                {cell()}
+                              </Text>
+                            </View>
                           )}
                         </Each>
                       </View>
@@ -312,7 +340,7 @@ export function A4Preview(props: { tabId: string }) {
                   </Text>
                 </View>
               </If>
-            </View>
+            </Sheet>
             );
           }}
         </List>

@@ -1,6 +1,5 @@
-import { cleanup, effect, keymap, signal, Text, View, type InputRef, type JSX } from "nsh";
-import { dialogOpen } from "../../store";
-import { Button, IconButton, Input } from "../../ui";
+import { effect, keymap, signal, Text, View, type InputRef, type JSX } from "nsh";
+import { Button, IconButton, Input, modalOpen } from "../../ui";
 import type { SessionFind } from "./sessionFind";
 
 /** Runs `find` on Ctrl+F while `showing()`: a view of a tab stays mounted while another one covers it. */
@@ -8,12 +7,14 @@ export function bindFindKey(showing: () => boolean, find: () => void): void {
   effect(() => {
     if (!showing()) return;
     // The Live editor binds every Ctrl and Cmd key while it has the focus.
-    return keymap.bind("mod+f", () => !dialogOpen() && find(), { overFocused: true });
+    return keymap.bind("mod+f", () => !modalOpen() && find(), { overFocused: true });
   });
 }
 
 /** The bar that finds text in the view under it. It has the focus when it opens. */
 export function FindBar(props: {
+  /** Whether its view is the one the user works in: the others keep their bar open, and its keys are not for them. */
+  showing: () => boolean;
   query: string;
   onQueryChange: (query: string) => void;
   placeholder: string;
@@ -33,7 +34,11 @@ export function FindBar(props: {
     ["shift+f3", () => props.onPrevious()],
     ["shift+enter", () => props.onPrevious()],
   ];
-  for (const [key, run] of keys) cleanup(keymap.bind(key, run, { when: "always" }));
+  effect(() => {
+    if (!props.showing() || modalOpen()) return;
+    const unbind = keys.map(([key, run]) => keymap.bind(key, run, { when: "always" }));
+    return () => unbind.forEach((stop) => stop());
+  });
 
   return (
     <View class="mx-4 mb-2 flex-row flex-wrap items-center gap-2 rounded-(--radius) bg-card/85 px-3 py-2">
@@ -105,11 +110,12 @@ export function ReplaceControls(props: {
 }
 
 /** The bar for a rich editor's `createSessionFind`. */
-export function SessionFindBar(props: { find: SessionFind; placeholder: string }) {
+export function SessionFindBar(props: { find: SessionFind; showing: () => boolean; placeholder: string }) {
   return (
     <If when={props.find.isOpen()}>
       <FindBar
         ref={(input) => props.find.takeInput(input)}
+        showing={props.showing}
         query={props.find.query()}
         onQueryChange={(query) => props.find.setQuery(query)}
         placeholder={props.placeholder}

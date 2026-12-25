@@ -306,9 +306,12 @@ fn element_of(
             Some(own) if key.strip_prefix("xmlns:") == Some(own) => "xmlns".to_owned(),
             _ => key.to_owned(),
         };
-        let value = unescape(&attribute.value)
-            .map_err(|_| damaged())?
-            .into_owned();
+        // Breaks and tabs in a value stand for spaces, unless they are written as numbers.
+        let mut value = normal_lines(&attribute.value);
+        if value.contains(['\n', '\t']) {
+            value = value.replace(['\n', '\t'], " ").into();
+        }
+        let value = unescape(&value).map_err(|_| damaged())?.into_owned();
         element.attrs.push((key, value));
     }
     Ok(element)
@@ -337,6 +340,12 @@ mod tests {
         let mut out = String::new();
         root.write(&mut out);
         assert_eq!(out, r#"<a xmlns="u"><b/><y:c xmlns:y="v"/></a>"#);
+    }
+
+    #[test]
+    fn a_break_in_an_attribute_is_a_space() {
+        let root = parse(b"<a b=\"1\r\n2\t3&#10;4\"/>", false).unwrap();
+        assert_eq!(root.attr("b"), Some("1 2 3\n4"));
     }
 
     #[test]

@@ -13,6 +13,8 @@ export interface Settings {
   textSize: number;
   /** Open the documents and folders of the last time again. */
   reopenTabs: boolean;
+  /** Download new versions and install them as the app quits. */
+  autoUpdate: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -20,10 +22,17 @@ const DEFAULTS: Settings = {
   textWidth: "normal",
   textSize: 16,
   reopenTabs: true,
+  autoUpdate: true,
 };
 
 export const TEXT_SIZES = [14, 15, 16, 17, 18, 20];
 export const TEXT_WIDTH_PT: Record<TextWidth, number | null> = { narrow: 600, normal: 700, wide: 900, full: null };
+
+/** The widest a view with `px-8` gets, so that its text is as wide as the setting says. */
+export function noteMaxWidth(): number | undefined {
+  const text = TEXT_WIDTH_PT[settings().textWidth];
+  return text === null ? undefined : text + 64;
+}
 
 const STORAGE_KEY = "commahash.settings";
 const _settings = signal<Settings>(DEFAULTS);
@@ -71,6 +80,7 @@ function readStored(stored: string | null): Settings {
       textWidth: saved.textWidth && saved.textWidth in TEXT_WIDTH_PT ? saved.textWidth : DEFAULTS.textWidth,
       textSize: TEXT_SIZES.includes(Number(saved.textSize)) ? Number(saved.textSize) : DEFAULTS.textSize,
       reopenTabs: saved.reopenTabs !== false,
+      autoUpdate: saved.autoUpdate !== false,
     };
   } catch {
     return DEFAULTS;

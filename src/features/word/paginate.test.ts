@@ -23,6 +23,8 @@ test("a page break starts a page, but none before the first block", () => {
   blocks[1].startsPage = true;
   expect(paginate(blocks, 100, 30)).toEqual({
     shifts: [0, 110],
+    starts: [0, 1],
+    rest: 80,
     pages: [
       { top: 0, height: 100 },
       { top: 130, height: 100 },

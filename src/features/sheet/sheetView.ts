@@ -22,7 +22,7 @@ export interface Pane extends Box {
 }
 
 /** What is at a place of the view. Edges are those that change the width of a column or the height of a row. */
-export type SheetPart = "corner" | "columnHead" | "columnEdge" | "rowHead" | "rowEdge" | "cell";
+type SheetPart = "corner" | "columnHead" | "columnEdge" | "rowHead" | "rowEdge" | "cell";
 
 /** Which cells of a sheet show where, for the size of the view and how far it is scrolled. */
 export class SheetView {

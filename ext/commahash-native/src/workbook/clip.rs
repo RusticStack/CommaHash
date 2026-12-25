@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironcalc_base::expressions::token::Error;
-use ironcalc_base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc_base::types::{Cell, MergedCell, Style};
 
+use super::early_dates;
 use super::engine::{Engine, Inherited, to_i32, to_usize};
 use super::extras::Spot;
 use super::input::Typed;
@@ -58,6 +58,8 @@ enum Content {
     Error(Error),
     /// A formula in stored form, its value, and whether it is only kept, not calculated.
     Formula(String, Box<Content>, bool),
+    /// What a formula in another copied cell filled in, and whether that one names sheets or tables.
+    Filled(Box<Content>, bool),
 }
 
 /// What of the copied cells a paste takes.
@@ -76,6 +78,11 @@ fn content_of(value: &Value<'_>) -> Content {
         Value::Bool(v) => Content::Bool(*v),
         Value::Error(v) => Content::Error(v.clone()),
     }
+}
+
+/// Whether a formula names sheets or tables, which another workbook does not have.
+fn names_others(formula: &str) -> bool {
+    formula.contains('!') || tables::names_tables(formula)
 }
 
 /// The lines of clipboard text the way every application understands them.
@@ -141,6 +148,14 @@ impl Engine {
                     content = Content::Formula(formula, Box::new(content), false);
                 } else if let Some(formula) = idle.and_then(|idle| idle.get(&(row, col))) {
                     content = Content::Formula(formula.to_string(), Box::new(content), true);
+                } else if let Cell::SpillCell { a, .. } = &*cell
+                    && block.contains(a.0, a.1)
+                {
+                    let from = sheet.sheet_data.cell(a.0, a.1);
+                    let from = from.and_then(|from| from.get_formula());
+                    let from = from.and_then(|f| sheet.shared_formulas.get(to_usize(f)));
+                    let named = from.is_some_and(|formula| names_others(formula));
+                    content = Content::Filled(Box::new(content), named);
                 }
                 cells.push(ClipCell {
                     row: row - rect.r1,
@@ -153,6 +168,10 @@ impl Engine {
                 text.push('\t');
                 at += 1;
             }
+        }
+        // Pasting takes a last line break for the end of the row above it.
+        if text.ends_with('\n') {
+            text.push('\n');
         }
         let merged = sheet.merged_cells.iter().map(rect_of);
         let merged = merged.filter(|m| rect.encloses(m)).map(|m| Rect {
@@ -216,6 +235,9 @@ impl Engine {
         if part == Part::All {
             self.unmerge(index, whole);
         }
+        if part != Part::Looks {
+            self.drop_links(index, |spot| whole.contains(spot.0, spot.1));
+        }
         let inherited = Inherited::of(self.sheet(index));
         for block in &blocks {
             self.paste_block(index, *block, &clip, part, &inherited)?;
@@ -269,14 +291,18 @@ impl Engine {
                 self.set_look(index, (row, col), look, inherited);
                 continue;
             }
+            // A formula of another workbook only makes sense if its sheets and tables are here too.
             let content = match &from.content {
-                Content::Formula(_, value, _) if part == Part::Values => value.as_ref().clone(),
-                // A formula of another workbook only makes sense if its sheets and tables are here too.
                 Content::Formula(formula, value, _)
-                    if !same && (formula.contains('!') || tables::names_tables(formula)) =>
+                    if part == Part::Values || !same && names_others(formula) =>
                 {
                     value.as_ref().clone()
                 }
+                Content::Filled(value, named) if part == Part::Values || !same && *named => {
+                    value.as_ref().clone()
+                }
+                // The formula fills it again, if nothing is in the way.
+                Content::Filled(..) => Content::Empty,
                 content => content.clone(),
             };
             match content {
@@ -300,9 +326,6 @@ impl Engine {
             }
         }
         // Cells that were empty in the copy empty their targets.
-        if part == Part::Values {
-            return Ok(());
-        }
         let Some(used) = self.clip(id, block) else {
             return Ok(());
         };
@@ -318,10 +341,14 @@ impl Engine {
             .collect()
         };
         for (row, col) in gone {
-            if part == Part::Looks {
-                self.set_look(index, (row, col), 0, inherited);
-            } else {
-                self.put(index, row, col, None);
+            match part {
+                Part::All => self.put(index, row, col, None),
+                Part::Values => {
+                    let look = self.look_from(index, row, col, inherited);
+                    let cell = Self::empty_cell(look, row, col, inherited);
+                    self.put(index, row, col, cell);
+                }
+                Part::Looks => self.set_look(index, (row, col), 0, inherited),
             }
         }
         Ok(())
@@ -333,7 +360,7 @@ impl Engine {
             Content::Text(text) => self.text_cell(text, s),
             Content::Bool(v) => Cell::BooleanCell { v: *v, s },
             Content::Error(ei) => Cell::ErrorCell { ei: ei.clone(), s },
-            Content::Empty | Content::Formula(..) => Cell::EmptyCell { s },
+            Content::Empty | Content::Formula(..) | Content::Filled(..) => Cell::EmptyCell { s },
         }
     }
 
@@ -467,6 +494,7 @@ impl Engine {
         }
         self.unmerge(from, rect);
         self.unmerge(to, target);
+        self.drop_links(to, |spot| target.contains(spot.0, spot.1));
         for index in 0..self.sheets().len() {
             self.follow_in_cells(index, &edit);
         }
@@ -578,6 +606,13 @@ impl Engine {
         if !target.encloses(&source) || !(down || across) {
             return Err("cells are filled in one direction only".to_owned());
         }
+        // Whole rows and columns end with the last cell in use.
+        let whole = if down {
+            source.all_cols()
+        } else {
+            source.all_rows()
+        };
+        let source = self.block_in_use(index, source);
         let used = self.used(self.id(index));
         let target = Rect {
             r2: if target.all_rows() {
@@ -617,6 +652,35 @@ impl Engine {
             Axis::Row => (at, line),
             Axis::Col => (line, at),
         };
+        let origin = |at: i32| (at - first).rem_euclid(last - first + 1);
+        let filled = (from..first).chain(last + 1..=to);
+        if whole {
+            let inherited = Inherited::of(self.sheet(index));
+            self.keep_shell(index, false);
+            match axis {
+                Axis::Row => {
+                    let look = |row: i32| inherited.row(row).unwrap_or(0);
+                    let looks = filled.clone().map(|at| (at, look(first + origin(at))));
+                    let looks = looks.filter(|&(at, new)| new != look(at)).collect();
+                    self.set_row_looks(index, looks);
+                }
+                Axis::Col => {
+                    for at in filled.clone() {
+                        let col = Rect {
+                            r1: 1,
+                            c1: at,
+                            r2: LAST_ROW,
+                            c2: at,
+                        };
+                        let look = inherited.col(first + origin(at));
+                        self.format_cols(index, col, |_, _, _| look);
+                    }
+                }
+            }
+        }
+        self.drop_links(index, |spot| {
+            target.contains(spot.0, spot.1) && !source.contains(spot.0, spot.1)
+        });
         let id = self.id(index);
         let inherited = Inherited::of(self.sheet(index));
         for line in lines {
@@ -635,14 +699,13 @@ impl Engine {
             } else {
                 self.series_in(&cells)
             };
-            for at in (from..first).chain(last + 1..=to) {
+            for at in filled.clone() {
                 let (row, col) = spot(line, at);
                 if self.covered_by(index, row, col).is_some() {
                     continue;
                 }
-                let place = at - first;
-                let origin = to_usize(place.rem_euclid(to_i32(cells.len())));
-                let cell = match series.value(place) {
+                let origin = to_usize(origin(at));
+                let cell = match series.value(at - first) {
                     Some(content) => self.cell_of(&content, cells[origin].get_style()),
                     None => cells[origin].clone(),
                 };
@@ -828,7 +891,7 @@ impl Series {
                 let month = u32::try_from(month.rem_euclid(12) + 1).unwrap_or(1);
                 // The last day of a shorter month stands in for a day it does not have.
                 let days = (28..=*day).rev().chain([*day]);
-                let mut days = days.filter_map(|d| date_to_serial_number(d, month, year).ok());
+                let mut days = days.filter_map(|d| early_dates::serial_of(d, month, year));
                 Some(Content::Number(f64::from(days.next()?)))
             }
             Self::Numbered {
@@ -889,13 +952,7 @@ fn month_series(days: &[f64]) -> Option<Series> {
     }
     let mut parts = Vec::new();
     for day in days {
-        let text = from_excel_date(format!("{day}").parse().ok()?).ok()?;
-        // Year, month and day as in 2026-01-31.
-        let text = text.to_string();
-        let mut pieces = text.split('-');
-        let year: i32 = pieces.next()?.parse().ok()?;
-        let month: i32 = pieces.next()?.parse().ok()?;
-        let day: u32 = pieces.next()?.parse().ok()?;
+        let (year, month, day) = early_dates::date_of(format!("{day}").parse().ok()?)?;
         parts.push((year * 12 + month - 1, day));
     }
     let step = parts[1].0 - parts[0].0;

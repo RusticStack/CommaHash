@@ -4,16 +4,16 @@
 //! carries the number of the original it came from (`src`). Saving copies what did not change byte for byte and
 //! writes only the rest new, so whatever the editor cannot show stays in the file.
 
-mod bidi;
+pub(crate) mod bidi;
 mod blank;
-mod fonts;
+pub(crate) mod fonts;
 mod inline;
 mod layout;
-mod media;
+pub(crate) mod media;
 mod model;
 mod package;
 mod page;
-mod pdf;
+pub(crate) mod pdf;
 mod read;
 mod styles;
 #[cfg(test)]
@@ -25,6 +25,7 @@ use std::fs;
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
+use serde_json::Value;
 
 use crate::export::write_bytes_to_file;
 use inline::Seen;
@@ -32,7 +33,7 @@ use media::Pictures;
 use model::{Align, from_json, plain_text, points, twips};
 pub use page::NativeWordPage;
 use read::Document;
-use styles::{Line, RunProps, StyleKind};
+use styles::{Line, ParaProps, RunProps, StyleKind};
 use write::{Changes, Saver};
 
 /// The largest file that is opened.
@@ -86,9 +87,7 @@ pub struct WordDocument {
     doc: Arc<Document>,
     pictures: Arc<Pictures>,
     /// The page the file has.
-    file_page: NativeWordPage,
-    /// The page the user chose instead.
-    page: Option<NativeWordPage>,
+    page: NativeWordPage,
 }
 
 /// Everything needed to write the document, apart from the native object.
@@ -128,12 +127,11 @@ pub(crate) fn text_of_file(path: &str) -> Result<String, String> {
 impl WordDocument {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let doc = Document::open(bytes)?;
-        let file_page = doc.page()?;
+        let page = doc.page()?;
         Ok(Self {
             doc: Arc::new(doc),
             pictures: Arc::default(),
-            file_page,
-            page: None,
+            page,
         })
     }
 
@@ -153,9 +151,7 @@ impl WordDocument {
         Job {
             doc: Arc::clone(&self.doc),
             pictures: Arc::clone(&self.pictures),
-            page: page
-                .or_else(|| self.page.clone())
-                .unwrap_or_else(|| self.file_page.clone()),
+            page: page.unwrap_or_else(|| self.page.clone()),
         }
     }
 }
@@ -273,6 +269,27 @@ fn styles_of(doc: &Document) -> Vec<NativeWordStyle> {
     out
 }
 
+/// The numbers of the headings in the editor's JSON.
+fn heading_numbers(json: &str) -> Vec<String> {
+    fn visit(node: &Value, out: &mut Vec<String>) {
+        if node["type"] == "heading" {
+            out.push(
+                node["attrs"]["number"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            return;
+        }
+        for child in node["content"].as_array().into_iter().flatten() {
+            visit(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(&serde_json::from_str(json).unwrap_or_default(), &mut out);
+    out
+}
+
 /// A picture for the editor to put into a document.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct NativeWordPicture {
@@ -326,21 +343,48 @@ impl WordDocument {
         out
     }
 
-    /// The page most of the document has.
-    pub fn page(&self) -> NativeWordPage {
-        self.page.clone().unwrap_or_else(|| self.file_page.clone())
+    /// What [`Self::plain_text`] is for the file that saving the editor's document writes.
+    pub fn plain_text_of(&self, doc_json: String) -> Result<String, String> {
+        Ok(Self::from_bytes(self.job(None).docx(&doc_json)?)?.plain_text())
     }
 
-    /// Chooses another page for the next save or export. Sections with the same page change along.
-    pub fn set_page(&mut self, page: NativeWordPage) -> Result<(), String> {
-        page.check()?;
-        self.page = Some(page);
-        Ok(())
+    /// The page most of the document has.
+    pub fn page(&self) -> NativeWordPage {
+        self.page.clone()
     }
 
     /// How each style looks. The first entry is text without a style.
     pub fn styles(&self) -> Vec<NativeWordStyle> {
         styles_of(&self.doc)
+    }
+
+    /// Whether headings of this file can have numbers.
+    pub fn has_numbered_headings(&self) -> bool {
+        let Document { defs, json, .. } = &*self.doc;
+        let by_style = defs.styles.list.iter().any(|style| {
+            let own = ParaProps {
+                style: Some(style.id.clone()),
+                ..ParaProps::default()
+            };
+            defs.styles.heading_level(&style.id).is_some()
+                && defs.numbering.of(&own, &defs.styles).is_some()
+        });
+        by_style
+            || heading_numbers(json)
+                .iter()
+                .any(|number| !number.is_empty())
+    }
+
+    /// The numbers that the headings of the editor's document have in the file that saving writes, in their order.
+    /// Empty for a heading without one.
+    pub async fn heading_numbers_async(
+        this: Instance<Self>,
+        doc_json: String,
+    ) -> Result<Vec<String>, String> {
+        let job = this.with(|this| this.job(None));
+        blocking(move || Ok(heading_numbers(&Document::open(job.docx(&doc_json)?)?.json)))
+            .await
+            .map_err(|err| format!("The headings could not be numbered: {err}"))?
     }
 
     /// Plain sentences about what the file has that the editor does not show.
@@ -349,7 +393,7 @@ impl WordDocument {
     }
 
     /// Saves the editor's document into the file it came from or another one, replacing it at once. Returns the
-    /// size of the file. `page` overrides [`Self::page`].
+    /// size of the file. `page` is another page than [`Self::page`]; sections with the same one change along.
     pub async fn save_to_file_async(
         this: Instance<Self>,
         file_path: String,
@@ -362,7 +406,8 @@ impl WordDocument {
             .map_err(|err| format!("The document could not be saved: {err}"))?
     }
 
-    /// Writes the editor's document as a PDF. Returns the size of the file. `page` overrides [`Self::page`].
+    /// Writes the editor's document as a PDF. Returns the size of the file. `page` is another page than
+    /// [`Self::page`].
     pub async fn export_pdf_to_file_async(
         this: Instance<Self>,
         file_path: String,

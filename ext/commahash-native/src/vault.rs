@@ -10,20 +10,19 @@ use nsh_core::prelude::*;
 
 use crate::csv::cmp_natural_ci;
 
-const MAX_DEPTH: usize = 8;
+/// Deeper folders are left out: each level takes a part of the stack.
+const MAX_DEPTH: usize = 64;
 
 /// Single node in a flattened vault directory tree (`parent_idx == -1` for top-level entries).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct NativeVaultNode {
-    /// Absolute file or directory path (used as stable tree node ID).
-    pub id: String,
     /// Display basename.
     pub name: String,
     /// Absolute file or directory path.
     pub path: String,
     /// Whether this node is a folder.
     pub is_directory: bool,
-    /// Document kind (`"markdown"`, `"mdx"`, `"csv"`), or `null` for directories.
+    /// Document kind (`"markdown"`, `"mdx"`, `"csv"`, `"docx"`, `"xlsx"`), or `null` for directories.
     pub kind: Option<String>,
     /// Index of the parent directory inside `nodes`, or `-1` for root-level nodes.
     pub parent_idx: i32,
@@ -38,7 +37,7 @@ pub struct NativeVaultFile {
     pub name: String,
     /// Forward-slash relative path from vault root.
     pub relative_path: String,
-    /// Document kind (`"markdown"`, `"mdx"`, or `"csv"`).
+    /// Document kind (`"markdown"`, `"mdx"`, `"csv"`, `"docx"` or `"xlsx"`).
     pub kind: String,
 }
 
@@ -56,7 +55,7 @@ pub struct NativeVaultAsset {
 /// Complete native vault scan payload.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct NativeVaultScanResult {
-    /// Canonicalized / normalized vault root path.
+    /// The path of the vault, as it was given.
     pub root_path: String,
     /// Flattened sorted tree nodes (directories before files, natural case-insensitive order).
     pub nodes: Vec<NativeVaultNode>,
@@ -75,11 +74,9 @@ pub struct NativeSubdirEntry {
     pub path: String,
 }
 
-fn is_ignored_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | ".nsh" | "node_modules" | "target" | ".obsidian" | ".vscode" | "dist" | "build"
-    )
+/// Folders that tools fill with files of their own: installed packages, and what Cargo builds.
+fn is_ignored_dir(path: &Path, name: &str) -> bool {
+    name == "node_modules" || name == "target" && path.join("CACHEDIR.TAG").exists()
 }
 
 pub(crate) fn classify_doc_ext(name: &str) -> Option<&'static str> {
@@ -165,7 +162,7 @@ fn walk_dir(
         };
 
         if ft.is_dir() {
-            if is_ignored_dir(name) {
+            if is_ignored_dir(&full_path, name) {
                 continue;
             }
             let children = walk_dir(&full_path, &rel_path, depth + 1, all_files, assets);
@@ -211,7 +208,6 @@ fn flatten_tree(tree: Vec<TempTreeNode>, parent_idx: i32, out: &mut Vec<NativeVa
     for node in tree {
         let my_idx = out.len() as i32;
         out.push(NativeVaultNode {
-            id: node.path.clone(),
             name: node.name,
             path: node.path,
             is_directory: node.is_directory,
@@ -224,7 +220,7 @@ fn flatten_tree(tree: Vec<TempTreeNode>, parent_idx: i32, out: &mut Vec<NativeVa
     }
 }
 
-/// Scans `root_path` synchronously in Rust (reused by both async wrapper and benchmarks).
+/// Scans `root_path` on this thread.
 #[must_use]
 pub fn scan_vault_sync_internal(root_path: String) -> NativeVaultScanResult {
     let mut all_files = Vec::new();
@@ -250,13 +246,14 @@ fn list_subdirs_sync_internal(dir_path: &str) -> Vec<NativeSubdirEntry> {
         let Some(name) = os_name.to_str() else {
             continue;
         };
-        if name.starts_with('.') || is_ignored_dir(name) {
+        if name.starts_with('.') || !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        let path = entry.path();
+        if !is_ignored_dir(&path, name) {
             dirs.push(NativeSubdirEntry {
                 name: name.to_owned(),
-                path: entry.path().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
             });
         }
     }
@@ -264,7 +261,7 @@ fn list_subdirs_sync_internal(dir_path: &str) -> Vec<NativeSubdirEntry> {
     dirs
 }
 
-/// Native Rust filesystem scanner for Obsidian/Markdown/CSV vaults.
+/// Lists the documents and folders of a vault.
 #[module]
 pub struct VaultNative;
 
@@ -301,5 +298,46 @@ mod tests {
         // First top-level entry should be the Notes directory before root files
         assert!(res.nodes[0].is_directory);
         assert_eq!(res.nodes[0].parent_idx, -1);
+    }
+
+    #[test]
+    fn only_the_folders_of_tools_are_left_out() {
+        let root = std::env::temp_dir().join(format!("commahash-vault-{}", std::process::id()));
+        let deep = "a/b/c/d/e/f/g/h/i/j/k";
+        for folder in [
+            "build",
+            "dist",
+            "target",
+            deep,
+            "node_modules/x",
+            "rust/target/doc",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("note.md"), "x").unwrap();
+        }
+        std::fs::write(root.join("rust/target/CACHEDIR.TAG"), "").unwrap();
+
+        let found = scan_vault_sync_internal(root.to_string_lossy().into_owned());
+        let mut paths: Vec<_> = found
+            .all_files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        paths.sort_unstable();
+        let deep_note = format!("{deep}/note.md");
+        assert_eq!(
+            paths,
+            [
+                deep_note.as_str(),
+                "build/note.md",
+                "dist/note.md",
+                "target/note.md"
+            ]
+        );
+        assert_eq!(
+            list_subdirs_sync_internal(&root.join("rust").to_string_lossy()),
+            []
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

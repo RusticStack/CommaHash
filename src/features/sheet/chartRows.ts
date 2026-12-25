@@ -45,8 +45,12 @@ function roundStep(span: number, count: number): number {
 
 /** The round values an axis is labelled with, from below the smallest value to above the largest. Bars start at 0. */
 export function axisTicks(values: number[], count: number, fromZero: boolean): number[] {
-  const low = Math.min(...values, ...(fromZero ? [0] : []));
-  const high = Math.max(...values, ...(fromZero ? [0] : []));
+  let low = fromZero ? 0 : Infinity;
+  let high = fromZero ? 0 : -Infinity;
+  for (const value of values) {
+    low = Math.min(low, value);
+    high = Math.max(high, value);
+  }
   if (values.length === 0 || !Number.isFinite(low) || !Number.isFinite(high)) return [0, 1];
   const step = roundStep(high - low || Math.abs(high) || 1, Math.max(1, count));
   const first = Math.floor(low / step);

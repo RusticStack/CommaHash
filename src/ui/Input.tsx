@@ -7,10 +7,9 @@ const INPUT_SIZE: Record<ControlSize, string> = {
   xs: "min-h-6 px-2 text-xs rounded-(--radius-sm)",
   sm: "min-h-7 px-2.5 text-xs rounded-(--radius)",
   md: "min-h-8 px-3 text-sm rounded-(--radius)",
-  lg: "min-h-9 px-3 text-sm rounded-(--radius)",
 };
 
-export interface InputProps {
+interface InputProps {
   /** Controlled text value. */
   value: string;
   /** Change callback receiving the new string. */
@@ -30,19 +29,12 @@ export interface InputProps {
    * colors. `cell`: in the place of a table's cell, which it fills.
    */
   variant?: "default" | "soft" | "page" | "cell";
-  /** Whether Return leaves the focus where it is, for what `onSubmit` does next. */
-  keepsFocus?: boolean;
   onFocus?: () => void;
   onBlur?: () => void;
   /** Leading icon inside the input box. */
   leadingIcon?: IconName;
   /** Whether the value is currently invalid. */
   invalid?: boolean;
-  /** Disabled state. */
-  disabled?: boolean;
-  /** Read-only state. */
-  readOnly?: boolean;
-  /** Multiline textarea mode. */
   multiline?: boolean;
   /** Focus immediately when mounted (e.g. search bar). */
   autoFocus?: boolean;
@@ -74,7 +66,7 @@ export function Input(props: InputProps) {
               : props.variant === "cell"
                 ? "border-transparent bg-page"
                 : "border-input/80 bg-card/65 focus-within:bg-background"
-      } ${props.disabled ? "opacity-50" : ""} ${
+      } ${
         props.multiline
           ? "min-h-20 items-start py-2 px-3 rounded-(--radius)"
           : props.variant === "cell"
@@ -90,7 +82,6 @@ export function Input(props: InputProps) {
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={() => props.onSubmit?.()}
-        submitBehavior={props.keepsFocus ? "submit" : undefined}
         onFocus={() => props.onFocus?.()}
         onBlur={() => props.onBlur?.()}
         placeholder={props.placeholder}
@@ -98,8 +89,6 @@ export function Input(props: InputProps) {
         accessibilityState={{ invalid: !!props.invalid }}
         accessibilityDescribedBy={props.accessibilityDescribedBy ?? null}
         multiline={props.multiline}
-        disabled={props.disabled}
-        readonly={props.readOnly}
         autoFocus={props.autoFocus}
         autoCorrect={props.autoCorrect}
         testID={props.testID}
@@ -133,10 +122,12 @@ export function CellField(props: {
   ref: (node: InputRef) => void;
   /** The look of the cell, which is data of the file. */
   look: TextStyle;
+  background?: string;
 }) {
   return (
     <View
       class={`flex-1 bg-page outline-2 outline-page-primary ${props.shown ? "opacity-100 shadow-md" : "pointer-events-none opacity-0"}`}
+      style={props.background ? { backgroundColor: props.background } : undefined}
     >
       <BaseInput
         ref={props.ref}
@@ -190,33 +181,7 @@ export function FormulaField(props: {
   );
 }
 
-export interface TextareaProps extends Omit<InputProps, "multiline" | "leadingIcon"> {}
-
-/** Styled multiline textarea wrapping `src/ui/Input`. */
-export function Textarea(props: TextareaProps) {
-  return (
-    <Input
-      value={props.value}
-      onChange={props.onChange}
-      onSubmit={props.onSubmit}
-      placeholder={props.placeholder}
-      accessibilityLabel={props.accessibilityLabel}
-      accessibilityDescribedBy={props.accessibilityDescribedBy}
-      size={props.size}
-      invalid={props.invalid}
-      disabled={props.disabled}
-      readOnly={props.readOnly}
-      autoFocus={props.autoFocus}
-      mono={props.mono}
-      testID={props.testID}
-      ref={props.ref}
-      class={props.class}
-      multiline
-    />
-  );
-}
-
-export interface FieldProps {
+interface FieldProps {
   /** Visible label above the field (also used as accessibilityLabel). */
   label: string;
   /** Controlled text value. */
@@ -233,16 +198,11 @@ export interface FieldProps {
   placeholder?: string;
   /** Unified control size scale. */
   size?: ControlSize;
-  /** Multiline mode. */
   multiline?: boolean;
   /** Monospace font for paths/identifiers. */
   mono?: boolean;
-  /** Disabled state. */
-  disabled?: boolean;
   /** Optional test ID. */
   testID?: string;
-  /** Input ref callback. */
-  ref?: InputRef | ((node: InputRef) => void);
   /** Layout classes. */
   class?: string;
 }
@@ -255,7 +215,6 @@ export function Field(props: FieldProps) {
     <View class={`gap-1.5 ${props.class ?? ""}`}>
       <Text class="text-xs font-medium text-foreground">{props.label}</Text>
       <Input
-        ref={props.ref}
         value={props.value}
         onChange={props.onChange}
         onSubmit={props.onSubmit}
@@ -266,7 +225,6 @@ export function Field(props: FieldProps) {
         invalid={!!props.error}
         multiline={props.multiline}
         mono={props.mono}
-        disabled={props.disabled}
         testID={props.testID}
       />
       <If when={message()}>

@@ -1,4 +1,4 @@
-import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle } from "nsh";
+import { computed, effect, ErrorBoundary, keymap, signal, Text, untracked, View, type ViewStyle } from "nsh";
 import { isOfficeKind } from "../../lib/office";
 import {
   activeTabId,
@@ -14,6 +14,7 @@ import {
   setNewFileDialogOpen,
   setOpenFolderDialogOpen,
   setTabViewMode,
+  tabContent,
   tabDirty,
   tabExternalRevision,
   tabIds,
@@ -78,7 +79,7 @@ export function isCompactPane(tabId: string): boolean {
  * Subscribes only to per-tab dirty/kind/viewMode signals (zero keystroke churn).
  */
 export function DocumentModeControls(props: { tabId: string; hideExport?: boolean }) {
-  const modes = viewModesOf(tabKind(props.tabId));
+  const modes = () => viewModesOf(tabKind(props.tabId));
   const mode = () => tabViewMode(props.tabId);
 
   return (
@@ -93,16 +94,16 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
           onPress={() => void saveActiveTab()}
           class="gap-1.5"
         >
-          <StatusDot tone="dirty" />
+          <StatusDot />
         </Button>
       </If>
 
-      <If when={modes.length > 1}>
+      <If when={modes().length > 1}>
         <If
           when={isCompactPane(props.tabId)}
           else={
             <SegmentedTabs accessibilityLabel="Document view mode">
-              <Each of={modes}>
+              <Each of={modes()}>
                 {(item) => (
                   <SegmentedTab
                     label={MODE_LABEL[item()]}
@@ -118,7 +119,7 @@ export function DocumentModeControls(props: { tabId: string; hideExport?: boolea
           <Select
             size="xs"
             accessibilityLabel="Document view mode"
-            items={modes.map((item) => ({ value: item, label: MODE_LABEL[item] }))}
+            items={modes().map((item) => ({ value: item, label: MODE_LABEL[item] }))}
             value={mode()}
             onChange={(next) => next && setTabViewMode(props.tabId, next as DocumentViewMode)}
           />
@@ -161,6 +162,47 @@ function MountedDocumentSurface(props: { tabId: string; mode: DocumentViewMode }
   if (kind === "csv") return <CsvTableView tabId={props.tabId} />;
   if (props.mode === "reading") return <MarkdownReadingView tabId={props.tabId} />;
   return <MarkdownLiveEditor tabId={props.tabId} />;
+}
+
+/** Stands in for a view that failed: the other documents, and this one in its other views, stay usable. */
+function FailedSurface(props: { tabId: string; mode: DocumentViewMode; error: unknown; retry: () => void }) {
+  const hasSource = viewModesOf(tabKind(props.tabId)).includes("source");
+  const failed = hasSource ? untracked(() => tabContent(props.tabId)) : "";
+  // Once the text is another one, coming back to this view tries again.
+  effect(() => {
+    if (!hasSource || tabViewMode(props.tabId) !== props.mode || tabContent(props.tabId) === failed) return;
+    const timer = setTimeout(props.retry, 0);
+    return () => clearTimeout(timer);
+  });
+
+  return (
+    <View class="flex-1 min-h-0 bg-background">
+      <View class="h-10 flex-row items-center justify-end px-4">
+        <DocumentModeControls tabId={props.tabId} />
+      </View>
+      <View class="flex-1 items-center justify-center">
+        <EmptyState
+          icon="alertTriangle"
+          title={`${MODE_LABEL[props.mode]} cannot show this document`}
+          description={hasSource ? "Its text is unchanged. You can read and edit it in Source." : "The file is unchanged."}
+          action={
+            <>
+              <If when={hasSource}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  label="Open in Source"
+                  onPress={() => setTabViewMode(props.tabId, "source")}
+                />
+              </If>
+              <Button variant="secondary" size="sm" label="Try again" onPress={props.retry} />
+            </>
+          }
+        />
+        <Text class="max-w-lg px-8 text-center font-mono text-xs text-muted-foreground">{String(props.error)}</Text>
+      </View>
+    </View>
+  );
 }
 
 type Side = "left" | "right";
@@ -305,7 +347,6 @@ export function DocumentWorkspace() {
           <View class="flex-1 min-h-0" onLayout={({ bounds }) => areaSize.set(bounds.size)}>
             <If when={isSplit()}>
               <ResizablePanelGroup
-                axis="horizontal"
                 handleLabel="Resize the two documents"
                 class="absolute inset-0"
               >
@@ -331,7 +372,13 @@ export function DocumentWorkspace() {
                     onTouchStartCapture={() => focusPane(sideOf(id))}
                     onFocusIn={() => focusPane(sideOf(id))}
                   >
-                    <MountedDocumentSurface tabId={id} mode={mode as DocumentViewMode} />
+                    <ErrorBoundary
+                      fallback={(error, retry) => (
+                        <FailedSurface tabId={id} mode={mode as DocumentViewMode} error={error} retry={retry} />
+                      )}
+                    >
+                      <MountedDocumentSurface tabId={id} mode={mode as DocumentViewMode} />
+                    </ErrorBoundary>
                   </View>
                 );
               }}

@@ -1,6 +1,7 @@
 import { cleanup, Clipboard, effect, keymap, signal, View, type InputRef } from "nsh";
 import { Editor, type EditorRef, type EditorSearchResult } from "nsh/base";
 import { fileUriToPath, isImageFile } from "../../lib/files";
+import { markdownTarget } from "../../lib/liveMarkdown";
 import {
   activeTabId,
   handleDroppedUris,
@@ -14,7 +15,6 @@ import {
 } from "../../store";
 import {
   Button,
-  Input,
   Menu,
   MenuItem,
   MenuSeparator,
@@ -172,6 +172,7 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
       <If when={showSearch()}>
         <FindBar
           ref={(input) => (findInput = input)}
+          showing={focused}
           query={searchQuery()}
           onQueryChange={searchQuery.set}
           placeholder="Find in source…"
@@ -204,7 +205,7 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
         accessibilityLabel={`Source editor for ${tabTitle(props.tabId)}`}
         classes={{
           gutter: "bg-background px-3",
-          lineNumber: "text-muted-foreground/50 font-mono text-xs tabular-nums",
+          lineNumber: "text-muted-foreground font-mono text-xs tabular-nums",
           activeLineNumber: "text-foreground/85 font-medium",
           content: "px-5 py-3 bg-background",
           activeLine: "bg-muted/35",
@@ -243,7 +244,7 @@ export function SourceEditor(props: { tabId: string; active: boolean }) {
         <InsertLinkDialog
           open={linkDialogOpen()}
           onOpenChange={linkDialogOpen.set}
-          onInsert={(link) => insertSnippet(`[${link.label ?? link.href}](${link.href})`)}
+          onInsert={(link) => insertSnippet(`[${link.label ?? link.href}](${markdownTarget(link.href)})`)}
         />
       </If>
     </View>

@@ -1,4 +1,4 @@
-import { Text, View, type JSX } from "nsh";
+import { Scroll, Text, View, windowSize, type JSX } from "nsh";
 import { changeSettings, settings, TEXT_SIZES, type PageStyle, type TextWidth } from "../../settings";
 import {
   autosaveEnabled,
@@ -10,6 +10,7 @@ import {
   themePreference,
 } from "../../store";
 import { Button, Dialog, SegmentedTab, SegmentedTabs, Select, Switch, type IconName } from "../../ui";
+import { appVersion, checkForUpdates, openDownloadPage, restartToUpdate, updateState } from "../../updates";
 
 const THEMES: { value: "system" | "light" | "dark"; label: string; icon: IconName }[] = [
   { value: "system", label: "System", icon: "monitor" },
@@ -50,6 +51,49 @@ function SettingRow(props: { label: string; hint?: string; children: JSX.Element
   );
 }
 
+function updateHint(): string | undefined {
+  if (!appVersion()) return "Only installed copies update.";
+  const update = updateState();
+  switch (update.step) {
+    case "idle":
+      return undefined;
+    case "checking":
+      return "Looking for a newer version…";
+    case "current":
+      return "This is the newest version.";
+    case "downloading":
+      return `Downloading version ${update.version}${update.percent === null ? "…" : ` (${update.percent}%)`}`;
+    case "ready":
+      return `Version ${update.version} is ready. It installs when you close CommaHash.`;
+    case "manual":
+      return `Version ${update.version} is available.`;
+    case "failed":
+      return update.message;
+  }
+}
+
+function UpdateButton() {
+  const step = () => updateState().step;
+  return (
+    <Button
+      variant={step() === "ready" ? "primary" : "secondary"}
+      size="sm"
+      label={step() === "ready" ? "Restart now" : step() === "manual" ? "Download…" : "Check for updates"}
+      loading={step() === "checking" || step() === "downloading"}
+      disabled={!appVersion()}
+      testID="update-btn"
+      onPress={() => {
+        if (step() === "ready") void restartToUpdate();
+        else if (step() === "manual") openDownloadPage();
+        else void checkForUpdates();
+      }}
+    />
+  );
+}
+
+/** The dialog's title, buttons and padding, and some of the window around it. */
+const AROUND_SETTINGS = 190;
+
 /** What the user can set, each change taking effect at once. */
 export function SettingsDialog() {
   return (
@@ -61,7 +105,11 @@ export function SettingsDialog() {
       testID="settings-dialog"
       footer={<Button variant="primary" label="Done" onPress={() => setSettingsDialogOpen(false)} />}
     >
-      <View class="gap-6">
+      <Scroll
+        style={{ maxHeight: windowSize().height - AROUND_SETTINGS }}
+        contentClass="gap-6"
+        accessibilityLabel="Settings"
+      >
         <SettingGroup title="Appearance">
           <SettingRow label="App">
             <SegmentedTabs accessibilityLabel="App appearance">
@@ -142,7 +190,20 @@ export function SettingsDialog() {
             />
           </SettingRow>
         </SettingGroup>
-      </View>
+
+        <SettingGroup title="Updates">
+          <SettingRow label={appVersion() ? `Version ${appVersion()}` : "Development version"} hint={updateHint()}>
+            <UpdateButton />
+          </SettingRow>
+          <SettingRow label="Update automatically">
+            <Switch
+              checked={settings().autoUpdate}
+              onChange={(autoUpdate) => changeSettings({ autoUpdate })}
+              accessibilityLabel="Update automatically"
+            />
+          </SettingRow>
+        </SettingGroup>
+      </Scroll>
     </Dialog>
   );
 }

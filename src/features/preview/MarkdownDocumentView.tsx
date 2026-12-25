@@ -1,3 +1,4 @@
+import type { NativeTaskPress } from "commahash-native";
 import fs from "fs/promises";
 import {
   computed,
@@ -24,21 +25,18 @@ import {
   type TextViewImage,
 } from "nsh/base";
 import path from "path";
-import { isImageFile, isInsideFolder, resolveImageSource } from "../../lib/files";
+import { classifyDocument, isImageFile, isInsideFolder, resolveImageSource } from "../../lib/files";
 import {
   markMatches,
   parseNote,
+  tasksOf,
   wikilinkParts,
   type CalloutData,
   type FindMarks,
   type FoundData,
   type MatchData,
 } from "../../lib/noteDocument";
-import {
-  parseYamlProperties,
-  preprocessObsidianForPreview,
-  resolveCalloutSpec,
-} from "../../lib/obsidian";
+import { extractFrontmatter, parseYamlProperties, resolveCalloutSpec } from "../../lib/obsidian";
 import {
   activeTabId,
   findNote,
@@ -56,7 +54,7 @@ import {
   vaultRoot,
 } from "../../store";
 import { noteTextStyle, settings, TEXT_WIDTH_PT } from "../../settings";
-import { Badge, Button, Icon, Surface, Toggle, type ColorToken } from "../../ui";
+import { Badge, Button, Icon, showToast, Surface, Toggle, type ColorToken } from "../../ui";
 import { motionClass } from "../../ui/motion";
 import { bindFindKey, FindBar } from "../editor/FindBar";
 import { DocumentModeControls, isCompactPane } from "../shell/DocumentWorkspace";
@@ -65,6 +63,14 @@ import { createNoteFind } from "./noteFind";
 
 /** How the note around a callout or component shows links, images and Obsidian's marks: the text within does the same. */
 type NoteRendering = Pick<TextViewProps, "renderCustom" | "renderImage" | "onLinkPress">;
+
+/** What stands inside a line looks the same in the note and in its callouts. */
+const INLINE_CLASSES = {
+  code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
+  link: "text-page-primary underline cursor-pointer",
+  // The document gives the color: a highlight's or a found match's.
+  highlight: "rounded-(--radius-sm) text-page-highlight-foreground",
+};
 
 function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolean; rendering: NoteRendering }) {
   const rawType = () => props.node.attributes?.type ?? "note";
@@ -95,7 +101,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
               <TextView
                 {...props.rendering}
                 document={{ blocks: [{ type: "paragraph", content: marked() }] }}
-                classes={{ paragraph: titleClass() }}
+                classes={{ ...INLINE_CLASSES, paragraph: titleClass() }}
               />
             )}
           </If>
@@ -120,6 +126,7 @@ function ObsidianCalloutView(props: { node: TextViewCustomNode; compact?: boolea
         <TextView
           {...props.rendering}
           document={{ blocks: props.node.children ?? [] }}
+          classes={INLINE_CLASSES}
           class="gap-1.5 text-sm leading-6 text-page-foreground/90"
         />
       </If>
@@ -171,16 +178,15 @@ function FrontmatterCard(props: { yaml: string; compact?: boolean }) {
 const IMAGE_MAX_WIDTH = 640;
 
 /** An image in its own proportions, as wide as the note asks. */
-function NoteImage(props: { src: string; alt: string; width?: number }) {
+function NoteImage(props: { src: string; alt: string; width?: number; most?: number }) {
   const natural = resource(
     () => props.src,
     (src) => Image.getSize(src).catch(() => null),
   );
   const box = () => {
     const size = natural();
-    const asked = props.width && Number.isFinite(props.width) ? props.width : undefined;
-    const width = Math.min(IMAGE_MAX_WIDTH, asked ?? size?.width ?? 520);
-    return { width, height: Math.round(width * (size && size.width > 0 ? size.height / size.width : 0.56)) };
+    const width = Math.min(props.most ?? IMAGE_MAX_WIDTH, IMAGE_MAX_WIDTH, props.width ?? size?.width ?? 520);
+    return { width, aspectRatio: size?.width && size.height ? size.width / size.height : 16 / 9 };
   };
   return (
     <Image
@@ -192,18 +198,14 @@ function NoteImage(props: { src: string; alt: string; width?: number }) {
   );
 }
 
-function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) {
+/** The width that `|300` or `|300x200` behind an image's name asks for. */
+const askedWidth = (hint: string | undefined) => parseInt(hint ?? "", 10) || undefined;
+
+function ObsidianEmbedView(props: { rawInner: string; docPath: string | null; embedded?: boolean; textWidth?: number }) {
   const parts = () => props.rawInner.split("|");
   const target = () => (parts()[0] ?? "").split("#")[0].trim();
-  const sizeHint = () => parts()[1]?.trim();
 
   const isImg = () => isImageFile(target());
-  const widthNum = () => {
-    const hint = sizeHint();
-    if (!hint) return undefined;
-    const m = /^(\d+)/.exec(hint);
-    return m ? Number(m[1]) : undefined;
-  };
 
   const notePath = () => {
     if (isImg()) return null;
@@ -211,19 +213,22 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
   };
 
   const embeddedNote = resource(notePath, async (p) => {
-    const raw = await fs.readFile(p, "utf8");
-    return raw.slice(0, 1200);
+    const { body } = extractFrontmatter(await fs.readFile(p, "utf8"));
+    return body.slice(0, 1200);
   });
 
   if (isImg()) {
     const uri = () => resolveImageSource(target(), props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     return (
       <View class="my-3 gap-1.5">
-        <NoteImage src={uri()} alt={target()} width={widthNum()} />
+        <NoteImage src={uri()} alt={target()} width={askedWidth(parts()[1])} most={props.textWidth} />
         <Text class="text-xs text-page-muted-foreground/80">{target()}</Text>
       </View>
     );
   }
+
+  // Notes can embed each other: only the first one is shown.
+  if (props.embedded) return <Text class="text-sm text-page-muted-foreground">{target()}</Text>;
 
   return (
     <Surface variant="page" class="my-2 p-3.5 gap-2">
@@ -248,10 +253,12 @@ function ObsidianEmbedView(props: { rawInner: string; docPath: string | null }) 
         }
       >
         {(text) => (
-          <TextView
-            markdown={preprocessObsidianForPreview(text())}
-            options={{ frontmatter: false, alerts: true }}
-            class="gap-1.5 text-xs leading-5 text-page-muted-foreground"
+          <MarkdownContent
+            source={text()}
+            docPath={notePath()}
+            isMdx={classifyDocument(notePath() ?? "") === "mdx"}
+            compact
+            embedded
           />
         )}
       </If>
@@ -274,13 +281,19 @@ export function MarkdownContent(props: {
   isMdx?: boolean;
   compact?: boolean;
   includeFrontmatter?: boolean;
-  onToggleTask?: (index: number, checked: boolean) => void;
+  /** It is shown inside another note. */
+  embedded?: boolean;
+  /** How wide the text is, where that is fixed. No image is wider. */
+  textWidth?: number;
+  onToggleTask?: (press: NativeTaskPress) => void;
   /** The text to mark. */
   marks?: FindMarks | null;
   /** The current match is shown: `place` is the view to bring into sight. */
   onFound?: (place: ViewRef, found: FoundData) => void;
 }) {
-  const parsed = computed(() => parseNote(props.source, props.isMdx ?? false, token("page-highlight")));
+  const parsed = computed(() =>
+    parseNote(props.source, props.isMdx ?? false, token("page-highlight"), props.includeFrontmatter !== false),
+  );
   const document = computed(() => (props.marks ? markMatches(parsed(), props.marks) : parsed()));
 
   const renderCustom = (node: TextViewCustomNode) => {
@@ -297,13 +310,13 @@ export function MarkdownContent(props: {
         return (
           <View class="my-4 flex-row items-center gap-3">
             <View class="h-px flex-1 bg-page-border/50" />
-            <Text class="font-mono text-xs text-page-muted-foreground/70">Page break</Text>
+            <Text class="font-mono text-xs text-page-muted-foreground">Page break</Text>
             <View class="h-px flex-1 bg-page-border/50" />
           </View>
         );
       case "embed": {
         const inner = node.attributes?.["1"] ?? node.text ?? "";
-        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} />;
+        return <ObsidianEmbedView rawInner={inner} docPath={props.docPath} embedded={props.embedded} textWidth={props.textWidth} />;
       }
       case "wikilink": {
         const { target, label } = wikilinkParts(node);
@@ -377,11 +390,10 @@ export function MarkdownContent(props: {
     const resolved = resolveImageSource(image.src, props.docPath, vaultRoot(props.docPath), vaultAssetIndex(props.docPath));
     const altParts = (image.alt ?? "").split("|");
     const altText = altParts[0] || "Embedded image";
-    const widthFromAlt = altParts[1] ? Number(altParts[1]) : undefined;
-    const width = typeof image.width === "number" ? image.width : widthFromAlt;
+    const width = typeof image.width === "number" ? image.width : askedWidth(altParts[1]);
     return (
       <View class="my-3 gap-1.5">
-        <NoteImage src={resolved} alt={altText} width={width} />
+        <NoteImage src={resolved} alt={altText} width={width} most={props.textWidth} />
         <If when={altText && altText !== "Embedded image"}>
           <Text class="text-xs text-page-muted-foreground/80">{altText}</Text>
         </If>
@@ -395,7 +407,7 @@ export function MarkdownContent(props: {
     onLinkPress: ({ url }) => {
       if (/^https?:|^mailto:/i.test(url)) {
         void openUrl(url).catch(() => {});
-      } else if (!url.startsWith("#")) {
+      } else {
         void openNoteLink(props.docPath, url);
       }
     },
@@ -419,14 +431,11 @@ export function MarkdownContent(props: {
       heading2: props.compact ? "text-base leading-6 mt-3" : "mt-6",
       heading3: props.compact ? "text-sm leading-5 mt-2" : "mt-4",
       paragraph: props.compact ? "text-sm leading-6 text-page-foreground" : "text-page-foreground",
-      blockquote: "rounded-(--radius-lg) bg-page-card/80 py-3 px-4 text-page-muted-foreground",
+      blockquote: "rounded-(--radius-lg) border-0 bg-page-card/80 py-3 px-4 text-page-muted-foreground",
       codeBlock: "rounded-(--radius-lg) bg-code-bg overflow-hidden",
       // Syntax colors follow the app's appearance, and so does the block behind them.
       codeBlockCode: "p-4 font-mono text-xs leading-6 text-foreground",
-      code: "rounded-(--radius-sm) bg-page-code px-1.5 py-0.5 font-mono text-xs text-page-foreground",
-      link: "text-page-primary underline cursor-pointer",
-      // The document gives the color: a highlight's or a found match's.
-      highlight: "rounded-(--radius-sm) text-page-highlight-foreground",
+      ...INLINE_CLASSES,
       tableGrid: "rounded-(--radius-lg) bg-page-card/35 overflow-hidden",
       tableHead: "bg-page-card/85",
       tableHeaderCell: "px-3.5 py-2.5 text-xs font-medium text-page-muted-foreground",
@@ -442,7 +451,9 @@ export function MarkdownContent(props: {
       {...look()}
       {...rendering}
       document={document()}
-      onTaskPress={({ index, checked }) => props.onToggleTask?.(index, checked)}
+      onTaskPress={({ index, checked }) =>
+        props.onToggleTask?.({ shown: tasksOf(parsed()).map((task) => task.text), index, checked, firstLine: 0 })
+      }
       class={
         props.compact
           ? "gap-2.5 text-sm leading-6 text-page-foreground"
@@ -499,6 +510,14 @@ export function MarkdownReadingView(props: { tabId: string }) {
   });
 
   const isMdx = () => tabKind(props.tabId) === "mdx";
+
+  const toggleTask = (press: NativeTaskPress) => {
+    if (toggleMarkdownTabTask(props.tabId, press)) return;
+    showToast("The checkbox was not changed", {
+      description: "Its place in the note is not certain. Change it in Live or Source.",
+      tone: "warning",
+    });
+  };
 
   /* ── Find ── */
 
@@ -578,6 +597,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
       <If when={find.open() && !find.quiet()}>
         <FindBar
           ref={(input) => (findInput = input)}
+          showing={showing}
           query={find.query()}
           onQueryChange={find.setQuery}
           placeholder="Find in note…"
@@ -612,9 +632,7 @@ export function MarkdownReadingView(props: { tabId: string }) {
                     scroller?.scrollTo({ y: Math.max(0, top + PAGE_TOP), animated: false }),
                   )
                 }
-                onToggleTask={(index, checked) => {
-                  toggleMarkdownTabTask(props.tabId, index, checked);
-                }}
+                onToggleTask={toggleTask}
               />
             </View>
           </Scroll>
@@ -644,10 +662,9 @@ export function MarkdownReadingView(props: { tabId: string }) {
                       list?.scrollToIndex({ index: stub().index, viewOffset: -top, animated: false }),
                     )
                   }
-                  onToggleTask={(localIdx, checked) => {
-                    const globalIdx = (chunk()?.taskOffset ?? 0) + localIdx;
-                    toggleMarkdownTabTask(props.tabId, globalIdx, checked);
-                  }}
+                  onToggleTask={(press) =>
+                    toggleTask({ ...press, firstLine: chunk()?.firstLine ?? 0, endLine: chunk()?.endLine })
+                  }
                 />
               </View>
             );

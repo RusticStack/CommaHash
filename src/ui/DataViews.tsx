@@ -7,11 +7,9 @@ import {
   Tree as BaseTree,
   type CommandEntry,
   type CommandItem,
-  type CommandRef,
   type DataTableCell,
   type DataTableColumn,
   type DataTableContextMenu,
-  type DataTablePress,
   type DataTableRange,
   type DataTableRef,
   type DataTableSelection,
@@ -19,27 +17,23 @@ import {
   type DataTableTarget,
   type TreeEntry,
   type TreeItem,
-  type TreeRef,
 } from "nsh/base";
 import { Icon } from "./Icon";
 import { motionClass } from "./motion";
 
 /** Styled ResizablePanelGroup wrapping `nsh/base`'s ResizablePanelGroup (hover-only subtle handle, no harsh line). */
 export function ResizablePanelGroup(props: {
-  axis?: "horizontal" | "vertical";
   /** What the handles resize, for screen readers. */
   handleLabel?: string;
-  onResize?: (sizes: number[]) => void;
   class?: string;
   children: JSX.Element;
 }) {
   return (
     <BaseResizablePanelGroup
-      axis={props.axis ?? "horizontal"}
+      axis="horizontal"
       handleAccessibilityLabel={props.handleLabel ?? "Resize pane"}
       handleClass="bg-transparent group-hover:bg-primary/25 group-active:bg-primary/45 transition-colors duration-150"
       handleThumbClass="h-8 w-[3px] rounded-(--radius-full) bg-muted-foreground/35 opacity-0 group-hover:opacity-100 group-active:opacity-100 transition-opacity duration-150"
-      onResize={({ sizes }) => props.onResize?.(sizes)}
       class={props.class}
     >
       {props.children}
@@ -75,7 +69,6 @@ export function ResizablePanel(props: {
 
 /** Styled virtualized Tree wrapping `nsh/base`'s Tree. */
 export function Tree(props: {
-  ref?: TreeRef | ((ref: TreeRef) => void);
   items: TreeItem[];
   expanded?: string[];
   selected?: string | null;
@@ -89,17 +82,15 @@ export function Tree(props: {
   onTouchStart?: () => void;
   onTouchEnd?: () => void;
   onTouchCancel?: () => void;
-  class?: string;
 }) {
   return (
     <View
       onTouchStart={() => props.onTouchStart?.()}
       onTouchEnd={() => props.onTouchEnd?.()}
       onTouchCancel={() => props.onTouchCancel?.()}
-      class={`flex-1 min-h-0 ${props.class ?? ""}`}
+      class="flex-1 min-h-0"
     >
       <BaseTree
-        ref={props.ref}
         items={props.items}
         expanded={props.expanded}
         selected={props.selected}
@@ -120,7 +111,6 @@ export function Tree(props: {
 
 /** Styled virtualized Command surface wrapping `nsh/base`'s Command. */
 export function Command(props: {
-  ref?: CommandRef | ((ref: CommandRef) => void);
   items: CommandItem[];
   query?: string;
   placeholder?: string;
@@ -134,7 +124,6 @@ export function Command(props: {
 }) {
   return (
     <BaseCommand
-      ref={props.ref}
       items={props.items}
       query={props.query}
       autoFocus
@@ -176,21 +165,17 @@ export function DataTable<T = Record<string, string | number | boolean> | string
   dataStart?: number;
   sort?: DataTableSort | null;
   selection?: DataTableSelection | null;
-  rowHeader?: boolean;
-  stripe?: boolean;
   density?: TableDensity;
   accessibilityLabel: string;
   empty?: JSX.Element;
   onSortChange?: (sort: DataTableSort | null) => void;
   onSelectionChange?: (selection: DataTableSelection | null) => void;
   onDoublePress?: (target: DataTableTarget) => void;
-  onRowPress?: (event: DataTablePress) => void;
   onColumnResize?: (event: { key: string; width: number }) => void;
   onColumnMove?: (order: string[]) => void;
   onVisibleRowsChange?: (range: DataTableRange) => void;
   onContextMenu?: (event: DataTableContextMenu) => void;
   special?: SpecialCell | null;
-  class?: string;
 }) {
   const rowHeight = () => (props.density === "compact" ? 30 : 38);
   const headerHeight = () => (props.density === "compact" ? 34 : 38);
@@ -224,8 +209,7 @@ export function DataTable<T = Record<string, string | number | boolean> | string
       rowHeight={rowHeight()}
       headerHeight={headerHeight()}
       fontSize={13}
-      rowHeader={props.rowHeader ?? true}
-      stripe={props.stripe ?? false}
+      rowHeader
       cellSelectable
       cellRangeSelectable
       rowSelectable
@@ -245,7 +229,6 @@ export function DataTable<T = Record<string, string | number | boolean> | string
         resizeHandle: "bg-transparent hover:bg-page-primary/60",
         moveIndicator: "bg-page-primary",
         row: "border-b border-page-border/35 bg-page",
-        rowOdd: "bg-page-card/30",
         rowHover: "bg-page-muted/45",
         rowSelected: "bg-page-accent/35",
         cell: "px-3.5 text-xs text-page-foreground",
@@ -263,12 +246,11 @@ export function DataTable<T = Record<string, string | number | boolean> | string
       onSortChange={({ sort }) => props.onSortChange?.(sort)}
       onSelectionChange={({ selection }) => props.onSelectionChange?.(selection)}
       onDoublePress={({ target }) => props.onDoublePress?.(target)}
-      onRowPress={props.onRowPress}
       onColumnResize={props.onColumnResize}
       onColumnMove={({ order }) => props.onColumnMove?.(order)}
       onVisibleRowsChange={props.onVisibleRowsChange ? ({ range }) => props.onVisibleRowsChange?.(range) : undefined}
       onContextMenu={props.onContextMenu}
-      class={`flex-1 min-h-0 ${props.class ?? ""}`}
+      class="flex-1 min-h-0"
     />
   );
 }

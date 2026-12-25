@@ -19,7 +19,10 @@ use ironcalc_base::types::{
     Worksheet,
 };
 
+use super::early_dates;
 use super::extras::{Extras, Spot, shift_pivot, shift_table};
+use super::heights::Heights;
+use super::input::Conventions;
 use super::open::FormulaReader;
 use super::refs::{self, LAST_COL, LAST_ROW, Rect, Stored};
 use super::style::{self, Origins};
@@ -91,10 +94,11 @@ pub(super) struct Engine {
     pub(super) rich: HashSet<i32>,
     /// Tells this workbook from every other one that is open.
     pub(super) number: u64,
-    /// Whether `1/2/2026` is the first of February.
-    pub(super) day_first: bool,
+    pub(super) conventions: Conventions,
     pub(super) revision: u32,
     pub(super) focus: Focus,
+    /// Rows this change fits to what is in them, by sheet, and the heights that asked for before it.
+    pub(super) fit: Option<(usize, Rect, Heights)>,
     /// Names of tabs that are carried along without being shown, such as chart sheets.
     pub(super) reserved: Vec<String>,
     /// Names of values and formulas, which the model does not know.
@@ -163,7 +167,7 @@ fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
         .map_err(|_| "this could not be calculated; nothing was changed".to_owned())
 }
 
-/// The `si` of a number of items, which the file format limits.
+/// A count as an `i32`, at most `i32::MAX`.
 pub(super) fn to_i32(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
@@ -209,9 +213,10 @@ impl Engine {
             origins: Origins::default(),
             rich: HashSet::new(),
             number: super::clip::workbook_number(),
-            day_first: false,
+            conventions: Conventions::default(),
             revision: 0,
             focus: None,
+            fit: None,
             reserved: Vec::new(),
             shorthands: Shorthands::default(),
             next_id: 1,
@@ -292,6 +297,7 @@ impl Engine {
         self.formulas.clear();
         self.rebuild = false;
         self.focus = None;
+        self.fit = None;
         let before = self.extras.clone();
         let done = guarded(|| {
             self.clear_spills();
@@ -344,6 +350,10 @@ impl Engine {
             self.rebuild_model()?;
         }
         self.evaluate()?;
+        // What formulas show is known only now.
+        if let Some((index, rect, before)) = self.fit.take() {
+            self.fit_rows(index, rect, &before);
+        }
         self.measure();
         Ok(())
     }
@@ -658,7 +668,9 @@ impl Engine {
             }
             full.push((at, list));
         }
+        let dates = early_dates::adapt(&mut self.model);
         let done = guarded(|| self.model.evaluate());
+        early_dates::restore(&mut self.model, dates);
         for (at, list) in full {
             self.model.workbook.worksheets[at].conditional_formatting = list;
         }
@@ -812,7 +824,9 @@ impl Engine {
         let formula = tables::prepare(formula, &self.model.workbook.tables, host)?;
         let id = self.id(index);
         let key = (id, refs::to_stored(&formula, row, col));
-        if let Some(&(f, spills)) = self.formulas.get(&key) {
+        let takes_format = suggest && self.style(look).num_fmt.eq_ignore_ascii_case("general");
+        // The same formula suggests another format where the cells it names have another one.
+        if !takes_format && let Some(&(f, spills)) = self.formulas.get(&key) {
             self.put(index, row, col, Some(formula_cell(f, spills, look)));
             return Ok(());
         }
@@ -885,9 +899,8 @@ impl Engine {
             }
         }
 
-        let suggested = self.style(cell.get_style()).num_fmt;
-        let plain = self.style(look).num_fmt.eq_ignore_ascii_case("general");
-        let look = if plain && suggest {
+        let look = if takes_format {
+            let suggested = self.style(cell.get_style()).num_fmt;
             self.restyle(look, |s| s.num_fmt = suggested)
         } else {
             look
@@ -1112,9 +1125,15 @@ impl Inherited {
     }
 
     pub(super) fn look(&self, row: i32, col: i32) -> i32 {
-        if let Some(&s) = self.rows.get(&row) {
-            return s;
-        }
+        self.row(row).unwrap_or_else(|| self.col(col))
+    }
+
+    /// The look of a row, if it has one of its own.
+    pub(super) fn row(&self, row: i32) -> Option<i32> {
+        self.rows.get(&row).copied()
+    }
+
+    pub(super) fn col(&self, col: i32) -> i32 {
         let mut cols = self.cols.iter();
         cols.find(|(min, max, _)| (*min..=*max).contains(&col))
             .map_or(0, |(_, _, s)| *s)

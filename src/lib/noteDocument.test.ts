@@ -1,7 +1,8 @@
 import type { TextViewInline } from "nsh/base";
 import { expect, test } from "nsh/test";
 import { findMatches } from "./find";
-import { markMatches, parseNote, runTexts, type FindMarks } from "./noteDocument";
+import { markMatches, parseNote, runTexts, tasksOf, type FindMarks } from "./noteDocument";
+import { toggleTaskInMarkdown } from "./obsidian";
 
 const text = (value: string): TextViewInline => ({ type: "text", text: value });
 const marks = (query: string, current: number | null): FindMarks => ({
@@ -22,6 +23,32 @@ test("find ignores case, keeps places in the text and does not overlap", () => {
   expect(findMatches("İstanbul 👍 zmir", "ZMIR")).toEqual([12]);
   expect(findMatches("a b", " ")).toEqual([]);
   expect(findMatches("a.b", ".")).toEqual([1]);
+});
+
+test("a press on a checkbox changes that one or none, whatever is around it", () => {
+  const LINES = [
+    "- [ ] a", "- [x] a", "- [ ] b", "\t- [ ] c", "  - [ ] d **e**", "    - [ ] f", "1. [ ] g", "- [ ]\u00a0h", "- [ ]", "- ",
+    "\t- ", "- text", "> - [ ] a", "> [!note] Title", "> text", "[^1]: - [ ] a", "Text[^1]", "    - [ ] b", "<!--", "-->",
+    "<div>", "</div>", "<details>", "</details>", "```", "    ```", "~~~", "%%", "$$", "---", "# Head", "text", "", "", "",
+  ];
+  let seed = 7;
+  const random = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
+  const pressed = { changed: 0, refused: 0 };
+  for (let round = 0; round < 400; round++) {
+    const note = Array.from({ length: 2 + random(9) }, () => LINES[random(LINES.length)]).join("\n");
+    const tasks = tasksOf(parseNote(note, false, ""));
+    tasks.forEach(({ checked }, index) => {
+      const press = { shown: tasks.map((task) => task.text), index, checked: !checked, firstLine: 0 };
+      const next = toggleTaskInMarkdown(note, press);
+      pressed[next === null ? "refused" : "changed"]++;
+      if (next === null) return;
+      const after = tasksOf(parseNote(next, false, ""));
+      const wanted = tasks.map((task, i) => (i === index ? { ...task, checked: !checked } : task));
+      if (JSON.stringify(after) !== JSON.stringify(wanted)) throw new Error(`Task ${index} of ${JSON.stringify(note)}`);
+    });
+  }
+  // It is mostly certain, even here.
+  expect(pressed.changed).toBeGreaterThan(pressed.refused * 3);
 });
 
 test("==marks== become highlights that keep the text and marks in them", () => {

@@ -32,7 +32,7 @@ export function createNoteFind(note: NoteSections) {
     const readOn = () => {
       const pause = Date.now() + 10;
       do {
-        if (read.length < count) read.push(runTexts(parseNote(note.sourceAt(read.length), note.isMdx(), "")));
+        if (read.length < count) read.push(runTexts(parseNote(note.sourceAt(read.length), note.isMdx(), "", read.length === 0)));
       } while (read.length < count && Date.now() < pause);
       texts.set([...read]);
       timer = read.length < count ? setTimeout(() => untracked(readOn), 0) : null;

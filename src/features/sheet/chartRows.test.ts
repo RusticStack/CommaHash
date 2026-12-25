@@ -38,6 +38,7 @@ test("an axis has round numbers around the values", () => {
   expect(axisTicks([-5, 12], 4, true)).toEqual([-5, 0, 5, 10, 15]);
   expect(axisTicks([], 4, true)).toEqual([0, 1]);
   expect(axisTicks([7, 7], 4, false).length).toBeGreaterThan(1);
+  expect(axisTicks(Array.from({ length: 200_000 }, (_, i) => i), 4, true)).toEqual([0, 50_000, 100_000, 150_000, 200_000]);
 });
 
 test("large numbers are short on an axis and whole in a tooltip", () => {
