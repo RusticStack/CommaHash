@@ -7,7 +7,7 @@ concurrency: { group: "${{ event.key }}", cancel_in_progress: true }
 jobs:
   windows:
     runs_on: { os: windows, labels: [egress] }
-    resources: { cpu: 4, memory: "16GiB", disk: "30GiB" }
+    resources: { cpu: 4, memory: "12GiB", disk: "30GiB" }
     timeout: 1h
     env:
       CARGO_HOME: C:/cache/cargo
@@ -50,7 +50,7 @@ jobs:
       - { id: vault, run: git diff --exit-code sample-vault/ }
   package-windows:
     runs_on: { os: windows, labels: [egress] }
-    resources: { cpu: 4, memory: "16GiB", disk: "30GiB" }
+    resources: { cpu: 4, memory: "12GiB", disk: "30GiB" }
     timeout: 1h
     artifacts:
       - { name: commahash-ci-windows, paths: [dist/windows/*.exe, dist/windows/*.zip], retain: 7d }
