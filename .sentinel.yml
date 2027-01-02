@@ -1,0 +1,83 @@
+schema: 1
+on:
+  push: { branches: [master, main] }
+  pull_request: { branches: [master, main] }
+  manual: true
+concurrency: { group: "${{ event.key }}", cancel_in_progress: true }
+jobs:
+  windows:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "12GiB", disk: "30GiB" }
+    timeout: 1h
+    env:
+      CARGO_HOME: C:/cache/cargo
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      - id: nsh
+        run: |
+          $env:NSH_VERSION = "v0.11.0"
+          irm https://nsh.dev/install.ps1 | iex
+          & "$env:LOCALAPPDATA\nsh\bin\nsh.exe" --version
+      - id: clippy
+        env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0" }
+        run: cargo clippy --manifest-path ext/commahash-native/Cargo.toml --all-targets -- -D warnings
+      - id: check
+        env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0" }
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          nsh check
+      - id: build
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          nsh build
+      - id: test
+        env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0" }
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          nsh test
+      - { id: exports, run: python tools/validate-exports.py }
+      - id: native-test
+        env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_INCREMENTAL: "0" }
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          nsh test App.test.tsx --target windows
+      - { id: native-exports, run: python tools/validate-exports.py }
+      # The tests leave sample-vault as it was.
+      - { id: vault, run: git diff --exit-code sample-vault/ }
+  package-windows:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "12GiB", disk: "30GiB" }
+    timeout: 1h
+    artifacts:
+      - { name: commahash-ci-windows, paths: [dist/windows/*.exe, dist/windows/*.zip], retain: 7d }
+    env:
+      CARGO_HOME: C:/cache/cargo
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('ext/commahash-native/Cargo.toml', 'ext/commahash-native/Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      - id: nsh
+        run: |
+          $env:NSH_VERSION = "v0.11.0"
+          irm https://nsh.dev/install.ps1 | iex
+          & "$env:LOCALAPPDATA\nsh\bin\nsh.exe" --version
+      - id: linker
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          nsh component add windows-linker
+      - id: package
+        run: |
+          $env:PATH = "C:\Users\job\AppData\Local\nsh\bin;$env:PATH"
+          $ver = (Get-Content nsh.json | ConvertFrom-Json).version
+          nsh package --target windows --out dist/windows
+          if (-not (Test-Path "dist/windows/CommaHash-setup.exe") -and (Test-Path "dist/windows/CommaHash.iss")) {
+            ISCC.exe "dist/windows/CommaHash.iss"
+          }
+          python tools/win-single-exe/pack.py --app-dir dist/windows/CommaHash --out dist/windows/CommaHash-windows-x64.exe --version $ver
+          Get-ChildItem dist/windows | Format-Table Name, Length -AutoSize

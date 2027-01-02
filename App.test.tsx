@@ -130,7 +130,13 @@ test("command palette, theme menu, sidebar toggle, and dialogs work end-to-end",
   await app.press("id:confirm-export-btn");
 
   const pdfBytes = await fs.readFile(pdfOut);
-  const docxBytes = await fs.readFile(docxOut);
+  // The button of the PDF export is still there, so only the file says that this export is done.
+  let docxBytes = await fs.readFile(docxOut).catch(() => null);
+  for (let tries = 0; !docxBytes?.length && tries < 200; tries++) {
+    await app.wait(50);
+    docxBytes = await fs.readFile(docxOut).catch(() => null);
+  }
+  if (!docxBytes?.length) throw new Error(`${docxOut} was not written`);
   expect(new TextDecoder().decode(pdfBytes.subarray(0, 8))).toBe("%PDF-1.4");
   expect(docxBytes[0]).toBe(0x50);
   expect(docxBytes[1]).toBe(0x4b);

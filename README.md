@@ -92,7 +92,7 @@ nsh package --target linux       # .tar.gz; also --format deb, rpm or appimage
 python tools/win-single-exe/pack.py --app-dir .nsh/out/CommaHash --out dist/CommaHash.exe --version 1.7.0
 ```
 
-[ci.yml](.github/workflows/ci.yml) runs the checks, the tests and the packaging on Windows and Linux for every push to `main` and every pull request.
+For every push to `main` and every pull request, [.sentinel.yml](.sentinel.yml) runs the checks, the tests and the packaging on Windows, and [ci.yml](.github/workflows/ci.yml) the same on Linux.
 
 ## Updates & Releases
 
